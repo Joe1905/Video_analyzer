@@ -92,6 +92,7 @@
   };
   document.getElementById('publishPreviewCancel').onclick = () => {
     if (state.publishBusy) { error.textContent = '正在创建任务，请完成后再取消视频。'; return; }
+    if (state.publishViewing) { resetPublishForm(); return; }
     clearPublishPreview(); state.driveFile = null; state.driveToken = ''; state.publishEditing = '';
     document.getElementById('publishVideo').value = '';
     document.getElementById('publishFileLabel').textContent = 'MP4、MOV、M4V、WebM，最大 2GB';
