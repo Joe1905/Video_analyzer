@@ -7,13 +7,39 @@ from unittest.mock import patch
 
 from playwright.sync_api import sync_playwright
 
+import proxy_pool
 import tiktok_studio_publish as publish
 
 
 def main() -> None:
     product_id = "1732591319412675493"
     label = "Rechargeable RC Bulldozer & Ma"
-    with sync_playwright() as playwright, TemporaryDirectory() as directory:
+    with TemporaryDirectory() as directory, patch.object(proxy_pool, "DATA_DIR", Path(directory)), patch.object(
+        proxy_pool, "DB_PATH", Path(directory) / "proxy_pool.sqlite"
+    ), sync_playwright() as playwright:
+        proxy_pool.create_product({"product_id": product_id, "product_name": "pop工程车"})
+        now = proxy_pool.now_iso()
+        with proxy_pool.connect() as conn:
+            pool = conn.execute("INSERT INTO proxy_profiles(name, created_at, updated_at) VALUES ('pool', ?, ?)", (now, now)).lastrowid
+            account = conn.execute(
+                "INSERT INTO tiktok_accounts(username, proxy_profile_id, created_at, updated_at) VALUES ('test', ?, ?, ?)",
+                (pool, now, now),
+            ).lastrowid
+            conn.execute(
+                "INSERT INTO publish_assets(id, account_id, original_name, stored_path, created_at) VALUES ('asset', ?, 'test.mp4', 'test.mp4', ?)",
+                (account, now),
+            )
+            for status in ("queued", "product_link_failed"):
+                conn.execute(
+                    """INSERT INTO publish_jobs(id, account_id, proxy_profile_id, asset_id, product_link, status, scheduled_at, created_at, updated_at)
+                       VALUES (?, ?, ?, 'asset', ?, ?, ?, ?, ?)""",
+                    (status, account, pool, product_id, status, now, now, now),
+                )
+        assert proxy_pool.delete_product(product_id)["products"] == []
+        jobs = publish.list_jobs(account)["jobs"]
+        assert {(job["status"], job["product_link"]) for job in jobs} == {
+            ("queued", product_id), ("product_link_failed", product_id)
+        }
         browser = playwright.chromium.launch(headless=True, args=["--no-sandbox"])
         page = browser.new_page()
         page.route("**/*", lambda route: route.abort())
@@ -37,9 +63,7 @@ def main() -> None:
                   </div>
                 </div>
             """)
-            product = {"product_id": product_id, "product_name": "pop工程车"}
-            with patch.object(publish, "_selected_product", return_value=product):
-                assert publish._add_product_link(page, product_id, Path(directory)) is False
+            assert publish._add_product_link(page, jobs[0]["product_link"], Path(directory)) is False
             assert page.locator("input[type=radio]").is_checked()
             assert page.get_by_text(label, exact=True).filter(visible=True).count() == 2
 
@@ -54,7 +78,7 @@ def main() -> None:
             assert publish._wait_for_linked_product(page, label, 10) is None
             page.set_content(f"<table><tr><td>{product_id}0</td></tr></table>")
             assert publish._find_product_row(page, product_id) is None
-            print("PASS: exact product ID selection and renamed-label binding regression")
+            print("PASS: catalog deletion preserves queued and retryable jobs, exact ID binding and renamed labels")
         finally:
             browser.close()
 

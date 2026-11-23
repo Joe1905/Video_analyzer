@@ -2377,21 +2377,9 @@ def delete_product(product_id: str) -> dict[str, Any]:
     if not cleaned_id:
         raise ValueError("product_id is required")
     with connect() as conn:
-        existing = conn.execute("SELECT product_id FROM tiktok_products WHERE product_id = ?", (cleaned_id,)).fetchone()
-        if not existing:
+        deleted = conn.execute("DELETE FROM tiktok_products WHERE product_id = ?", (cleaned_id,))
+        if not deleted.rowcount:
             raise ValueError("通用商品不存在或已被删除")
-        pending = conn.execute(
-            """
-            SELECT id FROM publish_jobs
-            WHERE product_link = ? AND deleted_at = ''
-              AND status NOT IN ('published','scheduled_on_tiktok','cancelled','dry_run')
-            LIMIT 1
-            """,
-            (cleaned_id,),
-        ).fetchone()
-        if pending:
-            raise ValueError("商品仍被待处理或可重试的发布任务使用，请先移除任务中的商品")
-        conn.execute("DELETE FROM tiktok_products WHERE product_id = ?", (cleaned_id,))
         conn.commit()
     return {"deleted_product_id": cleaned_id, **list_products()}
 
