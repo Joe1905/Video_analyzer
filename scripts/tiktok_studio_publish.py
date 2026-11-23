@@ -1712,15 +1712,19 @@ def _set_video_file(page: Any, video: Path, display: str = "", log_dir: Path | N
 
 
 def _selected_product(product_id: str) -> dict[str, Any]:
+    product_id = product_id.strip()
     conn = proxy_pool.connect()
     try:
         row = conn.execute(
             "SELECT product_id, product_name FROM tiktok_products WHERE product_id = ?",
-            (_clean_text(product_id, 120),),
+            (product_id,),
         ).fetchone()
     finally:
         conn.close()
     if not row:
+        # A job keeps the selected ID even after the product leaves the catalog.
+        if re.fullmatch(r"[0-9]{1,120}", product_id):
+            return {"product_id": product_id, "product_name": ""}
         raise ProductLinkUnavailable(f"公共商品库中未找到商品 ID：{product_id}")
     return {"product_id": str(row["product_id"]), "product_name": str(row["product_name"])}
 
