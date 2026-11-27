@@ -88,7 +88,7 @@ MCP_CHAT_CONFIGS = {
         "default_port": 4101,
         "data_dir": SELLERSPRITE_CHAT_DATA_DIR,
         "mcp_url_env": "SELLERSPRITE_MCP_URL",
-        "default_mcp_url": "https://mcp.sellersprite.com/mcp",
+        "default_mcp_url": "https://mcp.sellersprite.com/v2/mcp",
         "cache_ttl_env": "SELLERSPRITE_CACHE_TTL_SECONDS",
     },
     "fastmoss": {
@@ -141,6 +141,8 @@ from sellersprite_official_skill import (
     official_sellersprite_skill_enabled,
 )
 from sellersprite_evidence_renderer import (
+    SELLERSPRITE_TOOL_TITLES,
+    SELLERSPRITE_V2_TOOLS,
     render_sellersprite_current_evidence,
     render_sellersprite_evidence_document,
     sellersprite_business_payload,
@@ -5143,6 +5145,9 @@ FASTMOSS_PRODUCT_DEEP_DIVE_TOOLS: tuple[tuple[str, str], ...] = (
 SELLERSPRITE_ASIN_TOOLS = {
     "asin_detail", "asin_detail_with_coupon_trend", "asin_sales_trend", "keepa_info", "review",
     "traffic_source", "traffic_keyword", "traffic_listing", "asin_coupon_trend", "asin_prediction",
+} | {
+    name for name, (spec, _) in SELLERSPRITE_V2_TOOLS.items()
+    if spec.capability in {"asin_detail", "asin_review", "asin_traffic"}
 }
 SELLERSPRITE_RESEARCH_TOOLS = {
     "keyword_research", "keyword_research_trends", "product_research", "market_research",
@@ -5151,7 +5156,7 @@ SELLERSPRITE_RESEARCH_TOOLS = {
     "market_ratings_count_distribution", "market_listing_date_distribution", "market_listing_trend_distribution",
     "market_seller_country_distribution", "market_seller_type_concentration", "market_seller_concentration",
     "aba_research_weekly", "aba_research_monthly", "aba_research_trend", "google_trend",
-}
+} | (SELLERSPRITE_V2_TOOLS.keys() - SELLERSPRITE_ASIN_TOOLS)
 SELLERSPRITE_SEMANTIC_DIAGNOSTICS_LOGGED = False
 
 
@@ -5634,7 +5639,7 @@ def log_sellersprite_semantic_diagnostics_once() -> None:
     SELLERSPRITE_SEMANTIC_DIAGNOSTICS_LOGGED = True
     try:
         diagnostics = sellersprite_semantic_registry_diagnostics(
-            list_mcp_bridge_tools("sellersprite")
+            list_mcp_bridge_tools("sellersprite"), v2=sellersprite_mcp_v2()
         )
     except Exception as exc:
         print(
@@ -6100,6 +6105,8 @@ MCP_TOOL_WORD_LABELS = {
 def tool_label(name: str) -> str:
     if name in MCP_TOOL_LABELS:
         return MCP_TOOL_LABELS[name]
+    if name in SELLERSPRITE_V2_TOOLS:
+        return SELLERSPRITE_TOOL_TITLES[name]
     parts = [part for part in re.split(r"[_\-]+", str(name or "")) if part]
     translated = [MCP_TOOL_WORD_LABELS.get(part.lower(), part) for part in parts]
     return " / ".join(translated) if translated else str(name or "")
@@ -6451,6 +6458,12 @@ def execute_prefixed_tool(tool_id: str, args: dict[str, Any], region: str | None
                 print(f"[CHAT] normalized {tool_id} arguments: {runtime_normalization}", flush=True)
             normalized_args = apply_mcp_region_default(chat_type, name, normalized_args, region)
             result = mcp_bridge_request(chat_type, "tools/call", {"name": name, "arguments": normalized_args})
+            if chat_type == "sellersprite" and result.get("isError"):
+                structured = result.get("structuredContent")
+                error = structured.get("error") if isinstance(structured, dict) else None
+                message = error.get("message") if isinstance(error, dict) else error
+                return {"ok": False, "elapsed": round(time.monotonic() - started, 3), "data": result,
+                        "error": message or mcp_text_content(result) or "SellerSprite MCP 工具调用失败。"}
             return {"ok": True, "elapsed": round(time.monotonic() - started, 3), "data": result}
         return {"ok": False, "elapsed": round(time.monotonic() - started, 3), "error": f"Unknown tool domain: {domain}"}
     except Exception as exc:
@@ -6625,7 +6638,10 @@ def normalize_prefixed_tool_result(tool_id: str, result: dict[str, Any]) -> dict
         value = envelope.get("structuredContent")
         if value is None:
             text = mcp_text_content(result)
-            parsed = parse_mcp_text_content(text)
+            envelope = result.get("data")
+            parsed = envelope.get("structuredContent") if domain == "sellersprite" and isinstance(envelope, dict) else None
+            if parsed is None:
+                parsed = parse_mcp_text_content(text)
             value = parsed if parsed is not None else text
         ok = result.get("ok") is True and not envelope.get("isError")
         return {"ok": ok, "tool_domain": domain, "tool_name": name,
@@ -7019,10 +7035,11 @@ def current_chat_tool_evidence(
     raw_result: Any = None,
 ) -> str:
     evidence = _chat_tool_evidence_payload(tool_name, result, arguments)
-    raw_mcp_text = mcp_text_content(raw_result)
-    raw_mcp_data = parse_mcp_text_content(raw_mcp_text) if raw_mcp_text else None
-    if raw_mcp_data is not None:
-        evidence["data"] = raw_mcp_data
+    if not (str(tool_name or "").startswith("sellersprite__") and isinstance(result, dict) and "mcp_data" in result):
+        raw_mcp_text = mcp_text_content(raw_result)
+        raw_mcp_data = parse_mcp_text_content(raw_mcp_text) if raw_mcp_text else None
+        if raw_mcp_data is not None:
+            evidence["data"] = raw_mcp_data
     evidence = _current_chat_evidence_value(evidence)
     if str(tool_name or "").startswith("sellersprite__"):
         rendered = render_sellersprite_current_evidence(evidence)
@@ -12458,11 +12475,13 @@ def sellersprite_official_skill_route(user_text: str = "") -> dict[str, Any]:
 def sellersprite_official_skill_tool_ids(
     enabled_tool_ids: set[str] | None,
 ) -> set[str]:
-    """Expose the complete SellerSprite catalog and no other tool domain."""
+    """Expose the SellerSprite catalog supported by the active connector."""
+    v2 = sellersprite_mcp_v2()
     return {
         tool_id
         for tool_id in set(enabled_tool_ids or set())
         if split_prefixed_tool_id(tool_id)[0] == "sellersprite"
+        and (not v2 or split_prefixed_tool_id(tool_id)[1] in SELLERSPRITE_V2_TOOLS)
     }
 
 
@@ -12747,6 +12766,19 @@ def run_chat_deepseek(store: ChatStore, session, assistant_msg, user_text: str, 
             messages.append({
                 "role": "system",
                 "content": market_default,
+                "_context_scope": "system",
+            })
+        if sellersprite_official_skill_chain and sellersprite_mcp_v2():
+            messages.append({
+                "role": "system",
+                "content": (
+                    "已接入 SellerSprite MCP V2。按官方 Skill 的业务步骤执行，工具名和参数以当前暴露的 V2 schema 为准。"
+                    "旧 Skill 中的 product_research 使用 sellersprite__asin_list，product_node 使用 sellersprite__category_search，"
+                    "market_research 使用 sellersprite__category_stats_list，类目深入分析使用 sellersprite__category_report_detail，"
+                    "keyword_research 可按目标使用 sellersprite__keyword_related_list 或 sellersprite__keyword_batch_info，"
+                    "review 使用 sellersprite__asin_review_list，关键词反查使用 sellersprite__keyword_asin_list。"
+                    "商品详情 asin_detail 的 asins 为数组。V2 已移除商标查询，直接说明该项不可用。"
+                ),
                 "_context_scope": "system",
             })
     else:
@@ -13804,6 +13836,12 @@ def mcp_chat_config(chat_type: str) -> dict[str, Any]:
     return MCP_CHAT_CONFIGS[chat_type]
 
 
+def sellersprite_mcp_v2() -> bool:
+    config = mcp_chat_config("sellersprite")
+    url = os.getenv(config["mcp_url_env"]) or config["default_mcp_url"]
+    return urlparse(url).path.rstrip("/") == "/v2/mcp"
+
+
 def mcp_chat_port(chat_type: str) -> int:
     config = mcp_chat_config(chat_type)
     try:
@@ -13860,7 +13898,7 @@ def ensure_mcp_chat_server(chat_type: str) -> tuple[bool, str]:
                 "MCP_CHAT_BASE_PATH": str(config["base_path"]),
                 "MCP_REMOTE_URL": os.getenv(str(config["mcp_url_env"]), str(config["default_mcp_url"])),
                 "MCP_CACHE_TTL_SECONDS": os.getenv(str(config["cache_ttl_env"]), "86400"),
-                "SELLERSPRITE_MCP_URL": os.getenv("SELLERSPRITE_MCP_URL", "https://mcp.sellersprite.com/mcp"),
+                "SELLERSPRITE_MCP_URL": os.getenv("SELLERSPRITE_MCP_URL", str(MCP_CHAT_CONFIGS["sellersprite"]["default_mcp_url"])),
                 "SELLERSPRITE_CACHE_TTL_SECONDS": os.getenv("SELLERSPRITE_CACHE_TTL_SECONDS", "86400"),
                 "FASTMOSS_MCP_URL": os.getenv("FASTMOSS_MCP_URL", "https://mcp.fastmoss.com/mcp"),
                 "FASTMOSS_CACHE_TTL_SECONDS": os.getenv("FASTMOSS_CACHE_TTL_SECONDS", "86400"),

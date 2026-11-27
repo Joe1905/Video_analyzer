@@ -14,12 +14,13 @@ const MCP_CHAT_TYPE = (process.env.MCP_CHAT_TYPE || "sellersprite").toLowerCase(
 const MCP_CHAT_LABEL = process.env.MCP_CHAT_LABEL || (MCP_CHAT_TYPE === "fastmoss" ? "FastMoss" : "SellerSprite");
 const MCP_CHAT_BASE_PATH = process.env.MCP_CHAT_BASE_PATH || (MCP_CHAT_TYPE === "fastmoss" ? "/fastmoss" : "/amazon");
 const SELLERSPRITE_SECRET_KEY = process.env.SELLERSPRITE_SECRET_KEY || "";
-const SELLERSPRITE_MCP_URL = process.env.SELLERSPRITE_MCP_URL || "https://mcp.sellersprite.com/mcp";
+const SELLERSPRITE_MCP_URL = process.env.SELLERSPRITE_MCP_URL || "https://mcp.sellersprite.com/v2/mcp";
 const SELLERSPRITE_CACHE_TTL_SECONDS = Number(process.env.SELLERSPRITE_CACHE_TTL_SECONDS || 86400);
 const FASTMOSS_MCP_API_KEY = process.env.FASTMOSS_MCP_API_KEY || process.env.FASTMOSS_API_KEY || "";
 const FASTMOSS_MCP_URL = process.env.FASTMOSS_MCP_URL || "https://mcp.fastmoss.com/mcp";
 const FASTMOSS_CACHE_TTL_SECONDS = Number(process.env.FASTMOSS_CACHE_TTL_SECONDS || 86400);
 const MCP_REMOTE_URL = process.env.MCP_REMOTE_URL || (MCP_CHAT_TYPE === "fastmoss" ? FASTMOSS_MCP_URL : SELLERSPRITE_MCP_URL);
+const SELLERSPRITE_V2 = MCP_CHAT_TYPE === "sellersprite" && /\/v2\/mcp\/?(?:[?#]|$)/.test(MCP_REMOTE_URL);
 const MCP_CACHE_TTL_SECONDS = Number(process.env.MCP_CACHE_TTL_SECONDS || (MCP_CHAT_TYPE === "fastmoss" ? FASTMOSS_CACHE_TTL_SECONDS : SELLERSPRITE_CACHE_TTL_SECONDS));
 const PUBLIC_DIR = path.join(__dirname, "public");
 const DATA_DIR = process.env.DATA_DIR || path.join(__dirname, "data");
@@ -154,16 +155,22 @@ const USER_GUIDE_MESSAGE = [
 class RemoteMcpClient {
   constructor() {
     this.initialized = false;
+    this.initializing = null;
     this.cachedTools = null;
     this.sessionId = null;
+    this.protocolVersion = null;
+    this.remoteToolNames = new Map();
   }
 
-  async request(method, params = {}) {
+  async request(method, params = {}, notification = false) {
     ensureMcpConfigured();
-    const payload = { jsonrpc: "2.0", id: randomUUID(), method, params };
+    const payload = { jsonrpc: "2.0", method, params };
+    if (!notification) payload.id = randomUUID();
+    const headers = mcpRequestHeaders(this.sessionId);
+    if (this.protocolVersion) headers["mcp-protocol-version"] = this.protocolVersion;
     const response = await fetch(mcpRequestUrl(), {
       method: "POST",
-      headers: mcpRequestHeaders(this.sessionId),
+      headers,
       body: JSON.stringify(payload),
     });
 
@@ -171,32 +178,79 @@ class RemoteMcpClient {
     if (nextSessionId) this.sessionId = nextSessionId;
     const text = await response.text();
     const data = parseMcpResponse(text);
-    if (!response.ok) throw new Error(data?.error?.message || data?.message || `${MCP_CHAT_LABEL} MCP request failed: ${response.status}`);
+    if (!response.ok) {
+      const error = new Error(data?.error?.message || (!SELLERSPRITE_V2 && data?.message) || `${MCP_CHAT_LABEL} MCP request failed: ${response.status}`);
+      error.status = response.status;
+      throw error;
+    }
     if (data?.error) throw new Error(data.error.message || `${MCP_CHAT_LABEL} MCP request failed.`);
+    if (SELLERSPRITE_V2 && !notification && data?.id !== payload.id) {
+      throw new Error("SellerSprite MCP returned an invalid JSON-RPC response.");
+    }
     return data?.result ?? data;
   }
 
   async initialize() {
     if (this.initialized) return;
-    await this.request("initialize", {
-      protocolVersion: "2024-11-05",
+    if (!this.initializing) this.initializing = this.openSession();
+    try {
+      await this.initializing;
+    } finally {
+      this.initializing = null;
+    }
+  }
+
+  async openSession() {
+    this.sessionId = null;
+    this.protocolVersion = null;
+    const initialized = await this.request("initialize", {
+      protocolVersion: SELLERSPRITE_V2 ? "2025-03-26" : "2024-11-05",
       capabilities: {},
       clientInfo: { name: `${MCP_CHAT_TYPE}-deepseek-v4-pro`, version: "0.3.0" },
     });
+    if (SELLERSPRITE_V2) {
+      this.protocolVersion = initialized.protocolVersion;
+      await this.request("notifications/initialized", {}, true);
+    }
     this.initialized = true;
   }
 
   async listTools() {
     if (this.cachedTools) return this.cachedTools;
-    await this.initialize();
-    const result = await this.request("tools/list", {});
-    this.cachedTools = Array.isArray(result.tools) ? result.tools : [];
+    const result = await this.sessionRequest("tools/list", {});
+    const tools = Array.isArray(result.tools) ? result.tools : [];
+    this.cachedTools = SELLERSPRITE_V2 ? tools.flatMap(tool => {
+      const name = tool.name.replaceAll(".", "_");
+      // The external gateway can discover and execute tools outside SellerSprite's Amazon catalog.
+      if (name.startsWith("external_")) return [];
+      this.remoteToolNames.set(name, tool.name);
+      return [{ ...tool, name }];
+    }) : tools;
     return this.cachedTools;
   }
 
   async callTool(name, args) {
+    if (SELLERSPRITE_V2) {
+      await this.listTools();
+      const remoteName = this.remoteToolNames.get(name);
+      if (!remoteName) throw new Error(`Unknown SellerSprite V2 tool: ${name}`);
+      name = remoteName;
+    }
+    return this.sessionRequest("tools/call", { name, arguments: args || {} });
+  }
+
+  async sessionRequest(method, params) {
     await this.initialize();
-    return this.request("tools/call", { name, arguments: args || {} });
+    const sessionId = this.sessionId;
+    try {
+      return await this.request(method, params);
+    } catch (error) {
+      if (!SELLERSPRITE_V2 || !sessionId || error.status !== 404) throw error;
+      // Streamable HTTP servers can expire a session while the bridge remains up.
+      if (this.sessionId === sessionId) this.initialized = false;
+      await this.initialize();
+      return this.request(method, params);
+    }
   }
 }
 
@@ -518,6 +572,7 @@ function toDeepSeekTool(tool) {
 }
 
 function parseSellerSpriteToolPayload(result) {
+  if (SELLERSPRITE_V2 && result?.structuredContent) return result.structuredContent;
   const text = result?.content?.find((item) => item?.type === "text")?.text;
   if (!text) return null;
   const parsed = safeJsonParse(text, null);
@@ -525,8 +580,11 @@ function parseSellerSpriteToolPayload(result) {
 }
 
 function getSellerSpriteToolError(result) {
-  if (result?.isError) return { code: "MCP_TOOL_ERROR", message: `${MCP_CHAT_LABEL} MCP \u5de5\u5177\u8fd4\u56de\u9519\u8bef\u3002` };
   const payload = parseSellerSpriteToolPayload(result);
+  if (SELLERSPRITE_V2 && payload?.error) {
+    return { code: payload.error.code || "MCP_TOOL_ERROR", message: payload.error.message || "SellerSprite MCP 工具调用失败。" };
+  }
+  if (result?.isError) return { code: "MCP_TOOL_ERROR", message: `${MCP_CHAT_LABEL} MCP \u5de5\u5177\u8fd4\u56de\u9519\u8bef\u3002` };
   if (!payload) return null;
   const code = String(payload.code || "");
   const message = String(payload.message || "");

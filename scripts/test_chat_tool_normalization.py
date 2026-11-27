@@ -1741,16 +1741,69 @@ def test_provider_profiles_use_aggregated_sellersprite_and_staged_fastmoss_tools
     assert staged == {"system__current_time", "fastmoss__search_category_by_words"}
 
 
+def test_sellersprite_v2_structured_results_and_tool_boundary() -> None:
+    names = web_app.SELLERSPRITE_V2_TOOLS
+    assert len(names) == 28
+    assert sellersprite_semantic_registry_diagnostics(
+        [{"name": name} for name in names], v2=True,
+    ) == {"registered": 28, "runtime": 28, "missing_semantics": [], "missing_runtime": []}
+    tool = "sellersprite__asin_detail"
+    original_url = os.environ.get("SELLERSPRITE_MCP_URL")
+    original_request = web_app.mcp_bridge_request
+    original_list = web_app.list_mcp_bridge_tools
+    try:
+        os.environ["SELLERSPRITE_MCP_URL"] = "https://mcp.sellersprite.com/v2/mcp"
+        assert web_app.sellersprite_official_skill_tool_ids({
+            tool, "sellersprite__trademark_detail", "sellersprite__external_call", "fastmoss__product_search",
+        }) == {tool}
+        web_app.list_mcp_bridge_tools = lambda _: [{
+            "name": "asin_detail",
+            "inputSchema": {"type": "object", "properties": {"asins": {}, "marketplace": {}},
+                            "required": ["asins", "marketplace"]},
+        }]
+        reply = {"content": [{"text": "{}"}], "structuredContent": {
+            "items": [{"asin": "B07N7KFHVH", "title": "Migration test product"}], "billing": {"charged": 1},
+        }}
+
+        def call_v2(domain, method, params):
+            assert (domain, method) == ("sellersprite", "tools/call")
+            assert params == {"name": "asin_detail", "arguments": {"asins": ["B07N7KFHVH"], "marketplace": "US"}}
+            return reply
+
+        web_app.mcp_bridge_request = call_v2
+        args = {"asins": ["B07N7KFHVH"]}
+        raw = web_app.execute_prefixed_tool(tool, args, "US")
+        normalized = web_app.normalize_prefixed_tool_result(tool, raw)
+        assert normalized["data_state"] == "data"
+        evidence = web_app.current_chat_tool_evidence(tool, normalized, args, raw)
+        assert "Migration test product" in evidence and "billing" not in evidence
+
+        reply["structuredContent"]["items"] = []
+        normalized = web_app.normalize_prefixed_tool_result(tool, web_app.execute_prefixed_tool(tool, args, "US"))
+        assert normalized["data_state"] == "empty"
+
+        reply.update({"isError": True, "structuredContent": {"error": {"message": "Invalid marketplace"}}})
+        normalized = web_app.normalize_prefixed_tool_result(tool, web_app.execute_prefixed_tool(tool, args, "US"))
+        assert normalized["data_state"] == "error" and normalized["error"] == "Invalid marketplace"
+    finally:
+        if original_url is None:
+            os.environ.pop("SELLERSPRITE_MCP_URL", None)
+        else:
+            os.environ["SELLERSPRITE_MCP_URL"] = original_url
+        web_app.mcp_bridge_request = original_request
+        web_app.list_mcp_bridge_tools = original_list
+
+
 def test_sellersprite_semantic_registry_is_complete_and_lossless() -> None:
-    assert len(SELLERSPRITE_TOOL_SEMANTICS) == 43
+    assert len(SELLERSPRITE_TOOL_SEMANTICS) == 69
     assert set(SELLERSPRITE_TOOL_TITLES) == set(SELLERSPRITE_TOOL_SEMANTICS)
     assert set(SELLERSPRITE_RENDER_SPECS) == set(SELLERSPRITE_TOOL_SEMANTICS)
     diagnostics = sellersprite_semantic_registry_diagnostics(
         [{"name": name} for name in SELLERSPRITE_TOOL_SEMANTICS]
     )
     assert diagnostics == {
-        "registered": 43,
-        "runtime": 43,
+        "registered": 69,
+        "runtime": 69,
         "missing_semantics": [],
         "missing_runtime": [],
     }
@@ -4426,6 +4479,7 @@ if __name__ == "__main__":
     test_fastmoss_close_cross_category_matches_request_confirmation()
     test_provider_profiles_use_aggregated_sellersprite_and_staged_fastmoss_tools()
     test_sellersprite_semantic_registry_is_complete_and_lossless()
+    test_sellersprite_v2_structured_results_and_tool_boundary()
     test_semantic_brace_residue_is_naturalized_or_preserved_and_logged()
     test_semantic_brace_residue_python_mapping_is_naturalized()
     test_sellersprite_semantic_report_and_pro_synthesis()
