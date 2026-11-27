@@ -145,6 +145,7 @@ from sellersprite_evidence_renderer import (
     render_sellersprite_evidence_document,
     sellersprite_business_payload,
     sellersprite_semantic_registry_diagnostics,
+    sellersprite_v2_coverage,
 )
 from commerce_research_planner import (
     eligible_provider_capabilities,
@@ -6393,6 +6394,12 @@ def normalize_mcp_tool_arguments(
     missing = _missing_schema_required_fields(schema, normalized)
     if missing:
         raise ValueError(f"Invalid arguments for {name}: missing required field(s): {', '.join(missing)}")
+    if chat_type == "sellersprite" and name in SELLERSPRITE_V2_TOOLS and schema.get("additionalProperties") is False:
+        unknown = sorted(set(normalized) - properties.keys())
+        if unknown:
+            raise ValueError(
+                f"{name} 不支持参数 {'、'.join(unknown)}。当前 schema 允许：{'、'.join(properties)}。"
+            )
     return normalized, action
 
 
@@ -6638,6 +6645,14 @@ def normalize_prefixed_tool_result(tool_id: str, result: dict[str, Any]) -> dict
                 "mcp_data": value, "data_state": "data" if ok else "error",
                 "evidence_observed": ok, "enough_data": ok,
                 "error": None if ok else result.get("error") or mcp_text_content(result)}
+    if domain == "sellersprite" and name == "asin_prediction_sales" and not result.get("ok"):
+        envelope = result.get("data")
+        structured = envelope.get("structuredContent") if isinstance(envelope, dict) else None
+        error = structured.get("error") if isinstance(structured, dict) else None
+        if isinstance(error, dict) and error.get("code") == "NOT_FOUND" and error.get("retryable") is False:
+            return {"ok": True, "tool_domain": domain, "tool_name": name, "mcp_data": structured,
+                    "data_state": "empty", "evidence_observed": True, "enough_data": False,
+                    "suggested_next_action": "answer_with_limitation"}
     normalized = normalize_tool_result(name, result)
     if isinstance(normalized, dict):
         normalized.setdefault("tool_domain", domain)
@@ -6673,12 +6688,16 @@ def normalize_prefixed_tool_result(tool_id: str, result: dict[str, Any]) -> dict
                 has_content = collection_has_items or non_collection_content
             else:
                 business_value = sellersprite_business_payload(content_value)
-                collection_found, collection_has_items = mcp_collection_content_state(business_value)
-                non_collection_content = mcp_non_collection_evidence_present(business_value)
-                has_content = (
-                    collection_has_items or non_collection_content
-                    if collection_found else payload_has_content(business_value)
-                )
+                coverage = sellersprite_v2_coverage(name, business_value)
+                if coverage is not None:
+                    has_content = any(coverage.values())
+                else:
+                    collection_found, collection_has_items = mcp_collection_content_state(business_value)
+                    non_collection_content = mcp_non_collection_evidence_present(business_value)
+                    has_content = (
+                        collection_has_items or non_collection_content
+                        if collection_found else payload_has_content(business_value)
+                    )
             if text:
                 normalized["mcp_text_preview"] = text[:4000]
             if parsed is not None:
@@ -12771,6 +12790,8 @@ def run_chat_deepseek(store: ChatStore, session, assistant_msg, user_text: str, 
                     "keyword_research 可按目标使用 sellersprite__keyword_related_list 或 sellersprite__keyword_batch_info，"
                     "review 使用 sellersprite__asin_review_list，关键词反查使用 sellersprite__keyword_asin_list。"
                     "商品详情 asin_detail 的 asins 为数组。V2 已移除商标查询，直接说明该项不可用。"
+                    "参数校验失败时按返回的校验信息修正一次；明确无数据时不要重复同一查询。"
+                    "报告以证据中的实际数据覆盖和返回日期为准，逐项标明局部缺失；父体无月度数据时，仍须使用子体已返回的月度数据。"
                 ),
                 "_context_scope": "system",
             })
