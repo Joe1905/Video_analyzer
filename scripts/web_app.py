@@ -6638,10 +6638,7 @@ def normalize_prefixed_tool_result(tool_id: str, result: dict[str, Any]) -> dict
         value = envelope.get("structuredContent")
         if value is None:
             text = mcp_text_content(result)
-            envelope = result.get("data")
-            parsed = envelope.get("structuredContent") if domain == "sellersprite" and isinstance(envelope, dict) else None
-            if parsed is None:
-                parsed = parse_mcp_text_content(text)
+            parsed = parse_mcp_text_content(text)
             value = parsed if parsed is not None else text
         ok = result.get("ok") is True and not envelope.get("isError")
         return {"ok": ok, "tool_domain": domain, "tool_name": name,
@@ -6661,7 +6658,10 @@ def normalize_prefixed_tool_result(tool_id: str, result: dict[str, Any]) -> dict
                 })
                 return normalized
             text = mcp_text_content(result)
-            parsed = parse_mcp_text_content(text)
+            envelope = result.get("data")
+            parsed = envelope.get("structuredContent") if domain == "sellersprite" and isinstance(envelope, dict) else None
+            if parsed is None:
+                parsed = parse_mcp_text_content(text)
             content_error = fastmoss_mcp_content_error(result, text, parsed) if domain == "fastmoss" else ""
             if content_error:
                 normalized.update({
