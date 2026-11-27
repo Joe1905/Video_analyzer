@@ -1759,7 +1759,7 @@ def test_sellersprite_v2_structured_results_and_tool_boundary() -> None:
         web_app.list_mcp_bridge_tools = lambda _: [{
             "name": "asin_detail",
             "inputSchema": {"type": "object", "properties": {"asins": {}, "marketplace": {}},
-                            "required": ["asins", "marketplace"]},
+                            "required": ["asins", "marketplace"], "additionalProperties": False},
         }]
         reply = {"content": [{"text": "{}"}], "structuredContent": {
             "items": [{"asin": "B07N7KFHVH", "title": "Migration test product"}], "billing": {"charged": 1},
@@ -1778,6 +1778,11 @@ def test_sellersprite_v2_structured_results_and_tool_boundary() -> None:
         evidence = web_app.current_chat_tool_evidence(tool, normalized, args, raw)
         assert "Migration test product" in evidence and "billing" not in evidence
 
+        raw = web_app.execute_prefixed_tool(tool, {**args, "aschen": "x"}, "US")
+        normalized = web_app.normalize_prefixed_tool_result(tool, raw)
+        assert normalized["data_state"] == "error" and "不支持参数 aschen" in normalized["error"]
+        assert "当前 schema 允许" in web_app.current_chat_tool_evidence(tool, normalized, args, raw)
+
         reply["structuredContent"]["items"] = []
         normalized = web_app.normalize_prefixed_tool_result(tool, web_app.execute_prefixed_tool(tool, args, "US"))
         assert normalized["data_state"] == "empty"
@@ -1792,6 +1797,44 @@ def test_sellersprite_v2_structured_results_and_tool_boundary() -> None:
             os.environ["SELLERSPRITE_MCP_URL"] = original_url
         web_app.mcp_bridge_request = original_request
         web_app.list_mcp_bridge_tools = original_list
+
+
+def test_sellersprite_v2_report_preserves_records_and_distinguishes_empty_series() -> None:
+    args = {"marketplace": "US", "asin": "B0GYPVC55H"}
+    cases = [
+        ("asin_sales_trend", {"series": {"parentSales": [], "childSales": [{"date": "2026-10", "value": 200}]}},
+         ("parentSales：0 条", "childSales：1 条", "子体月销量快照", "200")),
+        ("keepa_trend", {"ts": [1790812800, 1790899200], "series": {"price": [139, 132], "bsr": [None, None]}},
+         ("时间轴包含 2 个点", "price：2 条", "bsr：0 条", "139", "132")),
+        ("ads_insights_lookup", {"campaigns": [{"campaignId": "CAMPAIGN123", "type": "SP"}],
+                                  "groups": [{"adId": "AD123", "history": [{"beginDate": "2026-10-01", "keywordsCount": 17}]}]},
+         ("campaigns：1 条", "groups：1 条", "CAMPAIGN123", "AD123", "关键词数量")),
+        ("category_trend", {"metrics": [{"metric": "price", "buckets": [{"label": "150-200", "sales": 59}]}]},
+         ("price：1 条", "分布区间", "150-200", "59")),
+        ("asin_prediction_sales", {"daily": [{"date": "2026-10-01", "predictedSales": 0}]},
+         ("daily：1 条", "逐日历史估算", "历史估算销量")),
+    ]
+    for name, payload, expected in cases:
+        tool_id = "sellersprite__" + name
+        raw = {"ok": True, "data": {"structuredContent": payload}}
+        normalized = web_app.normalize_prefixed_tool_result(tool_id, raw)
+        assert normalized["data_state"] == "data"
+        evidence = web_app.current_chat_tool_evidence(tool_id, normalized, args, raw)
+        assert all(text in evidence for text in expected), (name, evidence)
+
+    tool_id = "sellersprite__asin_sales_trend"
+    raw = {"ok": True, "data": {"structuredContent": {"series": {"parentSales": []}, "snapshot": {"price": 139}}}}
+    normalized = web_app.normalize_prefixed_tool_result(tool_id, raw)
+    assert normalized["data_state"] == "empty"
+    assert "parentSales：0 条" in web_app.current_chat_tool_evidence(tool_id, normalized, args, raw)
+
+    tool_id = "sellersprite__asin_prediction_sales"
+    raw = {"ok": False, "data": {"structuredContent": {"error": {
+        "code": "NOT_FOUND", "message": "ASIN 无预测数据: B0GYPVC55H", "retryable": False,
+    }}}}
+    assert web_app.normalize_prefixed_tool_result(tool_id, raw)["data_state"] == "empty"
+    raw["data"]["structuredContent"]["error"]["retryable"] = True
+    assert web_app.normalize_prefixed_tool_result(tool_id, raw)["data_state"] == "error"
 
 
 def test_sellersprite_semantic_registry_is_complete_and_lossless() -> None:
@@ -4480,6 +4523,7 @@ if __name__ == "__main__":
     test_provider_profiles_use_aggregated_sellersprite_and_staged_fastmoss_tools()
     test_sellersprite_semantic_registry_is_complete_and_lossless()
     test_sellersprite_v2_structured_results_and_tool_boundary()
+    test_sellersprite_v2_report_preserves_records_and_distinguishes_empty_series()
     test_semantic_brace_residue_is_naturalized_or_preserved_and_logged()
     test_semantic_brace_residue_python_mapping_is_naturalized()
     test_sellersprite_semantic_report_and_pro_synthesis()

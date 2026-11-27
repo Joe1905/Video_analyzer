@@ -10,6 +10,7 @@ from __future__ import annotations
 
 import re
 from dataclasses import dataclass
+from datetime import datetime, timezone
 from typing import Any, Iterable, Mapping
 
 from fastmoss_evidence_renderer import (
@@ -179,6 +180,38 @@ SELLERSPRITE_TOOL_TITLES.update({name: title for name, (_, title) in SELLERSPRIT
 SELLERSPRITE_TOOL_CAPABILITIES = {
     name: semantic.capability for name, semantic in SELLERSPRITE_TOOL_SEMANTICS.items()
 }
+
+SELLERSPRITE_V2_FIELD_LABELS = {
+    "metrics": "返回指标", "metric": "指标名称", "series": "指标序列", "ts": "时间戳（UTC 秒）",
+    "value": "指标值", "snapshot": "商品快照", "parent_change_his": "父体变更历史",
+    "parent_asin": "父体商品编号", "data_asin": "数据归属商品编号",
+    "parent_sales": "父体月销量", "child_sales": "子体月销量快照",
+    "parent_sales_amount": "父体月销售额", "child_sales_amount": "子体月销售额",
+    "recent_daily_sales": "近期逐日估算", "daily_sales": "日销量估算", "daily_sales5_ma": "五日移动平均销量",
+    "buybox": "购物车价格", "buy_box": "购物车价格", "deal_price": "促销价", "price_list": "标价",
+    "price_fba": "亚马逊配送价格", "price_fbm": "卖家配送价格", "price_prime": "会员价格",
+    "buy_box_seller_id_history": "购物车卖家历史", "sub_sales_rank": "子类目销量排名",
+    "monthly_sold_history": "子体近一个月销量快照", "coupon_history": "优惠券历史",
+    "one_time_coupon_history": "一次性优惠券历史", "sellers": "卖家数量",
+    "daily": "逐日历史估算", "days": "天数", "predicted_sales": "历史估算销量",
+    "date_range": "日期范围", "start_date": "起始日期", "end_date": "结束日期",
+    "period_start": "统计期开始", "period_end": "统计期结束", "date_label": "周期标签",
+    "avg_daily_sales": "日均历史估算销量", "total_predicted_sales": "区间历史估算销量",
+    "est_daily_sales": "按排名估算日销量", "est_mon_sales": "按排名估算月销量",
+    "campaigns": "广告活动", "groups": "广告组", "campaign_id": "广告活动编号", "ad_id": "广告组编号",
+    "history": "历史记录", "keywords_count": "关键词数量", "begin_date": "开始日期",
+    "interval": "统计粒度", "first_effective_date": "最早有效日期", "last_effective_date": "最近有效日期",
+    "ad_count": "广告组数量", "campaign_count": "广告活动数量", "type": "类型",
+    "buckets": "分布区间", "key": "分组键", "label": "分组名称", "months": "统计月份",
+    "revenue": "销售额", "product_share": "商品数量占比", "asin_share": "商品编号占比",
+    "sales_share": "销量占比", "revenue_share": "销售额占比", "data_month": "数据月份",
+    "total_revenue": "总销售额", "total_sales": "总销量", "avg_bsr": "平均销量排名",
+    "avg_price": "平均售价", "avg_sales": "平均销量", "avg_revenue": "平均销售额",
+    "avg_reviews": "平均评论数", "avg_sellers": "平均卖家数", "products": "商品数量或列表",
+    "brand_concentration": "品牌集中度", "product_concentration": "商品集中度",
+    "seller_concentration": "卖家集中度", "product_count": "商品总数", "sample_products": "样本商品数",
+    "seller_nation_ratios": "卖家来源分布", "nation": "国家或地区", "ratio": "占比",
+}
 SELLERSPRITE_RENDER_SPECS = {
     name: ToolRenderSpec(
         name,
@@ -186,6 +219,7 @@ SELLERSPRITE_RENDER_SPECS = {
         semantic.entity_type,
         evidence_title=SELLERSPRITE_TOOL_TITLES[name],
         contract_source="sellersprite_api",
+        field_labels=SELLERSPRITE_V2_FIELD_LABELS if name in SELLERSPRITE_V2_TOOLS else {},
     )
     for name, semantic in SELLERSPRITE_TOOL_SEMANTICS.items()
 }
@@ -237,6 +271,69 @@ def sellersprite_business_payload(value: Any) -> Any:
     if isinstance(value, Mapping) and isinstance(value.get("billing"), Mapping):
         return {key: item for key, item in value.items() if key not in {"billing", "requestId"}}
     return value
+
+
+def sellersprite_v2_coverage(tool_name: str, data: Any) -> dict[str, int] | None:
+    """Count the returned business records for V2 tools with a defined evidence shape."""
+    if not isinstance(data, Mapping):
+        return None
+    series = data.get("series")
+    if tool_name == "asin_sales_trend" and isinstance(series, Mapping):
+        return {
+            str(metric): sum(isinstance(row, Mapping) and bool(row.get("date"))
+                             and row.get("value") is not None for row in rows)
+            for metric, rows in series.items() if isinstance(rows, list)
+        }
+    if tool_name == "keepa_trend" and isinstance(series, Mapping):
+        axis = data.get("ts")
+        return {
+            str(metric): sum(
+                isinstance(stamp, (int, float)) and 0 <= stamp <= 4102444800 and point not in (None, "")
+                for stamp, point in zip(axis, values)
+            )
+            if isinstance(axis, list) and len(axis) == len(values) else 0
+            for metric, values in series.items() if isinstance(values, list)
+        }
+    if tool_name == "asin_prediction_sales" and isinstance(data.get("daily"), list):
+        return {"daily": sum(isinstance(row, Mapping) and bool(row.get("date"))
+                             and row.get("predictedSales") is not None for row in data["daily"])}
+    if tool_name == "ads_insights_lookup" and any(isinstance(data.get(key), list) for key in ("campaigns", "groups")):
+        return {
+            key: sum(isinstance(row, Mapping) and bool(row.get(id_key)) for row in data[key])
+            if isinstance(data.get(key), list) else 0
+            for key, id_key in (("campaigns", "campaignId"), ("groups", "adId"))
+        }
+    if tool_name == "category_trend" and isinstance(data.get("metrics"), list):
+        return {
+            str(row["metric"]): sum(isinstance(bucket, Mapping) and bool(bucket) for bucket in row["buckets"])
+            if isinstance(row.get("buckets"), list) else 0
+            for row in data["metrics"] if isinstance(row, Mapping) and row.get("metric")
+        }
+    return None
+
+
+def _v2_evidence_notes(tool_name: str, data: Any, coverage: dict[str, int] | None) -> list[str]:
+    if coverage is None:
+        return []
+    notes = ["实际数据覆盖（可用记录数）"]
+    notes.extend(f"- {metric}：{count} 条" for metric, count in coverage.items())
+    if not coverage:
+        notes.append("- 本次没有可用记录。")
+    if tool_name == "asin_sales_trend":
+        notes.append("月度价格、排名、评分和评论数为月末有效值。子体销量为规格快照，父体销量按父体 ASIN 单独判定。")
+    if tool_name == "keepa_trend":
+        axis = data.get("ts")
+        if isinstance(axis, list) and axis and all(isinstance(value, (int, float)) and 0 <= value <= 4102444800 for value in axis):
+            first = datetime.fromtimestamp(min(axis), timezone.utc).date().isoformat()
+            last = datetime.fromtimestamp(max(axis), timezone.utc).date().isoformat()
+            notes.append(f"时间轴包含 {len(axis)} 个点，UTC 日期范围 {first} 至 {last}。与时间轴等长的序列按行对应，空值没有观测。")
+    if tool_name == "asin_prediction_sales":
+        notes.append("逐日销量为历史估算，时间止于最近有估算的日期。")
+    if tool_name == "ads_insights_lookup":
+        notes.append("活动和广告组是当前页返回记录。广告组的归属按各行 ASIN 和活动编号核对。")
+    if tool_name == "category_trend":
+        notes.append("区间数为各指标的分桶数量。类目集中度另取类目分析报告。")
+    return notes
 
 
 def sellersprite_semantic_registry_diagnostics(
@@ -306,6 +403,11 @@ def render_sellersprite_tool_evidence(entry: Mapping[str, Any]) -> RenderedToolE
             diagnostics=[f"{tool_name}: {reason}"],
             fallback=True,
         )
+    data = entry.get("business_data")
+    coverage = sellersprite_v2_coverage(tool_name, data)
+    fence = entry.get("evidence_fence") or {}
+    if coverage is not None and not any(coverage.values()) and fence.get("data_state") != "error" and not entry.get("error"):
+        entry = {**entry, "evidence_fence": {**fence, "data_state": "empty"}}
     renderer = SemanticToolRenderer(
         entry,
         render_specs=SELLERSPRITE_RENDER_SPECS,
@@ -333,6 +435,16 @@ def render_sellersprite_tool_evidence(entry: Mapping[str, Any]) -> RenderedToolE
             diagnostics=[f"{tool_name}: {type(exc).__name__}: {exc}"],
             fallback=True,
         )
+    notes = _v2_evidence_notes(tool_name, data, coverage)
+    if tool_name in SELLERSPRITE_V2_TOOLS:
+        error = entry.get("error")
+        if not error and isinstance(data, Mapping) and isinstance(data.get("error"), Mapping):
+            error = data["error"].get("message")
+        if error:
+            notes.append("接口反馈：" + re.sub(r"\s+", " ", str(error)).strip()[:350])
+    if notes:
+        title, _, body = result.markdown.partition("\n")
+        result.markdown = "\n\n".join((title, "\n".join(notes), body.lstrip("\n")))
     return result
 
 

@@ -109,6 +109,7 @@ class ToolRenderSpec:
     evidence_title: str = "业务证据"
     contract_source: str = "mcp_runtime"
     report_included: bool = True
+    field_labels: Mapping[str, str] = field(default_factory=dict)
 
 
 FASTMOSS_TOOL_TITLES: dict[str, str] = {
@@ -1821,7 +1822,7 @@ class SemanticToolRenderer:
         ):
             self._exclude_value(value, path, f"{normalized} 仅供接口审计，不参与报告推理")
             return None
-        label = _known_field_label(key)
+        label = self.spec.field_labels.get(normalized) or _known_field_label(key)
         if label is None and self.strict_contract:
             self._exclude_value(value, path, f"{normalized or key} 尚无经核验的自然语言字段契约")
             self.diagnostics.append(f"{self.tool_name}: 仅审计字段 {normalized or key}")
