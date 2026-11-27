@@ -9,6 +9,7 @@ entity type and a lossless Markdown representation for the report model.
 from __future__ import annotations
 
 import re
+from collections import Counter
 from dataclasses import dataclass
 from datetime import datetime, timezone
 from typing import Any, Iterable, Mapping
@@ -331,6 +332,16 @@ def _v2_evidence_notes(tool_name: str, data: Any, coverage: dict[str, int] | Non
         notes.append("逐日销量为历史估算，时间止于最近有估算的日期。")
     if tool_name == "ads_insights_lookup":
         notes.append("活动和广告组的记录数仅代表本次返回页。按各行 ASIN 和活动编号核对归属，只有变体关系已验证时才能把其他 ASIN 归到同一父体。")
+        groups = data.get("groups")
+        if isinstance(groups, list):
+            counts = Counter(
+                str(row["asin"]) if re.fullmatch(r"[A-Z0-9]{10}", str(row.get("asin") or "")) else "归属未提供"
+                for row in groups if isinstance(row, Mapping) and row.get("adId")
+            )
+            if counts:
+                notes.append("广告组按 ASIN 的程序统计（直接引用这些条数）：" + "，".join(
+                    f"{asin} {count} 条" for asin, count in counts.most_common()
+                ) + "。")
     if tool_name == "category_trend":
         notes.append("区间数为当前统计期和类目样本中返回的分桶数量。类目集中度另取类目分析报告。")
     return notes
