@@ -14,6 +14,7 @@ import tarfile
 import tempfile
 from pathlib import Path
 from types import SimpleNamespace
+from unittest.mock import patch
 
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT / "scripts"))
@@ -1836,6 +1837,47 @@ def test_sellersprite_v2_report_preserves_records_and_distinguishes_empty_series
     assert web_app.normalize_prefixed_tool_result(tool_id, raw)["data_state"] == "empty"
     raw["data"]["structuredContent"]["error"]["retryable"] = True
     assert web_app.normalize_prefixed_tool_result(tool_id, raw)["data_state"] == "error"
+
+
+def test_sellersprite_report_cache_reuses_only_fresh_context_free_answers() -> None:
+    with tempfile.TemporaryDirectory() as temp_dir, patch.dict(os.environ, {
+        "API_CACHE_ENABLED": "1",
+        "API_CACHE_DB": str(Path(temp_dir) / "cache.sqlite"),
+        "SELLERSPRITE_MCP_URL": "https://mcp.sellersprite.com/v2/mcp",
+        "SELLERSPRITE_OFFICIAL_SKILL_ENABLED": "1",
+        "SELLERSPRITE_SECRET_KEY": "report-cache-test-key",
+    }):
+        question = "B0GYPVC55H 分析这个产品"
+        tool_id = "sellersprite__asin_detail"
+        seen = lambda query=question, model="test-model", context=False: web_app.sellersprite_report_cache_request(
+            "amazon", query, "deepseek", model, {tool_id}, context,
+        )
+        key = seen()
+        assert key and question not in str(key)
+        assert key != seen(model="different-model")
+        assert seen(context=True) is None
+        assert seen(query="重新查询 " + question) is None
+        assert seen(query="引用内容:\n" + question) is None
+        assert seen(query="分析市场") is None
+        assert not web_app.load_sellersprite_report_cache(key, 60)
+
+        result = web_app.Message("response", "assistant", "")
+        result.tool_results = [{"tool_name": tool_id, "result": {"ok": True, "data_state": "empty"}}]
+        web_app.save_sellersprite_report_cache(key, "空结果", result, 60)
+        assert not web_app.load_sellersprite_report_cache(key, 60)
+        result.tool_results.append({"tool_name": tool_id, "result": {"ok": True, "data_state": "data"}})
+        result.tool_results.append({"tool_name": "sellersprite__asin_sales_trend", "result": {"ok": False}})
+        web_app.save_sellersprite_report_cache(key, "未恢复的失败", result, 60)
+        assert not web_app.load_sellersprite_report_cache(key, 60)
+        result.tool_results.pop()
+        web_app.save_sellersprite_report_cache(key, "完整报告", result, 60)
+        reused = web_app.load_sellersprite_report_cache(key, 60)
+        assert "报告缓存命中" in reused and reused.endswith("完整报告")
+        assert not web_app.load_sellersprite_report_cache(key, 0)
+        assert not web_app.load_sellersprite_report_cache(seen(model="different-model"), 60)
+        web_app.store_response("sellersprite", web_app.SELLERSPRITE_REPORT_CACHE_ENDPOINT, key,
+                               {"content": "旧报告", "generated_at": 1}, ttl_seconds=60)
+        assert not web_app.load_sellersprite_report_cache(key, 60)
 
 
 def test_sellersprite_semantic_registry_is_complete_and_lossless() -> None:
@@ -4525,6 +4567,7 @@ if __name__ == "__main__":
     test_sellersprite_semantic_registry_is_complete_and_lossless()
     test_sellersprite_v2_structured_results_and_tool_boundary()
     test_sellersprite_v2_report_preserves_records_and_distinguishes_empty_series()
+    test_sellersprite_report_cache_reuses_only_fresh_context_free_answers()
     test_semantic_brace_residue_is_naturalized_or_preserved_and_logged()
     test_semantic_brace_residue_python_mapping_is_naturalized()
     test_sellersprite_semantic_report_and_pro_synthesis()

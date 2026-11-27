@@ -4,6 +4,7 @@ from functools import lru_cache
 import json
 import base64
 import binascii
+import hashlib
 import hmac
 import http.client
 import math
@@ -137,6 +138,7 @@ from fastmoss_official_skill import (
     official_fastmoss_skill_enabled,
 )
 from sellersprite_official_skill import (
+    OFFICIAL_SELLERSPRITE_SKILL_COMMIT,
     load_official_sellersprite_skill_prompt,
     official_sellersprite_skill_enabled,
 )
@@ -12513,11 +12515,74 @@ def sellersprite_official_skill_system_instruction(
     return official_skill_prompt
 
 
-def run_chat_deepseek(store: ChatStore, session, assistant_msg, user_text: str, provider: str = "home", enabled_tool_ids: set[str] | None = None, llm_provider: str = "deepseek", llm_model: str | None = None) -> None:
+SELLERSPRITE_REPORT_CACHE_ENDPOINT = "chat_report_v2"
+
+
+def sellersprite_report_cache_request(
+    provider: str, text: str, llm_provider: str, llm_model: str | None,
+    tool_ids: set[str], has_context: bool,
+) -> dict[str, Any] | None:
+    if (provider != "amazon" or has_context or text.startswith("引用内容:")
+            or not sellersprite_mcp_v2() or not official_sellersprite_skill_enabled() or not _collect_asins(text)):
+        return None
+    if re.search(r"最新|实时|重新|刷新|不.{0,4}缓存|再查|\b(?:fresh|refresh|live|latest|uncached|recheck|bypass cache)\b", text, re.IGNORECASE):
+        return None
+    config = mcp_chat_config("sellersprite")
+    url = os.getenv(config["mcp_url_env"]) or config["default_mcp_url"]
+    credential_scope = hashlib.sha256(json.dumps([url, os.getenv("SELLERSPRITE_SECRET_KEY", "")]).encode()).hexdigest()
+    return {
+        "question": hashlib.sha256(text.encode()).hexdigest(),
+        "model": llm_model,
+        "model_provider": llm_provider,
+        "skill": OFFICIAL_SELLERSPRITE_SKILL_COMMIT,
+        "connector": credential_scope,
+        "tool_ids": sorted(sellersprite_official_skill_tool_ids(tool_ids)),
+    }
+
+
+def save_sellersprite_report_cache(request: dict[str, Any], content: str, assistant_msg: Message, ttl: int) -> None:
+    if not content.strip() or assistant_msg.attachments:
+        return
+    states: dict[str, str] = {}
+    has_data = False
+    for item in assistant_msg.tool_results or []:
+        state = mcp_result_data_state(item.get("result"))
+        states[str(item.get("tool_name") or "")] = state
+        has_data = has_data or state == "data"
+    if has_data and "error" not in states.values():
+        store_response("sellersprite", SELLERSPRITE_REPORT_CACHE_ENDPOINT, request,
+                       {"content": content, "generated_at": time.time()}, ttl_seconds=ttl)
+
+
+def load_sellersprite_report_cache(request: dict[str, Any], ttl: int) -> str:
+    if not ttl:
+        return ""
+    cached = get_cached("sellersprite", SELLERSPRITE_REPORT_CACHE_ENDPOINT, request)
+    if not isinstance(cached, dict):
+        return ""
+    content = cached.get("content")
+    generated_at = cached.get("generated_at")
+    if not (isinstance(content, str) and content.strip() and isinstance(generated_at, (int, float))
+            and 0 <= time.time() - generated_at < ttl):
+        return ""
+    generated = datetime.fromtimestamp(generated_at, ZoneInfo("Asia/Shanghai")).strftime("%Y-%m-%d %H:%M")
+    return f"> **报告缓存命中** · 原报告生成于 {generated}（北京时间）\n\n{content}"
+
+
+def run_chat_deepseek(store: ChatStore, session, assistant_msg, user_text: str, provider: str = "home", enabled_tool_ids: set[str] | None = None, llm_provider: str = "deepseek", llm_model: str | None = None, *, report_cache_request: dict[str, Any] | None = None) -> None:
     """Background chat loop with provider-scoped tools and SSE updates."""
     import requests as req
 
     provider = normalize_chat_provider(provider)
+
+    def finish_report(content: str) -> None:
+        if report_cache_request:
+            ttl = _chat_int_setting("SELLERSPRITE_CACHE_TTL_SECONDS", 86400, 0, 86400)
+            if ttl:
+                save_sellersprite_report_cache(report_cache_request, content, assistant_msg, ttl)
+        store.update_message(session, assistant_msg, content, status="done")
+        store.broadcast(session.id, "done", {"messageId": assistant_msg.id, "content": content})
+
     api_key = os.getenv("DEEPSEEK_API_KEY", "")
     api_url = os.getenv("DEEPSEEK_API_URL", "https://api.deepseek.com/v1")
     model = os.getenv("DEEPSEEK_CHAT_MODEL", "deepseek-v4-flash-vision-exp")
@@ -13511,8 +13576,7 @@ def run_chat_deepseek(store: ChatStore, session, assistant_msg, user_text: str, 
                 )
             else:
                 final_content = str(content)
-            store.update_message(session, assistant_msg, final_content, status="done")
-            store.broadcast(session.id, "done", {"messageId": assistant_msg.id, "content": final_content})
+            finish_report(final_content)
             return
         except Exception as exc:
             err_text = str(exc)
@@ -13666,8 +13730,7 @@ def run_chat_deepseek(store: ChatStore, session, assistant_msg, user_text: str, 
                     )
                 else:
                     final_content = content
-                store.update_message(session, assistant_msg, final_content, status="done")
-                store.broadcast(session.id, "done", {"messageId": assistant_msg.id, "content": final_content})
+                finish_report(final_content)
                 return
             print(f"[CHAT] rejected {endpoint} response: tool protocol or empty content", flush=True)
 
@@ -16269,6 +16332,13 @@ class Handler(BaseHTTPRequestHandler):
         except ValueError as exc:
             return json_response(self, HTTPStatus.BAD_REQUEST, {"error": str(exc)})
 
+        report_cache_request = sellersprite_report_cache_request(
+            provider, text, llm_provider, llm_model, enabled_tool_ids, bool(session.messages or attachments or raw_attachments),
+        )
+        cached_report = ""
+        if report_cache_request:
+            ttl = _chat_int_setting("SELLERSPRITE_CACHE_TTL_SECONDS", 86400, 0, 86400)
+            cached_report = load_sellersprite_report_cache(report_cache_request, ttl)
         user_msg = Message(id=str(uuid.uuid4()), role="user", content=text, attachments=attachments)
         store.add_message(session, user_msg)
         if not session.title:
@@ -16276,11 +16346,18 @@ class Handler(BaseHTTPRequestHandler):
             session.title = str(title_seed)[:40] + ("..." if len(str(title_seed)) > 40 else "")
 
         model_text = text or "请分析所附文件。"
-        assistant_msg = Message(id=str(uuid.uuid4()), role="assistant", content="", status="pending")
+        assistant_msg = Message(
+            id=str(uuid.uuid4()), role="assistant", content=cached_report, status="done" if cached_report else "pending",
+        )
         store.add_message(session, assistant_msg)
 
-        thread = threading.Thread(target=run_chat_deepseek, args=(store, session, assistant_msg, model_text, provider, enabled_tool_ids, llm_provider, llm_model), daemon=True)
-        thread.start()
+        if not cached_report:
+            thread = threading.Thread(
+                target=run_chat_deepseek,
+                args=(store, session, assistant_msg, model_text, provider, enabled_tool_ids, llm_provider, llm_model),
+                kwargs={"report_cache_request": report_cache_request}, daemon=True,
+            )
+            thread.start()
         return json_response(self, HTTPStatus.ACCEPTED, {
             "sessionId": session_id,
             "provider": provider,
@@ -16292,7 +16369,8 @@ class Handler(BaseHTTPRequestHandler):
                 "status": user_msg.status,
                 "created_at": user_msg.created_at,
             },
-            "message": {"id": assistant_msg.id, "role": "assistant", "content": "", "status": "pending"},
+            "message": {"id": assistant_msg.id, "role": "assistant", "content": cached_report,
+                        "status": "done" if cached_report else "pending"},
         })
 
     def handle_chat_export_pdf(self) -> None:
