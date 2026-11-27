@@ -98,9 +98,6 @@ SELLERSPRITE_TOOL_SEMANTICS: dict[str, SellerSpriteToolSemantic] = {
     "trademark_detail": _spec("trademark", PROFILE_ENTITY, "trademark"),
 }
 
-SELLERSPRITE_TOOL_CAPABILITIES = {
-    name: semantic.capability for name, semantic in SELLERSPRITE_TOOL_SEMANTICS.items()
-}
 SELLERSPRITE_TOOL_TITLES: dict[str, str] = {
     "aba_research_weekly": "亚马逊品牌分析周度关键词榜",
     "aba_research_monthly": "亚马逊品牌分析月度关键词榜",
@@ -145,6 +142,42 @@ SELLERSPRITE_TOOL_TITLES: dict[str, str] = {
     "trademark_list": "商标检索结果",
     "trademark_stats": "商标统计分布",
     "trademark_detail": "商标详情",
+}
+SELLERSPRITE_V1_TOOL_NAMES = frozenset(SELLERSPRITE_TOOL_SEMANTICS)
+SELLERSPRITE_V2_TOOLS = {
+    "ads_insights_lookup": (_spec("asin_traffic", PROFILE_RECORDS, "asin"), "竞品广告洞察"),
+    "asin_review_list": (_spec("asin_review", PROFILE_RECORDS, "review"), "商品评论样本"),
+    "asin_review_list_extended": (_spec("asin_review", PROFILE_RECORDS, "review"), "扩展商品评论样本"),
+    "asin_detail": (_spec("asin_detail", PROFILE_ENTITY, "asin"), "亚马逊商品详情"),
+    "asin_list": (_spec("product_discovery", PROFILE_RECORDS, "asin"), "商品研究样本"),
+    "asin_sales_trend": (_spec("asin_detail", PROFILE_TREND, "asin"), "亚马逊商品销量趋势"),
+    "asin_related_list": (_spec("asin_traffic", PROFILE_RELATIONSHIP, "asin"), "关联商品列表"),
+    "keepa_trend": (_spec("asin_detail", PROFILE_TREND, "asin"), "商品历史趋势"),
+    "asin_coreKeyword_trend": (_spec("asin_traffic", PROFILE_TREND, "keyword"), "商品核心关键词趋势"),
+    "asin_prediction_sales": (_spec("asin_detail", PROFILE_TREND, "asin"), "商品销量预测"),
+    "asin_content_list": (_spec("asin_detail", PROFILE_RECORDS, "asin"), "商品详情页内容"),
+    "bsr_prediction_sales": (_spec("asin_detail", PROFILE_TREND, "category"), "类目排名对应销量预测"),
+    "category_trend": (_spec("market_validation", PROFILE_TREND, "category"), "类目历史趋势"),
+    "category_top_list": (_spec("market_validation", PROFILE_RECORDS, "category"), "类目榜单"),
+    "category_ai_feature_list": (_spec("market_validation", PROFILE_RECORDS, "category"), "类目人群与使用场景"),
+    "category_search": (_spec("category_resolution", PROFILE_REFERENCE, "category"), "类目节点搜索"),
+    "category_stats_list": (_spec("market_discovery", PROFILE_RECORDS, "category"), "类目市场统计"),
+    "category_report_detail": (_spec("market_validation", PROFILE_ENTITY, "category"), "类目分析报告"),
+    "category_demand_report": (_spec("market_validation", PROFILE_ENTITY, "category"), "类目需求报告"),
+    "category_demand_trend": (_spec("market_validation", PROFILE_TREND, "category"), "类目需求趋势"),
+    "keyword_asin_list": (_spec("asin_traffic", PROFILE_RECORDS, "keyword"), "商品流量关键词"),
+    "keyword_related_list": (_spec("keyword_discovery", PROFILE_RECORDS, "keyword"), "相关关键词研究"),
+    "keyword_conversion_analysis": (_spec("keyword_discovery", PROFILE_RECORDS, "keyword"), "关键词转化分析"),
+    "keyword_trend": (_spec("trend_validation", PROFILE_TREND, "keyword"), "关键词历史趋势"),
+    "keyword_google_trend": (_spec("trend_validation", PROFILE_TREND, "keyword"), "谷歌搜索趋势"),
+    "keyword_batch_info": (_spec("keyword_discovery", PROFILE_RECORDS, "keyword"), "关键词批量指标"),
+    "keyword_aba_list": (_spec("keyword_discovery", PROFILE_RECORDS, "keyword"), "亚马逊品牌分析关键词榜"),
+    "keyword_aba_trend": (_spec("trend_validation", PROFILE_TREND, "keyword"), "亚马逊品牌分析关键词趋势"),
+}
+SELLERSPRITE_TOOL_SEMANTICS.update({name: spec for name, (spec, _) in SELLERSPRITE_V2_TOOLS.items()})
+SELLERSPRITE_TOOL_TITLES.update({name: title for name, (_, title) in SELLERSPRITE_V2_TOOLS.items()})
+SELLERSPRITE_TOOL_CAPABILITIES = {
+    name: semantic.capability for name, semantic in SELLERSPRITE_TOOL_SEMANTICS.items()
 }
 SELLERSPRITE_RENDER_SPECS = {
     name: ToolRenderSpec(
@@ -201,16 +234,21 @@ def sellersprite_business_payload(value: Any) -> Any:
         key in value for key in ("code", "message", "msg", "success", "status")
     ):
         return value.get("data")
+    if isinstance(value, Mapping) and isinstance(value.get("billing"), Mapping):
+        return {key: item for key, item in value.items() if key not in {"billing", "requestId"}}
     return value
 
 
 def sellersprite_semantic_registry_diagnostics(
-    runtime_tools: Iterable[Mapping[str, Any]],
+    runtime_tools: Iterable[Mapping[str, Any]], *, v2: bool | None = None,
 ) -> dict[str, Any]:
     runtime_names = {
         str(tool.get("name") or "") for tool in runtime_tools if tool.get("name")
     }
-    registered = set(SELLERSPRITE_TOOL_SEMANTICS)
+    registered = (
+        set(SELLERSPRITE_TOOL_SEMANTICS) if v2 is None
+        else set(SELLERSPRITE_V2_TOOLS if v2 else SELLERSPRITE_V1_TOOL_NAMES)
+    )
     return {
         "registered": len(registered),
         "runtime": len(runtime_names),
