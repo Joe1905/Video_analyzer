@@ -326,13 +326,13 @@ def _v2_evidence_notes(tool_name: str, data: Any, coverage: dict[str, int] | Non
         if isinstance(axis, list) and axis and all(isinstance(value, (int, float)) and 0 <= value <= 4102444800 for value in axis):
             first = datetime.fromtimestamp(min(axis), timezone.utc).date().isoformat()
             last = datetime.fromtimestamp(max(axis), timezone.utc).date().isoformat()
-            notes.append(f"时间轴包含 {len(axis)} 个点，UTC 日期范围 {first} 至 {last}。与时间轴等长的序列按行对应，空值没有观测。")
+            notes.append(f"时间轴包含 {len(axis)} 个点，UTC 日期范围 {first} 至 {last}。与时间轴等长的序列按行对应。空值仅表示本次没有返回观测值，无法据此确定缺失原因。")
     if tool_name == "asin_prediction_sales":
         notes.append("逐日销量为历史估算，时间止于最近有估算的日期。")
     if tool_name == "ads_insights_lookup":
-        notes.append("活动和广告组是当前页返回记录。广告组的归属按各行 ASIN 和活动编号核对。")
+        notes.append("活动和广告组的记录数仅代表本次返回页。按各行 ASIN 和活动编号核对归属，只有变体关系已验证时才能把其他 ASIN 归到同一父体。")
     if tool_name == "category_trend":
-        notes.append("区间数为各指标的分桶数量。类目集中度另取类目分析报告。")
+        notes.append("区间数为当前统计期和类目样本中返回的分桶数量。类目集中度另取类目分析报告。")
     return notes
 
 
