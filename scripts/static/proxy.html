@@ -3,7 +3,7 @@
 <head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width,initial-scale=1">
-<title>账号 IP 池</title>
+<title>账号运营台</title>
 <style>
 :root{--bg:#f6f8fb;--surface:#fff;--line:#e2e8f0;--line2:#f1f5f9;--text:#0f172a;--muted:#64748b;--brand:#2563eb;--brand2:#1d4ed8;--ok:#059669;--bad:#dc2626;--warn:#d97706;--soft:#eff6ff;--shadow:0 1px 2px rgba(15,23,42,.05)}
 *{box-sizing:border-box;margin:0}html,body{height:100%}body{background:var(--bg);color:var(--text);font-family:"Segoe UI","Microsoft YaHei",system-ui,sans-serif;line-height:1.5;overflow:hidden}button,input,select,textarea{font:inherit;color:inherit}button{min-height:34px;border:1px solid var(--line);border-radius:8px;background:#fff;padding:7px 12px;font-size:13px;font-weight:700;cursor:pointer}button.primary{background:var(--brand);border-color:var(--brand);color:#fff}button.primary:hover{background:var(--brand2)}button.danger{border-color:#fecaca;color:var(--bad)}button.danger.solid{background:var(--bad);border-color:var(--bad);color:#fff}button.ghost{border-color:transparent;background:transparent;color:var(--muted)}input,select,textarea{width:100%;border:1px solid var(--line);border-radius:8px;background:#fff;padding:8px 10px;font-size:13px;outline:none}input:focus,select:focus,textarea:focus{border-color:var(--brand);box-shadow:0 0 0 3px rgba(37,99,235,.1)}input[readonly]{background:#f8fafc;color:#475569}textarea{min-height:96px;resize:vertical;font:12px/1.55 ui-monospace,Consolas,monospace}header{height:60px;display:flex;align-items:center;justify-content:space-between;padding:0 22px;background:rgba(255,255,255,.92);border-bottom:1px solid var(--line)}header h1{font-size:18px}main{height:calc(100vh - 60px);display:grid;grid-template-rows:minmax(0,1fr);padding:14px}.work{display:grid;grid-template-columns:310px 400px minmax(0,1fr);gap:12px;min-height:0}.panel{border:1px solid var(--line);border-radius:8px;background:#fff;min-height:0;overflow:hidden;box-shadow:var(--shadow);display:grid;grid-template-rows:auto minmax(0,1fr)}.head{display:flex;align-items:center;justify-content:space-between;gap:10px;padding:10px 12px;border-bottom:1px solid var(--line);background:var(--line2)}.head h2{font-size:14px}.body{padding:12px;overflow:auto}.stack{display:grid;gap:10px}.row{display:flex;gap:8px;align-items:center;flex-wrap:wrap}.split{display:grid;grid-template-columns:1fr 1fr;gap:8px}.tool-row{display:flex;gap:8px;padding-bottom:12px;margin-bottom:12px;border-bottom:1px solid var(--line)}.icon-btn{width:36px;height:36px;min-height:36px;padding:0;display:inline-grid;place-items:center;border-radius:8px}.icon-btn svg{width:17px;height:17px;stroke:currentColor;fill:none;stroke-width:2;stroke-linecap:round;stroke-linejoin:round}.pool-list{align-content:start}.pool{height:92px;display:grid;grid-template-rows:22px 22px 22px;gap:5px;border:1px solid var(--line);border-radius:8px;padding:10px;background:#fff;cursor:pointer;transition:border-color .15s,background .15s,box-shadow .15s}.pool:hover{border-color:#bfdbfe;box-shadow:0 2px 8px rgba(15,23,42,.06)}.pool.active{border-color:var(--brand);background:var(--soft)}.pool-line{display:flex;align-items:center;justify-content:space-between;gap:10px;min-width:0}.pool-main,.pool-sub{overflow:hidden;text-overflow:ellipsis;white-space:nowrap}.pool-sub{color:var(--muted);font-size:12px}.empty-state{height:100%;min-height:220px;display:grid;place-items:center;text-align:center;color:var(--muted);border:1px dashed var(--line);border-radius:8px;background:#f8fafc;padding:20px}.empty-state b{display:block;color:var(--text);margin-bottom:6px}.muted{color:var(--muted);font-size:12px}.badge{display:inline-flex;align-items:center;border-radius:999px;padding:2px 7px;font-size:12px;font-weight:700;background:#f1f5f9;color:var(--muted)}.badge.ok{background:#ecfdf5;color:var(--ok)}.badge.bad{background:#fef2f2;color:var(--bad)}.badge.warn{background:#fffbeb;color:var(--warn)}table{width:100%;border-collapse:collapse;font-size:13px}th,td{padding:9px 8px;border-bottom:1px solid var(--line);text-align:left;vertical-align:top}th{position:sticky;top:0;background:#fff;color:var(--muted);font-size:12px;z-index:1}tr.selected{background:var(--soft)}.actions{display:flex;gap:6px;flex-wrap:wrap}.status{min-height:36px;border:1px solid var(--line);border-radius:8px;background:var(--line2);padding:8px 10px;color:var(--muted);font-size:12px;overflow-wrap:anywhere}.status.ok{background:#ecfdf5;color:var(--ok);border-color:#a7f3d0}.status.bad{background:#fef2f2;color:var(--bad);border-color:#fecaca}pre{margin:0;white-space:pre-wrap;word-break:break-word;font:12px/1.55 ui-monospace,Consolas,monospace;background:#0f172a;color:#e2e8f0;border-radius:8px;padding:10px;max-height:220px;overflow:auto}.modal{position:fixed;inset:0;display:none;align-items:center;justify-content:center;background:rgba(15,23,42,.42);z-index:20;padding:22px}.modal.open{display:flex}.dialog{width:min(620px,96vw);max-height:92vh;display:grid;grid-template-rows:auto minmax(0,1fr);border:1px solid var(--line);border-radius:8px;background:#fff;box-shadow:0 18px 48px rgba(15,23,42,.2);overflow:hidden}.dialog-head{display:flex;justify-content:space-between;align-items:center;padding:12px 14px;border-bottom:1px solid var(--line);background:var(--line2)}.dialog-body{padding:14px;overflow:auto}.progress{height:8px;border-radius:999px;background:#e2e8f0;overflow:hidden}.progress i{display:block;width:0;height:100%;background:var(--brand);transition:width .25s}.link-btn{display:none;align-items:center;min-height:34px;border-radius:8px;padding:7px 12px;text-decoration:none;font-size:13px;font-weight:700;background:#fff;border:1px solid var(--line);color:var(--brand)}.link-btn.show{display:inline-flex}@media(max-width:1100px){body{overflow:auto}.work{grid-template-columns:1fr;height:auto}.panel{min-height:360px}main{height:auto}}
@@ -19,16 +19,135 @@
 .publish-sources{display:grid;grid-template-columns:minmax(0,1fr) minmax(0,1fr);gap:12px;min-width:0}.publish-sources>.publish-drop,.publish-sources>.ud-entry{width:100%;height:112px;min-width:0;margin:0}.publish-sources>.ud-entry{flex-direction:column;gap:8px;white-space:normal;text-align:center}.publish-sources>.ud-entry svg{width:22px;height:22px}.publish-sources>.ud-entry span{font-size:14px}.publish-sources .publish-drop>div{min-width:0;max-width:100%}.publish-sources #publishFileLabel{overflow:hidden;text-overflow:ellipsis;white-space:nowrap;max-width:100%}@media(max-width:560px){.publish-sources{gap:8px}.publish-sources>.publish-drop,.publish-sources>.ud-entry{padding:10px!important}.publish-sources b,.publish-sources>.ud-entry span{font-size:12px}.publish-sources .muted{font-size:10px}}
 </style>
 <style>.account-actions{min-width:246px}.publish-item.active{background:var(--soft);box-shadow:inset 3px 0 0 var(--brand);border-radius:6px}.publish-viewing .actions{display:none}</style>
+<style>
+.icon{width:18px;height:18px;display:block;fill:none;stroke:currentColor;stroke-width:1.75;stroke-linecap:round;stroke-linejoin:round}
+.app-head{display:flex;align-items:center;justify-content:space-between;padding:0 30px;border-bottom:1px solid var(--line);background:rgba(255,255,255,.94)}
+.brandline{display:flex;align-items:baseline;gap:12px}
+.brandline h1{margin:0;font-size:21px;letter-spacing:-.035em}
+.brandline p{margin:0;color:var(--muted);font-size:13px}
+.head-actions{display:flex;align-items:center;gap:7px}
+.service{display:flex;align-items:center;gap:7px;margin-right:10px;color:var(--muted);font-size:12px}
+.service i{width:7px;height:7px;border-radius:99px;background:var(--green);box-shadow:0 0 0 4px var(--green-soft)}
+.icon-button{width:36px;height:36px;display:grid;place-items:center;border:1px solid var(--line);border-radius:9px;color:#68727f;background:#fff;transition:.16s ease}
+.desk{min-height:calc(100vh - 72px);display:grid;grid-template-columns:270px minmax(0,1fr) 298px;background:var(--sheet)}
+.lane{min-width:0}
+.lane+.lane{border-left:1px solid var(--line)}
+.lane-head{height:72px;display:flex;align-items:center;justify-content:space-between;padding:0 18px;border-bottom:1px solid var(--line);background:#fff}
+.lane-title{display:flex;align-items:center;gap:10px}
+.lane-title h3{margin:0;font-size:13px;letter-spacing:-.02em}
+.lane-title span{color:var(--muted);font-size:10px}
+.tiny-action{display:grid;place-items:center;width:28px;height:28px;border-radius:7px;color:var(--muted);background:transparent}
+.proxy-meta{padding:13px 18px 12px;border-bottom:1px solid var(--line);background:var(--soft)}
+.metric-line{display:flex;justify-content:space-between;align-items:baseline;margin-bottom:9px}
+.metric-line strong{font-size:19px;letter-spacing:-.05em}
+.metric-line span{color:var(--muted);font-size:11px}
+.meter{height:3px;overflow:hidden;border-radius:3px;background:#e8e9ed}
+.meter b{display:block;width:86%;height:100%;border-radius:3px;background:var(--green)}
+.account-head{height:auto;min-height:72px}
+.summary{display:flex;gap:18px}
+.summary-item{display:grid;gap:1px}
+.summary-item b{font-size:16px;letter-spacing:-.04em}
+.summary-item span{color:var(--muted);font-size:10px}
+.account-tools{display:flex;align-items:center;gap:8px;padding:11px 18px;border-bottom:1px solid var(--line);background:var(--soft)}
+.context{display:flex;flex-direction:column;background:#fcfcfb}
+.context-main{padding:18px}
+.context-account{display:flex;align-items:center;gap:10px;padding-bottom:17px;border-bottom:1px solid var(--line)}
+.context-account .person-avatar{width:38px;height:38px;flex-basis:38px;border-radius:11px}
+.context-account b{font-size:13px}
+.context-account small{display:block;margin-top:2px;color:var(--muted);font-size:10px}
+.context-block{padding:16px 0;border-bottom:1px solid var(--line)}
+.context-block h4{margin:0 0 10px;color:var(--muted);font-size:9px;font-weight:800;letter-spacing:.1em;text-transform:uppercase}
+.keyline{display:flex;justify-content:space-between;gap:8px;padding:7px 0;border-top:1px solid #efefeb;font-size:10px}
+body.ui-route-proxy {
+  --accent: #576be8;
+  --accent-soft: #eef0ff;
+  --sheet: #fff;
+  --soft: #fafaf8;
+  --line: #e8e8e4;
+  --brand: #576be8;
+}
+body.ui-route-proxy .ui-nav { z-index: 20; }
+body.ui-route-proxy .proxy-main { padding: 0; overflow: auto; }
+body.ui-route-proxy .page { height: auto; min-height: 100%; padding: 0; }
+body.ui-route-proxy .desk { grid-template-columns: minmax(175px, 19%) minmax(0, 1fr) minmax(250px, 25%); }
+body.ui-route-proxy .lane-head { position: static; background: #fff; }
+body.ui-route-proxy .account-search { min-width: 80px; flex: 1; }
+body.ui-route-proxy .tiny-action { flex: 0 0 auto; }
+body.ui-route-proxy .account-tools { flex-wrap: wrap; }
+body.ui-route-proxy .proxy-lane > .tool-row,
+body.ui-route-proxy .proxy-lane > .pool-list { margin: 12px 14px; }
+body.ui-route-proxy .account-table { overflow: auto; }
+body.ui-route-proxy .account-table table { min-width: 610px; }
+body.ui-route-proxy .person-avatar {
+  display: grid; place-items: center; flex: 0 0 auto;
+  color: var(--brand); background: var(--accent-soft);
+}
+body.ui-route-proxy .context-editor { padding: 0 16px 16px; min-width: 0; }
+body.ui-route-proxy .context-diagnostics pre { height: auto; max-height: 190px; }
+@media (max-width: 1050px) {
+  body.ui-route-proxy .desk { grid-template-columns: minmax(180px, 30%) minmax(0, 1fr); }
+  body.ui-route-proxy .context { grid-column: 1 / -1; }
+}
+@media (max-width: 860px) {
+  body.ui-route-proxy .ui-nav { z-index: 90; }
+  body.ui-route-proxy .desk { grid-template-columns: minmax(0, 1fr); }
+  body.ui-route-proxy .brandline p, body.ui-route-proxy .service { display: none; }
+  body.ui-route-proxy .account-table table { min-width: 0; }
+  body.ui-route-proxy .account-table :is(thead,tr,tbody) { display: block; }
+  body.ui-route-proxy .account-table thead th:not(#feishuSortColumn) { display: none; }
+  body.ui-route-proxy .account-table .account-row { display: grid; grid-template-columns: repeat(2,minmax(0,1fr)); }
+  body.ui-route-proxy .account-table .account-row td { min-width: 0; overflow-wrap: anywhere; }
+  body.ui-route-proxy .account-table .account-row td:last-child { grid-column: 1 / -1; }
+  body.ui-route-proxy .account-table .account-actions { min-width: 0; flex-wrap: wrap; }
+}
+</style>
 </head>
 <body>
-<header><h1>账号 IP 池</h1><nav class="app-nav" aria-label="主导航"></nav></header>
-<main>
-  <section class="work">
-    <aside class="panel"><div class="head"><h2>代理/IP池</h2><button class="primary" onclick="newPool()">新增代理</button></div><div class="body"><div class="tool-row"><button class="icon-btn" onclick="loadAll()" title="刷新代理和账号列表" aria-label="刷新代理和账号列表"><svg viewBox="0 0 24 24"><path d="M21 12a9 9 0 0 1-15.2 6.5"/><path d="M3 12A9 9 0 0 1 18.2 5.5"/><path d="M18 3v4h-4"/><path d="M6 21v-4h4"/></svg></button><button class="icon-btn" onclick="exportMihomo()" title="导出 mihomo 配置片段" aria-label="导出 mihomo 配置片段"><svg viewBox="0 0 24 24"><path d="M12 3v12"/><path d="m7 10 5 5 5-5"/><path d="M5 21h14"/><path d="M5 17v4"/><path d="M19 17v4"/></svg></button></div><div id="poolList" class="stack pool-list"></div></div></aside>
-    <aside class="panel"><div class="head"><h2 id="editorTitle">代理详情</h2><button class="ghost" onclick="clearEditor()">清空</button></div><div class="body stack"><div id="editor"></div><div id="status" class="status">等待操作。</div><pre id="detail">{}</pre></div></aside>
-<section class="panel"><div class="head"><h2>账号管理</h2><div class="row"><input id="search" placeholder="搜索账号/昵称" oninput="renderAccounts()" style="width:180px"><select id="filterStatus" onchange="renderAccounts()" style="width:120px"><option value="">全部状态</option><option value="未绑定">未绑定</option><option value="休眠中">休眠中</option><option value="启动中">启动中</option><option value="已唤醒">已唤醒</option><option value="发布中">发布中</option><option value="采集中">采集中</option><option value="IP不可用">IP不可用</option></select><button class="primary" onclick="newAccount()">新增账号</button></div></div><div class="body" onclick="clearAccountSelection(event)"><table><thead><tr><th>账号</th><th>平台登录</th><th>绑定代理</th><th>状态</th><th id="feishuSortColumn" aria-sort="none"><button id="feishuSortButton" class="sort-head" onclick="toggleFeishuSort(event)" title="按飞书用户名首字母排序" aria-label="按飞书用户名首字母排序">飞书用户</button></th><th>操作</th></tr></thead><tbody id="accountRows"></tbody></table></div></section>
+<div class="ui-app">
+<!-- UI_APP_NAV -->
+<div class="ui-frame">
+  <header class="ui-header app-head"><div class="brandline"><h1>账号运营台</h1><p>代理、会话与内容任务</p></div><div class="head-actions"><span class="service" id="proxyService"><i></i><span>正在同步</span></span><button class="icon-button" onclick="loadAll().catch(error=>setStatus(error.message,'bad'))" title="刷新运行状态" aria-label="刷新运行状态"><svg class="icon"><use href="#i-refresh"/></svg></button></div></header>
+  <div class="ui-main proxy-main">
+  <svg aria-hidden="true" width="0" height="0" style="position:absolute;overflow:hidden">
+    <symbol id="i-play" viewBox="0 0 24 24"><path d="m9 6 8 6-8 6z"/></symbol><symbol id="i-home" viewBox="0 0 24 24"><path d="m3.5 10 8.5-7 8.5 7"/><path d="M5.5 9.5V20h13V9.5M9.5 20v-6h5v6"/></symbol><symbol id="i-chart" viewBox="0 0 24 24"><path d="M5 19V5m0 14h14M9 15v-4m4 4V8m4 7V5"/></symbol><symbol id="i-chat" viewBox="0 0 24 24"><path d="M20 11.5a7.5 7.5 0 0 1-10.8 6.7L4 20l1.8-4.2A7.5 7.5 0 1 1 20 11.5Z"/></symbol><symbol id="i-globe" viewBox="0 0 24 24"><circle cx="12" cy="12" r="8"/><path d="M4 12h16M12 4a12 12 0 0 1 0 16M12 4a12 12 0 0 0 0 16"/></symbol><symbol id="i-plus" viewBox="0 0 24 24"><path d="M12 5v14M5 12h14"/></symbol><symbol id="i-refresh" viewBox="0 0 24 24"><path d="M20 11a8 8 0 1 0 1.2 4.2M20 5v6h-6"/></symbol><symbol id="i-download" viewBox="0 0 24 24"><path d="M12 4v11m0 0 4-4m-4 4-4-4M5 20h14"/></symbol><symbol id="i-search" viewBox="0 0 24 24"><circle cx="10.8" cy="10.8" r="5.8"/><path d="m16 16 4 4"/></symbol><symbol id="i-more" viewBox="0 0 24 24"><circle cx="5" cy="12" r="1"/><circle cx="12" cy="12" r="1"/><circle cx="19" cy="12" r="1"/></symbol><symbol id="i-eye" viewBox="0 0 24 24"><path d="M3.5 12s3-5 8.5-5 8.5 5 8.5 5-3 5-8.5 5-8.5-5-8.5-5Z"/><circle cx="12" cy="12" r="2"/></symbol><symbol id="i-send" viewBox="0 0 24 24"><path d="m4 5 16 7-16 7 3-7-3-7Z"/><path d="M7 12h13"/></symbol><symbol id="i-collect" viewBox="0 0 24 24"><path d="M5 6h14M5 12h14M5 18h9"/><circle cx="18" cy="18" r="3"/></symbol><symbol id="i-link" viewBox="0 0 24 24"><path d="M10 13.8a4 4 0 0 0 5.7.1l2-2a4 4 0 0 0-5.7-5.7l-1.1 1.1M14 10.2a4 4 0 0 0-5.7-.1l-2 2a4 4 0 1 0 5.7 5.7l1.1-1.1"/></symbol><symbol id="i-close" viewBox="0 0 24 24"><path d="m6 6 12 12M18 6 6 18"/></symbol>
+  </svg>
+<main class="page">
+  <section class="desk" aria-label="账号运营台">
+    <aside class="lane proxy-lane">
+      <header class="lane-head"><div class="lane-title"><h3>代理出口</h3><span id="poolCount">0</span></div>
+        <button class="tiny-action" type="button" onclick="newPool()" title="新增代理" aria-label="新增代理"><svg class="icon" aria-hidden="true"><use href="#i-plus"/></svg></button>
+      </header>
+      <div class="proxy-meta">
+        <div class="metric-line"><strong id="poolAvailable">0</strong><span>可用出口</span></div>
+        <div class="meter"><b id="poolMeter"></b></div>
+      </div>
+      <div class="tool-row"><button class="icon-btn" onclick="loadAll()" title="刷新代理和账号列表" aria-label="刷新代理和账号列表"><svg viewBox="0 0 24 24"><path d="M21 12a9 9 0 0 1-15.2 6.5"/><path d="M3 12A9 9 0 0 1 18.2 5.5"/><path d="M18 3v4h-4"/><path d="M6 21v-4h4"/></svg></button><button class="icon-btn" onclick="exportMihomo()" title="导出 mihomo 配置片段" aria-label="导出 mihomo 配置片段"><svg viewBox="0 0 24 24"><path d="M12 3v12"/><path d="m7 10 5 5 5-5"/><path d="M5 21h14"/><path d="M5 17v4"/><path d="M19 17v4"/></svg></button></div>
+      <div id="poolList" class="stack pool-list"></div>
+    </aside>
+    <section class="lane account-lane">
+      <header class="lane-head account-head">
+        <div class="lane-title"><h3>账号编排</h3><span>按状态管理会话与内容任务</span></div>
+        <div class="summary">
+          <div class="summary-item"><b id="accountsOnline">0</b><span>在线</span></div>
+          <div class="summary-item"><b id="accountsSleep">0</b><span>休眠</span></div>
+          <div class="summary-item"><b id="accountsPending">0</b><span>待处理</span></div>
+        </div>
+      </header>
+      <div class="account-tools"><input id="search" placeholder="搜索账号/昵称" oninput="renderAccounts()" class="account-search"><select id="filterStatus" onchange="renderAccounts()" style="width:120px"><option value="">全部状态</option><option value="未绑定">未绑定</option><option value="休眠中">休眠中</option><option value="启动中">启动中</option><option value="已唤醒">已唤醒</option><option value="发布中">发布中</option><option value="采集中">采集中</option><option value="IP不可用">IP不可用</option></select><button class="primary" onclick="newAccount()">新增账号</button></div>
+      <div class="account-table" onclick="clearAccountSelection(event)"><table class="accounts"><thead><tr><th>账号</th><th>平台登录</th><th>绑定代理</th><th>状态</th><th id="feishuSortColumn" aria-sort="none"><button id="feishuSortButton" class="sort-head" onclick="toggleFeishuSort(event)" title="按飞书用户名首字母排序" aria-label="按飞书用户名首字母排序">飞书用户</button></th><th>操作</th></tr></thead><tbody id="accountRows"></tbody></table></div>
+    </section>
+        <aside class="lane context" id="proxyContext"><header class="lane-head"><div class="lane-title"><h3>账号上下文</h3></div><button class="tiny-action" type="button" onclick="clearEditor()" title="清除选择" aria-label="清除选择"><svg class="icon"><use href="#i-more"/></svg></button></header><div class="context-main"><div class="context-account"><i class="person-avatar" id="context-avatar">—</i><div><b id="context-name">—</b><small id="context-owner">—</small></div></div><section class="context-block"><h4>连接状态</h4><div class="keyline"><span>代理出口</span><b id="context-place">—</b></div><div class="keyline"><span>登录会话</span><b id="context-status">—</b></div><div class="keyline"><span>对外 IP</span><b id="context-ip">—</b></div></section></div><div class="context-editor stack">
+  <h4 id="editorTitle">代理详情</h4>
+  <div id="editor"></div>
+  <div id="status" class="status" role="status">正在读取运行状态…</div>
+  <details class="context-diagnostics"><summary>运行详情</summary><pre id="detail">{}</pre></details>
+</div></aside>
+
   </section>
 </main>
+</div>
+</div>
+</div>
 <div id="loginModal" class="modal" role="dialog" aria-modal="true" aria-label="新增账号登录观测">
   <div class="dialog">
     <div class="dialog-head"><h2 id="loginModalTitle">新增账号</h2><button class="ghost" onclick="closeLoginModal()">关闭</button></div>
@@ -170,6 +289,7 @@ function nextPoolName(){return `代理${state.pools.length+1}`}
 async function loadAll(silent=false){
   await loadFeishuUsers(!silent).catch(()=>{});
   const p=await api("/api/proxy/pools");
+  $("proxyService").lastElementChild.textContent="数据已同步";
   state.pools=p.pools||[];
   if(state.selectedPool&& !state.pools.some(p0=>Number(p0.id)===Number(state.selectedPool))){
     state.selectedPool=0;
@@ -182,9 +302,28 @@ async function loadAll(silent=false){
   if(!silent)setStatus("已刷新。","ok")
 }
 async function loadRuntime(){try{const r=await api("/api/proxy/runtime");state.portRange=r.port_range||state.portRange;state.novncUrl=r.novnc_url||state.novncUrl;state.browserMaxSlots=(r.novnc_ports||{}).max_slots||state.browserMaxSlots;state.pendingLoginTtlMinutes=Math.max(1,Math.round(Number(r.pending_login_ttl_seconds||900)/60));state.browserLocale=r.browser_locale||state.browserLocale}catch(_e){}}
-function renderPools(){const box=$("poolList"),pools=state.pools.filter(p=>p.source_type!=="direct");box.innerHTML=pools.map(p=>`<div class="pool ${Number(p.id)===Number(state.selectedPool)?"active":""}" onclick="selectPool(${p.id})" title="查看代理详情"><div class="pool-line"><b class="pool-main">${esc(p.name)} · ${esc(p.local_port||"待分配")}</b>${badge(poolDisplayStatus(p),statusKind(poolDisplayStatus(p)))}</div>${accountLine(p)}<div class="pool-line pool-sub"><span>${esc(p.expected_exit_ip||"未绑定 IP")} · ${esc(p.detected_address||p.region||"未检测地区")}</span><span>${esc(p.account_count||0)} 账号</span></div></div>`).join("")||'<div class="empty-state"><div><b>暂无代理</b><span>点击“新增代理”导入专线或静态代理。</span></div></div>'}
+function renderPools(){const box=$("poolList"),pools=state.pools.filter(p=>p.source_type!=="direct");
+  const available=pools.filter(pool=>!["禁用","不可用","异常","IP重复"].includes(pool.status)).length;
+  $("poolCount").textContent=pools.length;
+  $("poolAvailable").textContent=available;
+  $("poolMeter").style.width=(pools.length?available*100/pools.length:0)+"%";
+box.innerHTML=pools.map(p=>`<div class="pool ${Number(p.id)===Number(state.selectedPool)?"active":""}" onclick="selectPool(${p.id})" title="查看代理详情"><div class="pool-line"><b class="pool-main">${esc(p.name)} · ${esc(p.local_port||"待分配")}</b>${badge(poolDisplayStatus(p),statusKind(poolDisplayStatus(p)))}</div>${accountLine(p)}<div class="pool-line pool-sub"><span>${esc(p.expected_exit_ip||"未绑定 IP")} · ${esc(p.detected_address||p.region||"未检测地区")}</span><span>${esc(p.account_count||0)} 账号</span></div></div>`).join("")||'<div class="empty-state"><div><b>暂无代理</b><span>点击“新增代理”导入专线或静态代理。</span></div></div>'}
 function toggleFeishuSort(event){event.stopPropagation();state.feishuSort=state.feishuSort==="asc"?"desc":"asc";renderAccounts()}
 function renderAccounts(){
+  const online=state.accounts.filter(account=>activeSessionForAccount(account.id)).length;
+  const asleep=state.accounts.filter(account=>account.proxy_bound&&!activeSessionForAccount(account.id)).length;
+  $("accountsOnline").textContent=online;
+  $("accountsSleep").textContent=asleep;
+  $("accountsPending").textContent=state.accounts.length-online-asleep;
+  const account=state.accounts.find(item=>Number(item.id)===Number(state.selectedAccount));
+  const pool=state.pools.find(item=>Number(item.id)===Number(account?.proxy_profile_id||state.selectedPool));
+  const name=account?.display_name||account?.username||"";
+  $("context-avatar").textContent=name.slice(0,2).toUpperCase()||"—";
+  $("context-name").textContent=name||"—";
+  $("context-owner").textContent=account?.feishu_user_name||"—";
+  $("context-place").textContent=pool?.name||"—";
+  $("context-status").textContent=account?accountRuntimeStatus(account):"—";
+  $("context-ip").textContent=pool?.public_ip||pool?.exit_ip||"—";
   const q=lowerText($("search").value.trim());
   const fs=normalizeStatusFilter($("filterStatus").value);
   const selected=state.pools.find(p=>p.id===Number(state.selectedPool));
@@ -235,7 +374,14 @@ function renderAccounts(){
 function selectPool(id){if(state.selectedPool===id){state.selectedPool=0;state.selectedAccount=0;renderPools();renderAccounts();clearEditor();return}state.selectedPool=id;state.selectedAccount=0;renderPools();renderAccounts();const p=state.pools.find(x=>x.id===id);if(p){state.editing="pool";$("editorTitle").textContent="代理详情";$("detail").textContent=JSON.stringify(p,null,2);renderPoolForm(p)}}
 function emptyEditor(){return '<div class="empty-state"><div><b>未选择代理</b><span>从左侧代理列表选择一项查看详情，或点击新增代理。</span></div></div>'}
 function clearEditor(){state.editing="";state.selectedAccount=0;$("editorTitle").textContent="代理详情";$("editor").innerHTML=emptyEditor();$("detail").textContent="{}";renderAccounts()}
-function newPool(){state.selectedPool=0;state.editing="pool";$("editorTitle").textContent="新增代理";$("detail").textContent="{}";renderPoolForm({name:nextPoolName(),status:"启用",source_type:"vless",local_port:"保存后自动分配"})}
+function focusProxyContext(){
+  if(matchMedia("(max-width: 1050px)").matches)$("proxyContext").scrollIntoView({block:"start"});
+}
+$("poolList").addEventListener("click",event=>{if(event.target.closest(".pool"))focusProxyContext()});
+$("accountRows").addEventListener("click",event=>{
+  if(!event.target.closest("button,a")&&event.target.closest(".account-row"))focusProxyContext();
+},true);
+function newPool(){focusProxyContext();state.selectedPool=0;state.editing="pool";$("editorTitle").textContent="新增代理";$("detail").textContent="{}";renderPoolForm({name:nextPoolName(),status:"启用",source_type:"vless",local_port:"保存后自动分配"})}
 function renderPoolForm(p){const disabled=p.status==="禁用",type=p.source_type==="static"?"static":p.source_type==="subscription"?"subscription":"dedicated",bound=Number(p.account_count||0)>0,candidates=state.accounts.filter(a=>!a.proxy_bound),candidateOptions=candidates.map(a=>`<option value="${a.id}">@${esc(a.username)}${a.feishu_user_name?` · ${esc(a.feishu_user_name)}`:""}</option>`).join(""),boundName=(p.account_names||[])[0]||"已绑定账号",bindingCard=!p.id?"":bound?`<div class="binding-card bound"><div class="binding-card-head"><div><b>已绑定账号</b><span>@${esc(boundName)} · 任务和观测可用</span></div><button onclick="updatePoolBinding(${p.id},'unbind')">解绑</button></div></div>`:`<div class="binding-card"><div class="binding-card-head"><div><b>绑定账号</b><span>选择未绑定账号，绑定后即可恢复任务和观测</span></div></div><div class="binding-card-row"><select id="pBindAccount" aria-label="选择要绑定的账号">${candidateOptions||'<option value="">暂无未绑定账号</option>'}</select><button class="primary" onclick="updatePoolBinding(${p.id},'bind')" ${candidates.length?"":"disabled"}>绑定</button></div></div>`;$("editor").innerHTML=`<div class="stack"><label>名称<input id="pName" value="${esc(p.name||nextPoolName())}"></label>${bindingCard}<label>出口类型<select id="pType" onchange="syncPoolSourceForm()"><option value="dedicated" ${type==="dedicated"?"selected":""}>专线</option><option value="static" ${type==="static"?"selected":""}>静态代理</option><option value="subscription" ${type==="subscription"?"selected":""}>机场订阅（直连外网）</option></select></label><label><span id="pUriTitle"></span><textarea id="pUri" oninput="syncPoolTypeFromUri()">${esc(p.source_uri||"")}</textarea></label><div id="pUriHint" class="muted"></div><div class="split"><label>专用本地端口<input readonly value="${esc(p.local_port||"保存后自动分配")}"></label><label>当前状态<input readonly value="${esc(poolDisplayStatus(p))}"></label></div><div class="split"><label><span id="pExitIpTitle">绑定出口 IP</span><input id="pExpectedExitIp" readonly value="${esc(p.expected_exit_ip||"校验后绑定")}"></label><label><span id="pRegionTitle">代理地区</span><input id="pDetectedRegion" readonly value="${esc(p.detected_address||p.region||"校验后显示")}"></label></div><label>备注<input id="pNotes" value="${esc(p.notes||"")}" placeholder="可选，后续可编辑地址或说明"></label><div class="actions"><button class="primary" onclick="savePool(${p.id||0})">保存</button>${p.id?`<button onclick="checkPool(${p.id})" title="立即校验代理出口；如果 IP 变化则自动更新绑定">校验并更新 IP</button><button class="${disabled?"primary":"danger solid"}" onclick="togglePool(${p.id},'${disabled?"启用":"禁用"}')">${disabled?"启用":"禁用"}</button><button class="danger" onclick="deletePool(${p.id})">删除</button>`:""}</div>${proxyRetryStatusHtml()}</div>`;syncPoolSourceForm();updateProxyRetryIndicator()}
 function poolSourceTypeFromUri(value){const uri=String(value||"").trim().toLowerCase();if(uri.startsWith("vmess://"))return "vmess";if(uri.startsWith("vless://"))return "vless";if(["socks://","socks5://","socks5h://"].some(prefix=>uri.startsWith(prefix)))return "static";return ""}
 function syncPoolTypeFromUri(){const type=poolSourceTypeFromUri($("pUri")?$("pUri").value:"");if(type&&$("pType"))$("pType").value=type==="static"?"static":"dedicated";syncPoolSourceForm()}
