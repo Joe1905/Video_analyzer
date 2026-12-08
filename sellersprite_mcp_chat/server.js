@@ -937,6 +937,11 @@ async function handleAsk(req, res) {
   try {
     const raw = await readBody(req);
     const payload = raw ? JSON.parse(raw) : {};
+    if ((payload.llmProvider && payload.llmProvider !== "deepseek") ||
+        [payload.model, payload.llmModel].some(model => model && model !== "deepseek" && model !== DEEPSEEK_MODEL)) {
+      sendJson(res, 400, { ok: false, data: { code: "UNSUPPORTED_MODEL", message: "对话仅支持 DeepSeek，请使用 DeepSeek 继续此会话" } });
+      return;
+    }
     const sessionId = getSessionIdFromPayload(payload);
     session = getSession(sessionId);
     const text = String(payload.message || "").trim();
