@@ -33,8 +33,6 @@ from html import escape as html_escape
 from html import unescape as html_unescape
 from io import BytesIO
 from storyboard import StoryboardService
-import market_discovery
-import virphone
 from vision_provider import get_status as get_vision_status
 
 # SociaVault TikTok endpoints (mirrored from sociavault_tiktok.py)
@@ -191,7 +189,6 @@ from video_registry import (
 )
 from viral_elements import ViralElementError, ViralElementStore, analyze_elements, generate_scripts, validate_review
 from viral_feishu_sync import ViralFeishuSync
-from replication_workflow import ReplicationWorkflow, handle_http as handle_replication_http
 from viral_elements import require_visual_evidence
 from visual_analysis_cache import best_analysis, valid_analysis, archive_invalid_analysis
 from proxy_state import ensure_us_proxy
@@ -202,7 +199,6 @@ import remote_clipboard
 import product_video_workspace
 import tiktok_studio_publish
 import tiktok_studio_collect
-import buffer_publish
 MAX_UPLOAD_BYTES = 2 * 1024 * 1024 * 1024
 TOOL_MAX_UPLOAD_BYTES = 200 * 1024 * 1024
 TOOL_MAX_FILES = 100
@@ -425,7 +421,6 @@ lan_chat_store = LanChatStore(DATA_DIR / "lan_chat.sqlite")
 viral_element_store = ViralElementStore(DATA_DIR)
 feishu_capability_client = FeishuCapabilityClient()
 viral_feishu_sync = ViralFeishuSync(viral_element_store, feishu_capability_client)
-replication_workflow = ReplicationWorkflow(DATA_DIR, VIDEOS_DIR, OUTPUT_DIR)
 chat_provider_stores = {
     "home": chat_store,
     "amazon": ChatStore(SELLERSPRITE_CHAT_DATA_DIR / "chat_sessions.json"),
@@ -447,7 +442,6 @@ NAV_ITEMS = [
     {"key": "lan-chat", "href": "/lan-chat", "label": "\u90bb\u804a", "title": "\u5c40\u57df\u7f51\u804a\u5929", "icon": '<path d="M21 15a4 4 0 0 1-4 4H8l-5 2 1.6-4.1A7 7 0 0 1 3 12c0-4 4-7 9-7s9 3 9 7z"/><path d="M8 12h.01M12 12h.01M16 12h.01"/>'},
     {"key": "drive", "href": "/drive", "label": "云盘", "title": "我的云盘", "icon": '<path d="M3 7V5h7l2 3h9v12H3z"/><path d="M3 10h18"/>'},
     {"key": "page-editor", "href": "/page-editor/", "label": "页面编辑器", "title": "NeuroBuddie 页面编辑器", "icon": '<path d="M12 3H4v18h16v-8"/><path d="m11 11 7-7 3 3-7 7-4 1z"/>'},
-    {"key": "publish", "href": "/publish", "label": "发布", "title": "Buffer 视频发布", "icon": '<path d="m3 3 18 9-18 9 4-9-4-9zM7 12h14"/>'},
     {"key": "amazon", "href": "/amazon", "label": "Amazon", "title": "Amazon", "icon": '<path d="M4 7.5 12 3l8 4.5v9L12 21l-8-4.5z"/><path d="M4 7.5 12 12l8-4.5"/><path d="M12 12v9"/>'},
     {"key": "shop", "href": "/shop", "label": "Shop", "title": "Shop", "icon": '<path d="M6 8h12l1 13H5z"/><path d="M9 8V6a3 3 0 0 1 6 0v2"/><path d="M5 11h14"/>'},
     {"key": "proxy", "href": "/proxy", "label": "Proxy", "title": "账号 IP 池", "icon": '<path d="M4 12a8 8 0 0 1 16 0"/><path d="M8 12a4 4 0 0 1 8 0"/><path d="M12 12v8"/><path d="M9 20h6"/>'},
@@ -459,7 +453,6 @@ NAV_ITEMS = [
     {"key": "storyboard", "href": "/storyboard", "label": "分镜", "title": "分镜提取", "icon": '<path d="M3 5h18v14H3zM9 5v14M15 5v14"/>'},
 ]
 NAV_ITEMS.append({"key": "video-production", "href": "http://192.168.1.254:8501", "label": "视频制作", "title": "NarratoAI 原版制作试验", "icon": '<path d="M3 5h18v14H3z"/><path d="m10 9 5 3-5 3z"/>'})
-NAV_ITEMS.append({"key": "vir-phone", "href": "/vir-phone", "label": "virPhone", "title": "虚拟手机", "icon": '<rect x="6" y="2" width="12" height="20" rx="2"/><path d="M10 18h4"/>'})
 if not PROXY_POOL_ENABLED:
     NAV_ITEMS = [item for item in NAV_ITEMS if item["key"] != "proxy"]
 APP_NAV_CSS = """
@@ -14614,11 +14607,6 @@ class Handler(BaseHTTPRequestHandler):
         if self.handle_page_editor():
             return
         parsed = urlparse(self.path)
-        if buffer_publish.handle(self, parsed):
-            return
-        if parsed.path == "/publish":
-            page = (SCRIPTS_DIR / "static" / "publish.html").read_text(encoding="utf-8").replace("__UI_ASSET_VERSION__", UI_ASSET_VERSION)
-            return text_response(self, HTTPStatus.OK, inject_unified_nav(page, parsed.path), "text/html; charset=utf-8")
         remote_browser_port = int(os.getenv("WEB_PORT", "4002")) + 12000
         if remote_clipboard.forward(self):
             return
@@ -14630,26 +14618,12 @@ class Handler(BaseHTTPRequestHandler):
             page = (SCRIPTS_DIR / "static" / "remote_browser.html").read_text(encoding="utf-8")
             page = page.replace("__REMOTE_BROWSER_CHANNEL__", channel)
             return text_response(self, HTTPStatus.OK, inject_unified_nav(page, parsed.path), "text/html; charset=utf-8")
-        if market_discovery.handle(self, parsed, list_mcp_bridge_tools, execute_prefixed_tool):
-            return
-        if parsed.path == "/replication":
-            page = (SCRIPTS_DIR / "static" / "replication.html").read_text(encoding="utf-8")
-            return text_response(self, HTTPStatus.OK, inject_unified_nav(page, parsed.path), "text/html; charset=utf-8")
-        if handle_replication_http(self, parsed, replication_workflow, "GET"):
-            return
         if product_video_workspace.handle(self, parsed, file_response):
             return
         if storyboard_service.handle(self, parsed, inject_unified_nav):
             return
         if parsed.path == "/healthz":
             return json_response(self, HTTPStatus.OK, {"status": "ok"})
-        if parsed.path == "/vir-phone":
-            page = (SCRIPTS_DIR / "static" / "virphone.html").read_text(encoding="utf-8")
-            return text_response(self, HTTPStatus.OK, inject_unified_nav(page, parsed.path), "text/html; charset=utf-8")
-        if parsed.path == "/api/virphone/status":
-            if not virphone.allowed_request(self):
-                return json_response(self, HTTPStatus.FORBIDDEN, {"error": "仅允许可信局域网访问。"})
-            return json_response(self, HTTPStatus.OK, virphone.get_status())
         if parsed.path == "/api/viral-elements/links":
             target = viral_feishu_sync.elements_url
             url = urlparse(target)
@@ -15338,27 +15312,7 @@ class Handler(BaseHTTPRequestHandler):
         if self.handle_page_editor():
             return
         parsed = urlparse(self.path)
-        if buffer_publish.handle(self, parsed):
-            return
         if remote_clipboard.forward(self):
-            return
-        if parsed.path == "/api/virphone/power":
-            if not virphone.allowed_request(self, write=True):
-                return json_response(self, HTTPStatus.FORBIDDEN, {"error": "仅允许可信局域网页面操作。"})
-            try:
-                length = int(self.headers.get("Content-Length", "0"))
-                if not 0 < length <= 1024 or self.headers.get("Content-Type", "").split(";")[0] != "application/json":
-                    raise ValueError("Invalid request")
-                payload = json.loads(self.rfile.read(length))
-                if not isinstance(payload, dict):
-                    raise ValueError("Invalid request")
-            except (ValueError, OSError):
-                return json_response(self, HTTPStatus.BAD_REQUEST, {"error": "无效的手机操作请求。"})
-            status, result = virphone.power(payload.get("action"))
-            return json_response(self, status, result)
-        if market_discovery.handle(self, parsed, list_mcp_bridge_tools, execute_prefixed_tool):
-            return
-        if handle_replication_http(self, parsed, replication_workflow, "POST"):
             return
         if product_video_workspace.handle(self, parsed, file_response):
             return
@@ -16658,7 +16612,6 @@ def main() -> int:
     VIDEOS_DIR.mkdir(parents=True, exist_ok=True)
     OUTPUT_DIR.mkdir(parents=True, exist_ok=True)
     lan_chat_store.initialize()
-    buffer_publish.start_worker()
     for store in chat_provider_stores.values():
         load_sessions_from_disk(store)
     mark_interrupted_chat_messages()
