@@ -66,7 +66,7 @@ DATA_DIR = ROOT / "data"
 VIDEOS_DIR = ROOT / "videos"
 OUTPUT_DIR = ROOT / "output"
 SCRIPTS_DIR = ROOT / "scripts"
-INDEX_HTML_PATH = SCRIPTS_DIR / "web_index.html"
+INDEX_HTML_PATH = SCRIPTS_DIR / "static" / "web_index.html"
 storyboard_service = StoryboardService(ROOT)
 SELLERSPRITE_CHAT_DIR = ROOT / "sellersprite_mcp_chat"
 SELLERSPRITE_CHAT_DATA_DIR = DATA_DIR / "sellersprite_mcp"
@@ -14715,7 +14715,8 @@ class Handler(BaseHTTPRequestHandler):
             player_html = (SCRIPTS_DIR / "static" / "report_player.html").read_text(encoding="utf-8")
             return text_response(self, HTTPStatus.OK, inject_unified_nav(player_html, parsed.path), "text/html; charset=utf-8")
         if parsed.path == "/extract":
-            template = INDEX_HTML_PATH.read_text(encoding="utf-8") if INDEX_HTML_PATH.is_file() else INDEX_HTML
+            template_path = INDEX_HTML_PATH if INDEX_HTML_PATH.is_file() else SCRIPTS_DIR / "web_index.html"
+            template = template_path.read_text(encoding="utf-8") if template_path.is_file() else INDEX_HTML
             html = template.replace(
                 "__DEFAULT_ANALYSIS_MODE__",
                 os.getenv("ANALYSIS_MODE", "analyzer"),
