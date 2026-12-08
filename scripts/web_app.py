@@ -34,7 +34,6 @@ from html import unescape as html_unescape
 from io import BytesIO
 from storyboard import StoryboardService
 import market_discovery
-import virphone
 from vision_provider import get_status as get_vision_status
 
 # SociaVault TikTok endpoints (mirrored from sociavault_tiktok.py)
@@ -456,7 +455,6 @@ NAV_ITEMS = [
     {"key": "storyboard", "href": "/storyboard", "label": "分镜", "title": "分镜提取", "icon": '<path d="M3 5h18v14H3zM9 5v14M15 5v14"/>'},
 ]
 NAV_ITEMS.append({"key": "video-production", "href": "http://192.168.1.254:8501", "label": "视频制作", "title": "NarratoAI 原版制作试验", "icon": '<path d="M3 5h18v14H3z"/><path d="m10 9 5 3-5 3z"/>'})
-NAV_ITEMS.append({"key": "vir-phone", "href": "/vir-phone", "label": "virPhone", "title": "虚拟手机", "icon": '<rect x="6" y="2" width="12" height="20" rx="2"/><path d="M10 18h4"/>'})
 if not PROXY_POOL_ENABLED:
     NAV_ITEMS = [item for item in NAV_ITEMS if item["key"] != "proxy"]
 APP_NAV_CSS = """
@@ -14606,13 +14604,6 @@ class Handler(BaseHTTPRequestHandler):
             return
         if parsed.path == "/healthz":
             return json_response(self, HTTPStatus.OK, {"status": "ok"})
-        if parsed.path == "/vir-phone":
-            page = (SCRIPTS_DIR / "static" / "virphone.html").read_text(encoding="utf-8")
-            return text_response(self, HTTPStatus.OK, inject_unified_nav(page, parsed.path), "text/html; charset=utf-8")
-        if parsed.path == "/api/virphone/status":
-            if not virphone.allowed_request(self):
-                return json_response(self, HTTPStatus.FORBIDDEN, {"error": "仅允许可信局域网访问。"})
-            return json_response(self, HTTPStatus.OK, virphone.get_status())
         if parsed.path == "/api/viral-elements/links":
             target = viral_feishu_sync.elements_url
             url = urlparse(target)
@@ -15305,20 +15296,6 @@ class Handler(BaseHTTPRequestHandler):
             return
         if remote_clipboard.forward(self):
             return
-        if parsed.path == "/api/virphone/power":
-            if not virphone.allowed_request(self, write=True):
-                return json_response(self, HTTPStatus.FORBIDDEN, {"error": "仅允许可信局域网页面操作。"})
-            try:
-                length = int(self.headers.get("Content-Length", "0"))
-                if not 0 < length <= 1024 or self.headers.get("Content-Type", "").split(";")[0] != "application/json":
-                    raise ValueError("Invalid request")
-                payload = json.loads(self.rfile.read(length))
-                if not isinstance(payload, dict):
-                    raise ValueError("Invalid request")
-            except (ValueError, OSError):
-                return json_response(self, HTTPStatus.BAD_REQUEST, {"error": "无效的手机操作请求。"})
-            status, result = virphone.power(payload.get("action"))
-            return json_response(self, status, result)
         if market_discovery.handle(self, parsed, list_mcp_bridge_tools, execute_prefixed_tool):
             return
         if handle_replication_http(self, parsed, replication_workflow, "POST"):
