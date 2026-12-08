@@ -1,0 +1,453 @@
+/* Shared shell adapted from the v2 navigation and provider palette. */
+body[data-ui-page] {
+  --ui-canvas: #f6f5f1;
+  --ui-surface: #fff;
+  --ui-ink: #171a21;
+  --ui-muted: #5f6470;
+  --ui-line: #dfded8;
+  --ui-soft: #f0f0ec;
+  --ui-brand: #315cff;
+  --ui-brand-hover: #244bdf;
+  --ui-brand-soft: #e9eeff;
+  --ui-nav-bg: #191c22;
+  --ui-nav-ink: #a8afbb;
+  --ui-nav-width: 72px;
+  --ui-shadow: 0 4px 16px rgb(25 28 34 / 5%);
+  --ui-ease: cubic-bezier(.2, .72, .2, 1);
+
+  --bg: var(--ui-canvas);
+  --surface: var(--ui-surface);
+  --text: var(--ui-ink);
+  --text2: var(--ui-muted);
+  --ink: var(--ui-ink);
+  --muted: var(--ui-muted);
+  --line: var(--ui-line);
+  --border: var(--ui-line);
+  --soft: var(--ui-soft);
+  --brand: var(--ui-brand);
+  --brand2: var(--ui-brand-hover);
+  --brand-soft: var(--ui-brand-soft);
+  --blue: var(--ui-brand);
+  --blue2: var(--ui-brand-hover);
+  --blueSoft: var(--ui-brand-soft);
+  --shadow: var(--ui-shadow);
+  --radius: 16px;
+
+  box-sizing: border-box;
+  padding-inline-start: var(--ui-nav-width);
+  background: var(--ui-canvas);
+  color: var(--ui-ink);
+}
+
+body[data-provider="home"] {
+  --ui-brand: #7447d9;
+  --ui-brand-hover: #5d32bb;
+  --ui-brand-soft: #f0eaff;
+}
+
+body[data-provider="amazon"] {
+  --ui-brand: #17745e;
+  --ui-brand-hover: #105e4c;
+  --ui-brand-soft: #e7f5ef;
+}
+
+body[data-ui-page][data-nav="expanded"] {
+  --ui-nav-width: 224px;
+}
+
+body[data-ui-page] > header {
+  border-color: var(--ui-line);
+  background: var(--ui-surface);
+}
+
+body[data-ui-page] > header h1 {
+  color: var(--ui-ink);
+  font-weight: 700;
+  letter-spacing: -.02em;
+}
+
+.ui-nav {
+  position: fixed;
+  inset: 0 auto 0 0;
+  z-index: 82;
+  box-sizing: border-box;
+  width: var(--ui-nav-width);
+  height: 100dvh;
+  padding: 12px 14px;
+  display: flex;
+  flex-direction: column;
+  gap: 14px;
+  overflow: hidden;
+  border: 0;
+  background: var(--ui-nav-bg);
+  color: var(--ui-nav-ink);
+  font: 650 14px/1.3 Inter, "PingFang SC", "Microsoft YaHei", system-ui, sans-serif;
+  transition: width 180ms var(--ui-ease);
+}
+
+.ui-nav-top {
+  display: grid;
+  justify-items: start;
+  gap: 12px;
+  padding-bottom: 12px;
+  border-bottom: 1px solid rgb(255 255 255 / 11%);
+}
+
+.ui-nav-brand {
+  display: grid;
+  width: 44px;
+  height: 44px;
+  place-items: center;
+  border-radius: 14px;
+  background: linear-gradient(135deg, #2563eb, #4f46e5 55%, #7c3aed);
+  color: #fff;
+  box-shadow: 0 6px 18px -6px #5069f3;
+}
+
+.ui-nav-links {
+  display: grid;
+  align-content: start;
+  gap: 4px;
+  min-height: 0;
+  overflow: auto;
+  overscroll-behavior: contain;
+  scrollbar-width: thin;
+  scrollbar-color: #5b6372 transparent;
+}
+
+.ui-nav-links a,
+body[data-ui-page] :is(.ui-nav-toggle, .ui-nav-open, .ui-nav-close) {
+  box-sizing: border-box;
+  display: flex;
+  align-items: center;
+  gap: 12px;
+  min-width: 0;
+  min-height: 0;
+  height: 42px;
+  margin: 0;
+  padding: 0 11px;
+  border: 0;
+  border-radius: 12px;
+  background: transparent;
+  box-shadow: none;
+  color: inherit;
+  text-decoration: none;
+  white-space: nowrap;
+  cursor: pointer;
+}
+
+.ui-nav-links a {
+  overflow: hidden;
+  transition: color 140ms ease, background-color 140ms ease;
+}
+
+.ui-nav-links a[aria-current="page"] {
+  background: rgb(255 255 255 / 12%);
+  color: #fff;
+  box-shadow: inset 3px 0 var(--ui-brand);
+}
+
+.ui-nav-links a:hover,
+body[data-ui-page] :is(.ui-nav-toggle, .ui-nav-close):hover {
+  background: rgb(255 255 255 / 8%);
+  color: #fff;
+}
+
+.ui-nav-links a:focus-visible,
+body[data-ui-page] :is(.ui-nav-toggle, .ui-nav-open, .ui-nav-close):focus-visible {
+  outline: 2px solid #aebcff;
+  outline-offset: -3px;
+}
+
+.ui-nav svg,
+.ui-nav-open svg {
+  width: 21px;
+  height: 21px;
+  flex: 0 0 21px;
+  fill: none;
+  stroke: currentColor;
+  stroke-width: 1.75;
+  stroke-linecap: round;
+  stroke-linejoin: round;
+}
+
+.ui-nav-links a span {
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+body:not([data-nav="expanded"]) .ui-nav-links a span {
+  visibility: hidden;
+}
+
+body[data-ui-page] :is(.ui-nav-open, .ui-nav-close),
+.ui-nav-backdrop {
+  display: none;
+}
+
+/* Keep the chat workflow and attachment controls within the updated shell. */
+body[data-provider][data-ui-page] .sidebar {
+  background: rgb(255 255 255 / 78%);
+  border-color: var(--ui-line);
+}
+
+body[data-provider][data-ui-page] .chat-main {
+  background: var(--ui-canvas);
+}
+
+body[data-provider][data-ui-page] .messages {
+  padding-inline: max(24px, calc((100% - 860px) / 2));
+}
+
+body[data-provider][data-ui-page] .empty-chat {
+  gap: 12px;
+  padding-inline: 16px;
+}
+
+body[data-provider][data-ui-page] .empty-chat::before {
+  content: none;
+}
+
+body[data-provider][data-ui-page] .empty-chat b {
+  color: var(--ui-ink);
+  font-size: clamp(24px, 3vw, 38px);
+  font-weight: 680;
+  letter-spacing: -.035em;
+}
+
+body[data-provider][data-ui-page] .empty-chat span {
+  color: var(--ui-muted);
+}
+
+body[data-provider][data-ui-page] .input-bar {
+  width: min(860px, calc(100% - 48px));
+  margin: 0 auto max(14px, env(safe-area-inset-bottom));
+  border: 1px solid var(--ui-line);
+  border-radius: 18px;
+  background: var(--ui-surface);
+  box-shadow: var(--ui-shadow);
+}
+
+body[data-provider][data-ui-page] .input-bar textarea {
+  border-color: transparent;
+  background: transparent;
+}
+
+body[data-provider][data-ui-page] .chat-main > .input-bar .primary {
+  border-color: var(--ui-brand);
+  background: var(--ui-brand);
+}
+
+body[data-provider][data-ui-page] .chat-main > .input-bar .primary:hover {
+  background: var(--ui-brand-hover);
+}
+
+/* Existing workspaces retain their individual layout and controls. */
+body[data-ui-page] :is(.panel, .card) {
+  border-color: var(--ui-line);
+}
+
+body[data-ui-page="report"] .hero,
+body[data-ui-page="storyboard"] .intro,
+body[data-ui-page="tool"] .intro {
+  border: 1px solid var(--ui-line);
+  border-radius: 18px;
+  background: linear-gradient(115deg, var(--ui-surface), #eef2ff);
+}
+
+body[data-ui-page="storyboard"] .intro,
+body[data-ui-page="tool"] .intro {
+  padding: clamp(16px, 3vw, 32px);
+}
+
+body[data-ui-page="tool"] .dropzone {
+  border-color: #aebcff;
+  background: linear-gradient(135deg, var(--ui-surface), var(--ui-brand-soft));
+}
+
+body[data-ui-page="tool"] .dropzone.drag {
+  border-color: var(--ui-brand);
+  background: var(--ui-brand-soft);
+}
+
+body[data-ui-page="proxy"] .panel {
+  border-radius: 16px;
+}
+
+body[data-ui-page="proxy"] .work > .panel > .head {
+  background: var(--ui-surface);
+}
+
+body[data-ui-page="proxy"] .dialog {
+  border-radius: 18px;
+}
+
+body[data-ui-page="proxy"] .work > section.panel > .body {
+  overflow: auto;
+}
+
+body[data-ui-page="report"] .report-history-toggle {
+  display: none;
+}
+
+body[data-ui-page="drive"] .drive-header {
+  justify-content: flex-start;
+}
+
+body[data-ui-page="drive"] .drive-header h1 {
+  margin: 0;
+  font-size: 18px;
+}
+
+@media (min-width: 861px) and (max-width: 1260px) {
+  body[data-ui-page="report"] .layout {
+    grid-template-columns: minmax(145px, .36fr) minmax(0, 1fr);
+  }
+
+  body[data-ui-page="report"] .video-side {
+    position: static;
+    grid-column: 2;
+    height: auto;
+  }
+}
+
+@media (max-width: 860px) {
+  body[data-ui-page] {
+    padding-inline-start: 0;
+  }
+
+  body[data-ui-page] > header,
+  body[data-ui-page][data-provider] > header {
+    padding-inline-start: max(64px, calc(env(safe-area-inset-left) + 54px));
+  }
+
+  body[data-ui-page] .ui-nav-open {
+    position: fixed;
+    inset: max(8px, env(safe-area-inset-top)) auto auto max(9px, env(safe-area-inset-left));
+    z-index: 80;
+    display: grid;
+    width: 42px;
+    place-items: center;
+    padding: 0;
+    background: var(--ui-nav-bg);
+    color: #fff;
+  }
+
+  .ui-nav {
+    width: min(290px, 87vw);
+    padding-top: max(12px, env(safe-area-inset-top));
+    visibility: hidden;
+    transform: translateX(-100%);
+    transition: transform 180ms var(--ui-ease), visibility 180ms;
+  }
+
+  .ui-nav-top {
+    grid-template-columns: 1fr auto;
+    align-items: center;
+  }
+
+  body[data-ui-page] .ui-nav-toggle {
+    display: none;
+  }
+
+  body[data-ui-page] .ui-nav-close {
+    display: grid;
+    width: 44px;
+    place-items: center;
+    padding: 0;
+    font-size: 24px;
+  }
+
+  body[data-ui-page] .ui-nav-links a span {
+    visibility: visible;
+  }
+
+  body[data-ui-page][data-mobile-nav="open"] .ui-nav {
+    visibility: visible;
+    transform: none;
+  }
+
+  .ui-nav-backdrop:not([hidden]) {
+    position: fixed;
+    inset: 0;
+    z-index: 81;
+    display: block;
+    background: rgb(12 16 24 / 40%);
+  }
+
+  body[data-provider][data-ui-page] .messages {
+    padding-inline: 14px;
+  }
+
+  body[data-provider][data-ui-page] .input-bar {
+    width: calc(100% - 16px);
+    margin-bottom: max(8px, env(safe-area-inset-bottom));
+    border-radius: 14px;
+  }
+
+  body[data-ui-page="report"] .layout {
+    padding: 12px;
+  }
+
+  body[data-ui-page="report"] .report-history-toggle {
+    display: inline-flex;
+  }
+
+  body[data-ui-page="report"] .history:has(.report-history-toggle[aria-expanded="false"]) .history-list {
+    display: none;
+  }
+
+  body[data-ui-page="proxy"] .work > section.panel > .body table {
+    display: block;
+  }
+
+  body[data-ui-page="proxy"] table :is(thead, thead tr, tbody) {
+    display: block;
+  }
+
+  body[data-ui-page="proxy"] table thead th:not(#feishuSortColumn) {
+    display: none;
+  }
+
+  body[data-ui-page="proxy"] table #feishuSortColumn {
+    position: static;
+    display: block;
+    min-width: 0;
+  }
+
+  body[data-ui-page="proxy"] .account-row {
+    display: grid;
+    grid-template-columns: repeat(2, minmax(0, 1fr));
+    gap: 8px 12px;
+    margin: 8px 0;
+    padding: 12px;
+    border: 1px solid var(--ui-line);
+    border-radius: 12px;
+  }
+
+  body[data-ui-page="proxy"] .account-row td {
+    min-width: 0;
+    padding: 0;
+    border: 0;
+    white-space: normal;
+    overflow-wrap: anywhere;
+  }
+
+  body[data-ui-page="proxy"] .account-row td:last-child {
+    grid-column: 1 / -1;
+    padding-top: 8px;
+    border-top: 1px solid var(--ui-line);
+  }
+
+  body[data-ui-page="proxy"] .account-row .account-actions {
+    min-width: 0;
+    flex-wrap: wrap;
+  }
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .ui-nav,
+  .ui-nav-links a {
+    transition: none;
+  }
+}
