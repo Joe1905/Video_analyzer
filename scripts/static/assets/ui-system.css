@@ -333,6 +333,10 @@ body[data-ui-page="drive"] .drive-header h1 {
     color: #fff;
   }
 
+  body[data-ui-page]:has(> .modal.open, > .modal.show, > .modal-overlay.show, > .modal-backdrop.show, > dialog[open]) > .ui-nav-open {
+    visibility: hidden;
+  }
+
   .ui-nav {
     width: min(290px, 87vw);
     padding-top: max(12px, env(safe-area-inset-top));
