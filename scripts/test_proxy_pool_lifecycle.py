@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Focused regression tests for proxy IP uniqueness and safe proxy deletion."""
+"""Focused regression tests for proxy exit checks and safe proxy deletion."""
 from __future__ import annotations
 
 import json
@@ -10,6 +10,7 @@ import tempfile
 from contextlib import contextmanager
 from pathlib import Path
 from typing import Iterator
+from unittest.mock import patch
 
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT / "scripts"))
@@ -18,22 +19,26 @@ import proxy_pool  # noqa: E402
 
 
 @contextmanager
-def isolated_proxy_db() -> Iterator[None]:
+def isolated_proxy_db(*, mock_geo: bool = True) -> Iterator[None]:
     original_data_dir = proxy_pool.DATA_DIR
     original_db_path = proxy_pool.DB_PATH
     original_lookup = proxy_pool.lookup_ip_geo
     original_remove = proxy_pool._remove_mihomo_pool_config
     original_sync = proxy_pool._sync_mihomo_pool_config
-    with tempfile.TemporaryDirectory(ignore_cleanup_errors=True) as temp_dir:
+    with (
+        tempfile.TemporaryDirectory(ignore_cleanup_errors=True) as temp_dir,
+        patch.dict(os.environ, {"PROXY_REALITY_CORE": "mihomo"}),
+    ):
         data_dir = Path(temp_dir)
         proxy_pool.DATA_DIR = data_dir
         proxy_pool.DB_PATH = data_dir / "proxy_pool.sqlite"
-        proxy_pool.lookup_ip_geo = lambda _ip: {
-            "country": "",
-            "region": "",
-            "city": "",
-            "address": "",
-        }
+        if mock_geo:
+            proxy_pool.lookup_ip_geo = lambda _ip: {
+                "country": "",
+                "region": "",
+                "city": "",
+                "address": "",
+            }
         proxy_pool._remove_mihomo_pool_config = lambda pool: (
             {"removed": True, "port": int(pool["local_port"] or 0)},
             None,
@@ -337,6 +342,89 @@ def test_semidynamic_pool_rebinds_changed_ip_on_check() -> None:
         assert preflight["expected_exit_ip"] == "203.0.113.72"
 
 
+def test_proxy_checks_query_geo_by_observed_ip() -> None:
+    ip = "66.80.112.159"
+    misleading_echo = {"ip": ip, "country": "United States", "region": "Texas", "city": "Dallas"}
+    geo_reply = {"query": ip, "status": "success", "country": "Mexico", "regionName": "Mexico City", "city": "Mexico City"}
+
+    for source_type, runtime_core in (("vless", "sing-box"), ("static", "mihomo"), ("direct", "mihomo")):
+        with isolated_proxy_db(mock_geo=False):
+            pool = proxy_pool.upsert_pool({"name": "geo-check", "source_type": source_type})["pool"]
+            with (
+                patch.dict(os.environ, {"PROXY_TIKTOK_CHECK_URL": "https://www.tiktok.com/"}),
+                patch.object(proxy_pool, "_sing_box_reality_pool", return_value=runtime_core == "sing-box"),
+                patch.object(proxy_pool, "_port_open", return_value=True),
+                patch.object(proxy_pool, "_mihomo_listener_matches", return_value=True),
+                patch.object(proxy_pool, "_proxy_get_json", return_value=(True, misleading_echo, "")),
+                patch.object(proxy_pool, "_proxy_url_reachable", return_value=(True, "HTTP 200")) as reachability,
+                patch.object(proxy_pool, "_http_get_json", return_value=(True, geo_reply, "")) as lookup,
+            ):
+                checked = proxy_pool.check_binding({"proxy_profile_id": pool["id"]})
+
+            lookup.assert_called_once_with(
+                f"http://ip-api.com/json/{ip}?fields=status,country,regionName,city,query",
+                timeout=4,
+            )
+            reachability.assert_called_once()
+            assert checked["allowed"] is True
+            assert checked["expected_exit_ip"] == ("" if source_type == "direct" else ip)
+            assert checked["pool"]["detected_exit_ip"] == ip
+            assert checked["pool"]["detected_country"] == "Mexico"
+            assert checked["pool"]["detected_address"] == "Mexico / Mexico City / Mexico City"
+            assert checked["detected"]["runtime_core"] == runtime_core
+            assert checked["detected"]["geo"]["country"] == "Mexico"
+
+
+def test_geo_failure_clears_stale_region_without_failing_ip_check() -> None:
+    us_ip = "8.8.8.8"
+    mexico_ip = "66.80.112.159"
+    us_reply = {"query": us_ip, "status": "success", "country": "United States", "regionName": "Virginia"}
+    for failed_lookup in (
+        (True, us_reply, ""),  # Successful response for the wrong IP.
+        (True, {**us_reply, "query": ""}, ""),
+        (True, {"query": mexico_ip, "status": "success"}, ""),
+        (False, None, "timed out"),
+    ):
+        with isolated_proxy_db(mock_geo=False):
+            pool = create_manual_pool("geo-check", us_ip)
+            with patch.object(proxy_pool, "_http_get_json", return_value=(True, us_reply, "")):
+                original = proxy_pool.check_binding({"proxy_profile_id": pool["id"], "observed_ip": us_ip})
+            assert original["pool"]["detected_address"] == "United States / Virginia"
+
+            with (
+                patch.object(proxy_pool, "_detect_exit_ip_with_single_repair", return_value={"ip": mexico_ip}),
+                patch.object(proxy_pool, "_http_get_json", return_value=failed_lookup),
+            ):
+                changed = proxy_pool.check_binding({"proxy_profile_id": pool["id"]})
+
+            assert changed["allowed"] is True
+            assert changed["expected_exit_ip"] == mexico_ip
+            assert changed["pool"]["detected_exit_ip"] == mexico_ip
+            assert changed["pool"]["status"] == proxy_pool.STATUS_ACTIVE
+            assert changed["pool"]["auto_check_failures"] == 0
+            assert changed["pool"]["detected_country"] == ""
+            assert changed["pool"]["detected_address"] == ""
+            assert changed["pool"]["region"] == ""
+
+
+def test_public_geo_lookup_sends_no_mihomo_credentials() -> None:
+    with (
+        patch.dict(os.environ, {"MIHOMO_SECRET": "test-controller-secret"}),
+        patch.object(proxy_pool.http.client, "HTTPConnection") as connect,
+    ):
+        response = connect.return_value.getresponse.return_value
+        response.status = 200
+        response.read.return_value = b'{"query":"2001:4860:4860::8888","status":"success","country":"United States"}'
+
+        assert proxy_pool.lookup_ip_geo("2001:4860:4860:0:0:0:0:8888")["country"] == "United States"
+        assert proxy_pool.lookup_ip_geo("fe80::1%private-interface")["address"] == ""
+
+        connect.assert_called_once_with("ip-api.com", 80, timeout=4)
+        connect.return_value.request.assert_called_once_with(
+            "GET", "/json/2001:4860:4860::8888?fields=status,country,regionName,city,query", headers={},
+        )
+
+
 def test_background_recheck_rebinds_semidynamic_ip() -> None:
     with isolated_proxy_db():
         pool = create_manual_pool("background-refresh", "203.0.113.75")
@@ -545,6 +633,9 @@ def main() -> None:
     test_delete_bound_pool_unbinds_account_until_explicit_rebind()
     test_direct_pool_recovers_after_successful_recheck()
     test_semidynamic_pool_rebinds_changed_ip_on_check()
+    test_proxy_checks_query_geo_by_observed_ip()
+    test_geo_failure_clears_stale_region_without_failing_ip_check()
+    test_public_geo_lookup_sends_no_mihomo_credentials()
     test_background_recheck_rebinds_semidynamic_ip()
     test_source_uri_change_refreshes_exit_ip_and_account_state()
     test_wait_for_mihomo_node_allows_reload_visibility_delay()
