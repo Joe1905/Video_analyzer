@@ -4172,13 +4172,8 @@ def detect_exit_ip_for_pool(pool: sqlite3.Row) -> dict[str, Any]:
         if not ip:
             failures.append(f"{urlparse(target).netloc or target}: 没有返回合法出口 IP")
             continue
-        country = str(body.get("country") or "")
-        region = str(body.get("regionName") or body.get("region") or "")
-        city = str(body.get("city") or "")
-        address = " / ".join(item for item in (country, region, city) if item)
         detected = {
             "ip": ip,
-            "geo": {"country": country, "region": region, "city": city, "address": address},
             "runtime_core": runtime_core,
             "mihomo": switch,
             "raw": body,
@@ -4409,12 +4404,15 @@ def check_binding(payload: dict[str, Any], require_account: bool = False) -> dic
                 reason = _duplicate_exit_ip_reason(duplicate, observed_ip)
         if should_bind and not allowed and next_pool_status not in {STATUS_PAUSED, STATUS_DUPLICATE}:
             next_pool_status = STATUS_ERROR
-        geo = detected.get("geo") or lookup_ip_geo(observed_ip)
+        # The legacy region field is also a UI fallback, so replace it on every check.
+        geo = lookup_ip_geo(observed_ip)
+        if detected:
+            detected["geo"] = geo
         updated = conn.execute("""
                 UPDATE proxy_profiles
                 SET expected_exit_ip = ?, detected_exit_ip = ?, detected_country = ?,
                     detected_region = ?, detected_city = ?, detected_address = ?, detected_at = ?,
-                    status = ?, region = COALESCE(NULLIF(?, ''), region), updated_at = ?
+                    status = ?, region = ?, updated_at = ?
                 WHERE id = ? AND (? = '' OR (status = ? AND next_auto_check_at = ?))
                 """, (expected_ip, observed_ip, geo.get("country", ""), geo.get("region", ""), geo.get("city", ""), geo.get("address", ""), now, next_pool_status, geo.get("region", ""), now, pool["id"], recheck_token, STATUS_ERROR, recheck_token))
         if recheck_token and updated.rowcount == 0:
@@ -5353,12 +5351,29 @@ def mihomo_export() -> dict[str, Any]:
 
 
 def lookup_ip_geo(ip: str) -> dict[str, str]:
-    ok, body, _error = _http_get_json(f"http://ip-api.com/json/{ip}?fields=status,country,regionName,city,query", timeout=4)
+    empty = {"country": "", "region": "", "city": "", "address": ""}
+    if "%" in ip:
+        return empty
+    try:
+        requested_ip = ipaddress.ip_address(ip)
+    except ValueError:
+        return empty
+    ok, body, _error = _http_get_json(
+        f"http://ip-api.com/json/{requested_ip}?fields=status,country,regionName,city,query",
+        timeout=4,
+    )
     if not ok or not isinstance(body, dict) or body.get("status") != "success":
-        return {"country": "", "region": "", "city": "", "address": ""}
-    country = str(body.get("country") or "")
-    region = str(body.get("regionName") or "")
-    city = str(body.get("city") or "")
+        return empty
+    try:
+        returned_ip = ipaddress.ip_address(str(body.get("query") or "").strip())
+    except ValueError:
+        return empty
+    if returned_ip != requested_ip:
+        return empty
+    country, region, city = (
+        value.strip() if isinstance(value, str) else ""
+        for value in (body.get("country"), body.get("regionName"), body.get("city"))
+    )
     address = " / ".join(item for item in (country, region, city) if item)
     return {"country": country, "region": region, "city": city, "address": address}
 
@@ -5371,18 +5386,16 @@ def _port_open(host: str, port: int, timeout: float = 1.5) -> bool:
         return False
 
 
-def _http_get_json(url: str, timeout: float = 3.0) -> tuple[bool, Any, str]:
+def _http_get_json(
+    url: str, timeout: float = 3.0, *, headers: dict[str, str] | None = None,
+) -> tuple[bool, Any, str]:
     parsed = urlparse(url)
     conn = http.client.HTTPConnection(parsed.hostname or "127.0.0.1", parsed.port or 80, timeout=timeout)
     path = parsed.path or "/"
     if parsed.query:
         path += "?" + parsed.query
-    headers = {}
-    secret = os.getenv("MIHOMO_SECRET", "").strip()
-    if secret:
-        headers["Authorization"] = f"Bearer {secret}"
     try:
-        conn.request("GET", path, headers=headers)
+        conn.request("GET", path, headers=headers or {})
         response = conn.getresponse()
         body = response.read(8192).decode("utf-8", errors="replace")
         if not (200 <= response.status < 300):
@@ -5396,7 +5409,7 @@ def _http_get_json(url: str, timeout: float = 3.0) -> tuple[bool, Any, str]:
 
 def runtime_status() -> dict[str, Any]:
     mihomo_api = DEFAULT_MIHOMO_API.rstrip("/")
-    mihomo_ok, mihomo_body, mihomo_error = _http_get_json(mihomo_api + "/version")
+    mihomo_ok, mihomo_body, mihomo_error = _http_get_json(mihomo_api + "/version", headers=_mihomo_headers())
     novnc_ports = novnc_port_plan()
     novnc_checks = {str(port): _port_open("127.0.0.1", port) for port in novnc_ports["allowed_ports"]}
     return {
