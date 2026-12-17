@@ -33,8 +33,8 @@ def test_quota_chat():
     model_calls = []
     quota_listed = True
     business = {
-        "查关键词 coffee maker 的搜索量": ("sellersprite__keyword_research", "keyword.research", {"keyword": "coffee maker"}),
-        "查美区 ASIN B0FBVL7SG7 的商品详情": ("sellersprite__product_detail", "product.detail", {"asin": "B0FBVL7SG7"}),
+        "查关键词 coffee maker 的搜索量": ("sellersprite__keyword_batch_info", "keyword.batch_info", {"keywords": ["coffee maker"]}),
+        "查下额度，顺便查美区 ASIN B0FBVL7SG7 的商品详情": ("sellersprite__asin_detail", "asin.detail", {"asins": ["B0FBVL7SG7"]}),
         "MCP 还剩多少次": ("fastmoss__product_search", "product_search", {"keyword": "sample"}),
     }
 
@@ -48,7 +48,8 @@ def test_quota_chat():
                 if any(message["role"] == "tool" for message in payload["messages"]):
                     message = {"role": "assistant", "content": "模拟业务查询完成。"}
                 else:
-                    assert name in {tool["function"]["name"] for tool in payload["tools"]}
+                    allowed = {tool["function"]["name"] for tool in payload["tools"] or []}
+                    assert name in allowed, (name, allowed)
                     message = {"role": "assistant", "tool_calls": [{
                         "id": "mock-call", "type": "function", "function": {"name": name, "arguments": json.dumps(args)},
                     }]}
@@ -64,7 +65,7 @@ def test_quota_chat():
             if method == "initialize":
                 result = {"protocolVersion": payload["params"]["protocolVersion"]}
             elif method == "tools/list":
-                names = ["keyword.research", "product.detail"] if seller else ["product_search"]
+                names = ["keyword.batch_info", "asin.detail"] if seller else ["product_search"]
                 result = {"tools": [{"name": name, "inputSchema": {"type": "object"}} for name in names]}
                 if seller and quota_listed:
                     result["tools"].append({"name": "quota_remaining", "description": "Free, no quota charged.",
@@ -101,6 +102,7 @@ def test_quota_chat():
             configs = {name: {**config, "data_dir": data / name} for name, config in web_app.MCP_CHAT_CONFIGS.items()}
             with (patch.dict(os.environ, env), patch.object(web_app, "chat_provider_stores", stores),
                   patch.object(web_app, "MCP_CHAT_CONFIGS", configs), patch.object(web_app, "MCP_TOOL_CACHE", {}),
+                  patch.object(web_app.sociavault_mcp, "request", return_value={"tools": []}),
                   patch.object(web_app, "load_official_sellersprite_skill_prompt", return_value="Test SellerSprite skills"),
                   patch.object(web_app, "load_official_fastmoss_skill_prompt", return_value="Test FastMoss skills"),
                   patch.object(web_app, "record_api_call")):
@@ -150,10 +152,16 @@ def test_quota_chat():
                         page.locator("#newSession").click()
                         message = ask(question)
                         assert message["status"] == "pending"
-                        page.wait_for_function("name => S.messages.some(message => message.id === name && message.status !== 'pending')",
-                                               arg=message["id"], timeout=10000)
+                        page.wait_for_function(
+                            """async id => {
+                                const response = await fetch(api(`/api/chat/sessions/${S.sessionId}/messages`));
+                                if (!response.ok) return false;
+                                const data = await response.json();
+                                return data.messages.some(message => message.id === id && message.status === 'done');
+                            }""", arg=message["id"], polling=150, timeout=10000,
+                        )
                         assert tool_calls[-1][0] == upstream_name and question in model_calls, (tool_calls, model_calls)
-                    assert [name for name, _ in tool_calls[7:]] == ["keyword.research", "product.detail", "product_search"]
+                    assert [name for name, _ in tool_calls[7:]] == ["keyword.batch_info", "asin.detail", "product_search"]
                     print("Business chat: SellerSprite keyword and product tools, FastMoss product tool", flush=True)
                 finally:
                     browser.close()
