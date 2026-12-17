@@ -424,7 +424,10 @@ function getToolCacheStore() {
   return toolCacheStore;
 }
 
-async function callSellerSpriteToolCached(name, args) {
+async function callMcpTool(name, args) {
+  if (MCP_CHAT_TYPE === "sellersprite" && name === "quota_remaining") {
+    return mcpClient.callTool(name, {});
+  }
   const cached = await getToolCacheStore().getOrCall(
     name,
     args,
@@ -921,7 +924,7 @@ async function answerWithDeepSeek(session, userText, onProgress = null) {
       const toolResultEntry = { toolCall, args, result: null };
       toolResults.push(toolResultEntry);
       emitProgress();
-      const result = await callSellerSpriteToolCached(name, args);
+      const result = await callMcpTool(name, args);
       const toolError = getSellerSpriteToolError(result);
       const wrapped = {
         ok: !toolError,
@@ -1052,7 +1055,7 @@ async function handleMcp(req, res) {
     return;
   }
   if (payload.method === "tools/call") {
-    const result = await callSellerSpriteToolCached(payload.params?.name, payload.params?.arguments || {});
+    const result = await callMcpTool(payload.params?.name, payload.params?.arguments || {});
     sendJson(res, 200, { jsonrpc: "2.0", id: payload.id ?? null, result });
     return;
   }
