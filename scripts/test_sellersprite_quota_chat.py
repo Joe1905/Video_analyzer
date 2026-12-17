@@ -5,7 +5,7 @@ import socket
 import tempfile
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
-from threading import Thread
+from threading import Event, Thread
 from unittest.mock import patch
 
 from playwright.sync_api import expect, sync_playwright
@@ -32,6 +32,7 @@ def test_quota_chat():
     tool_calls = []
     model_calls = []
     quota_listed = True
+    release_first_quota = Event()
     business = {
         "查关键词 coffee maker 的搜索量": ("sellersprite__keyword_batch_info", "keyword.batch_info", {"keywords": ["coffee maker"]}),
         "查下额度，顺便查美区 ASIN B0FBVL7SG7 的商品详情": ("sellersprite__asin_detail", "asin.detail", {"asins": ["B0FBVL7SG7"]}),
@@ -77,6 +78,8 @@ def test_quota_chat():
                 tool_calls.append((name, args))
                 if name == "quota_remaining":
                     value = next(quota_values)
+                    if value == 72:
+                        assert release_first_quota.wait(timeout=10)
                     result = value if isinstance(value, dict) else {"structuredContent": {
                         "remainingUnits": value, "limitedByMainBalance": False, "billing": {"chargedUnits": 0},
                     }}
@@ -96,6 +99,7 @@ def test_quota_chat():
                 "FASTMOSS_MCP_URL": upstream_url + "/mcp", "FASTMOSS_MCP_API_KEY": "test-only",
                 "SELLERSPRITE_CHAT_PORT": free_port(), "FASTMOSS_CHAT_PORT": free_port(),
                 "SELLERSPRITE_CACHE_TTL_SECONDS": "3600", "MCP_TOOL_CACHE_DIR": str(data / "cache"),
+                "API_CACHE_DB": str(data / "api_cache.sqlite"),
                 "DEEPSEEK_API_URL": upstream_url, "DEEPSEEK_API_KEY": "",
                 "SELLERSPRITE_OFFICIAL_SKILL_ENABLED": "1", "FASTMOSS_OFFICIAL_SKILL_ENABLED": "1",
             }
@@ -122,8 +126,16 @@ def test_quota_chat():
                 try:
                     page.goto(web_url + "/amazon")
                     bubbles = page.locator("#messages .msg.assistant .bubble")
+                    page.locator("#input").fill("查下额度")
+                    with page.expect_request(lambda request: request.url == web_url + "/api/chat/ask"):
+                        page.locator("#sendBtn").click()
+                    page.locator("#input").fill("MCP 还剩多少次")
+                    page.locator("#sendBtn").click()
+                    expect(page.locator("#pendingPreview")).to_contain_text("MCP 还剩多少次")
+                    release_first_quota.set()
+                    expect(bubbles.filter(has_text="72 次")).to_be_visible()
+                    expect(bubbles.last).to_contain_text("39 次")
                     for phrase, suffix, status in [
-                        ("查下额度", "72 次", "done"), ("MCP 还剩多少次", "39 次", "done"),
                         ("卖家精灵剩余次数", "0 次", "done"), ("卖家精灵剩余次数", "额度查询失败", "error"),
                         ("查下额度", "额度查询失败", "error"),
                     ]:
