@@ -154,20 +154,19 @@ const USER_GUIDE_MESSAGE = [
 
 class RemoteMcpClient {
   constructor() {
-    this.initialized = false;
+    this.session = null;
     this.initializing = null;
     this.cachedTools = null;
-    this.sessionId = null;
-    this.protocolVersion = null;
     this.remoteToolNames = new Map();
   }
 
-  async request(method, params = {}, notification = false) {
+  async request(session, method, params = {}, notification = false) {
     ensureMcpConfigured();
     const payload = { jsonrpc: "2.0", method, params };
     if (!notification) payload.id = randomUUID();
-    const headers = mcpRequestHeaders(this.sessionId);
-    if (this.protocolVersion) headers["mcp-protocol-version"] = this.protocolVersion;
+    const sessionId = session.id;
+    const headers = mcpRequestHeaders(sessionId);
+    if (session.protocolVersion) headers["mcp-protocol-version"] = session.protocolVersion;
     const response = await fetch(mcpRequestUrl(), {
       method: "POST",
       headers,
@@ -175,44 +174,53 @@ class RemoteMcpClient {
     });
 
     const nextSessionId = response.headers.get("mcp-session-id");
-    if (nextSessionId) this.sessionId = nextSessionId;
+    if (!SELLERSPRITE_V2 && nextSessionId) session.id = nextSessionId;
     const text = await response.text();
     const data = parseMcpResponse(text);
-    if (!response.ok) {
-      const error = new Error(data?.error?.message || (!SELLERSPRITE_V2 && data?.message) || `${MCP_CHAT_LABEL} MCP request failed: ${response.status}`);
+    if (!response.ok || data?.error) {
+      const rpcMessage = data?.error?.message;
+      const message = rpcMessage || (!response.ok && data?.message);
+      // Only an explicit session rejection makes it safe to replay a tool call.
+      const sessionExpired = SELLERSPRITE_V2 && (data?.id == null || data.id === payload.id)
+        && ![401, 402, 403, 429].includes(response.status) && isExpiredMcpSession(message);
+      const fallback = response.ok ? `${MCP_CHAT_LABEL} MCP request failed.` : `${MCP_CHAT_LABEL} MCP request failed: ${response.status}`;
+      const error = new Error(rpcMessage || ((!SELLERSPRITE_V2 || sessionExpired) && message) || fallback);
       error.status = response.status;
+      error.sessionExpired = sessionExpired;
       throw error;
     }
-    if (data?.error) throw new Error(data.error.message || `${MCP_CHAT_LABEL} MCP request failed.`);
     if (SELLERSPRITE_V2 && !notification && data?.id !== payload.id) {
       throw new Error("SellerSprite MCP returned an invalid JSON-RPC response.");
     }
+    if (SELLERSPRITE_V2 && nextSessionId && session.id === sessionId) session.id = nextSessionId;
     return data?.result ?? data;
   }
 
   async initialize() {
-    if (this.initialized) return;
-    if (!this.initializing) this.initializing = this.openSession();
-    try {
-      await this.initializing;
-    } finally {
-      this.initializing = null;
+    if (this.session) return this.session;
+    if (!this.initializing) {
+      this.initializing = this.openSession().then((session) => {
+        this.session = session;
+        return session;
+      }).finally(() => {
+        this.initializing = null;
+      });
     }
+    return this.initializing;
   }
 
   async openSession() {
-    this.sessionId = null;
-    this.protocolVersion = null;
-    const initialized = await this.request("initialize", {
+    const session = { id: null, protocolVersion: null };
+    const initialized = await this.request(session, "initialize", {
       protocolVersion: SELLERSPRITE_V2 ? "2025-03-26" : "2024-11-05",
       capabilities: {},
       clientInfo: { name: `${MCP_CHAT_TYPE}-deepseek-v4-pro`, version: "0.3.0" },
     });
     if (SELLERSPRITE_V2) {
-      this.protocolVersion = initialized.protocolVersion;
-      await this.request("notifications/initialized", {}, true);
+      session.protocolVersion = initialized.protocolVersion;
+      await this.request(session, "notifications/initialized", {}, true);
     }
-    this.initialized = true;
+    return session;
   }
 
   async listTools() {
@@ -240,18 +248,29 @@ class RemoteMcpClient {
   }
 
   async sessionRequest(method, params) {
-    await this.initialize();
-    const sessionId = this.sessionId;
+    const session = await this.initialize();
+    const sessionId = session.id;
     try {
-      return await this.request(method, params);
+      return await this.request(session, method, params);
     } catch (error) {
-      if (!SELLERSPRITE_V2 || !sessionId || error.status !== 404) throw error;
-      // Streamable HTTP servers can expire a session while the bridge remains up.
-      if (this.sessionId === sessionId) this.initialized = false;
-      await this.initialize();
-      return this.request(method, params);
+      if (!SELLERSPRITE_V2 || !sessionId || (error.status !== 404 && !error.sessionExpired)) throw error;
+      // An older request can finish after another request has already replaced its session.
+      if (this.session === session && session.id === sessionId) {
+        this.session = null;
+        session.reconnecting = this.initialize();
+      }
+      if (session.reconnecting) await session.reconnecting;
+      const renewed = await this.initialize();
+      return this.request(renewed, method, params);
     }
   }
+}
+
+function isExpiredMcpSession(message) {
+  if (typeof message !== "string") return false;
+  const text = message.trim();
+  return /^MCP\s*会话(?:不存在(?:或已过期)?|已?过期)[。.!]?$/.test(text)
+    || /^(?:MCP\s+)?session\s+(?:not found(?: or expired)?|does not exist(?: or (?:has )?expired)?|(?:is |has )?expired)[.!]?$/i.test(text);
 }
 
 const mcpClient = new RemoteMcpClient();
