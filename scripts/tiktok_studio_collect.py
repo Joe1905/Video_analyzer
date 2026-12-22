@@ -45,7 +45,7 @@ VIEWER_OTHER_HEADINGS = (
 )
 VIEWER_NO_DATA = re.compile(
     r"^(?:no (?:viewer |audience )?data\b|not enough (?:data|viewers)\b|insufficient (?:data|viewers)\b|"
-    r"(?:viewer |audience )?data (?:isn['’]t available|is not available|will (?:show|appear|be (?:shown|available)) (?:when|once|after))\b|"
+    r"(?:viewer |audience )?data (?:unavailable|isn['’]t available|is not available|will (?:show|appear|be (?:shown|available)) (?:when|once|after))\b|"
     r"暂[无無]数据|数据不足|(?:播放量|观众人数).*(?:达到|满).*(?:显示|提供))",
     re.I,
 )
@@ -1764,7 +1764,11 @@ def _collect_viewer_demographics(page: Any, overview_url: str, video_id: str) ->
             results = _viewer_cards(page)
             if not on_video_viewers():
                 return unavailable("unexpected_page")
-            if all(card["status"] != "unavailable" for card in results.values()):
+            # Some cards render their labels with empty values before the data arrives.
+            if all(
+                card["status"] == "no_data" or any(value is not None for value in card["distribution"].values())
+                for card in results.values()
+            ):
                 return results
             page.wait_for_timeout(400)
     except AccountReviewRequired:
@@ -1772,7 +1776,7 @@ def _collect_viewer_demographics(page: Any, overview_url: str, video_id: str) ->
     except PlaywrightError:
         if not on_video_viewers():
             return unavailable("navigation_failed")
-    return results
+    return results if on_video_viewers() else unavailable("unexpected_page")
 
 
 def _collect_video(page: Any, job: dict[str, Any], source: dict[str, str], log_dir: Path) -> dict[str, Any]:
