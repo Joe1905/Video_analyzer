@@ -48,8 +48,9 @@ def serve_studio(route, missing_gender):
         ))
         return
     delayed_gender = "" if missing_gender else (
+        "<div id='gender-placeholder'><div>Gender</div><div>Other —</div></div>"
         f"<template id='gender'>{GENDER}</template>"
-        "<script>setTimeout(() => document.querySelector('#gender').replaceWith("
+        "<script>setTimeout(() => document.querySelector('#gender-placeholder').replaceWith("
         "document.querySelector('#gender').content), 180)</script>"
     )
     route.fulfill(content_type="text/html; charset=utf-8", body=f"""<!doctype html><meta charset="utf-8">
