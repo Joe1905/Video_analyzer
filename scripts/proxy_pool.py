@@ -3743,17 +3743,17 @@ def ensure_static_proxy_configs() -> dict[str, Any]:
     return {"synced": synced, "errors": errors}
 
 
-def _managed_yaml_pool_id(block: list[str]) -> int:
+def _managed_yaml_owner(block: list[str]) -> tuple[str, int] | None:
     for line in block:
-        match = re.search(r"proxy-pool-managed(?:-[A-Za-z0-9_.-]+)?-id:\s*(\d+)", line)
+        match = re.search(r"#\s*proxy-pool-managed(?:-([A-Za-z0-9_.-]+))?-id:\s*(\d+)\s*$", line)
         if match:
-            return int(match.group(1))
-    return 0
+            return match.group(1) or "formal", int(match.group(2))
+    return None
 
 
 @_mihomo_config_locked
 def cleanup_stale_mihomo_pool_configs() -> dict[str, Any]:
-    """Remove managed Mihomo items that no active pool still owns.
+    """Remove stale Mihomo items owned by this environment.
 
     In particular, a deleted Mihomo listener must not reclaim a port that has
     since been assigned to a sing-box Reality pool.
@@ -3798,17 +3798,27 @@ def cleanup_stale_mihomo_pool_configs() -> dict[str, Any]:
     remove_indexes: set[int] = set()
     removed: list[dict[str, Any]] = []
     seen: dict[str, set[int]] = {"proxies": set(), "listeners": set()}
+    namespace_prefix = "" if PROXY_CONFIG_NAMESPACE == "formal" else f"{PROXY_CONFIG_NAMESPACE}-"
+    legacy_listener_name = re.compile(
+        rf"""^\s*(?:-\s+)?name:\s*["']?tiktok-{re.escape(namespace_prefix)}\d+-"""
+    )
     for section in ("proxies", "listeners"):
         start, end = _yaml_section_bounds(lines, section)
         if start < 0:
             continue
         for left, right in _yaml_list_item_ranges(lines, start, end):
             block = lines[left:right]
-            pool_id = _managed_yaml_pool_id(block)
             port = _listener_port(block) if section == "listeners" else 0
+            if section == "listeners" and not PROXY_PORT_START <= port <= PROXY_PORT_END:
+                continue
+            owner = _managed_yaml_owner(block)
+            pool_id = 0
             remove = False
             reason = ""
-            if pool_id:
+            if owner is not None:
+                namespace, pool_id = owner
+                if namespace != PROXY_CONFIG_NAMESPACE:
+                    continue
                 if pool_id in seen[section]:
                     remove, reason = True, "duplicate"
                 elif section == "proxies":
@@ -3827,12 +3837,13 @@ def cleanup_stale_mihomo_pool_configs() -> dict[str, Any]:
                         and _yaml_block_field_matches(block, "proxy", expected[2])
                     ):
                         remove, reason = True, "stale_mapping"
-                seen[section].add(pool_id)
-            elif section == "listeners" and port in sing_box_ports:
-                # Only remove unmarked legacy listeners that still use the
-                # application's own naming convention.
-                if any("name: tiktok-" in line or 'name: "tiktok-' in line for line in block):
-                    remove, reason = True, "sing_box_port_conflict"
+                if not remove:
+                    seen[section].add(pool_id)
+            elif (
+                section == "listeners" and port in sing_box_ports
+                and any(legacy_listener_name.match(line) for line in block)
+            ):
+                remove, reason = True, "sing_box_port_conflict"
             if remove:
                 remove_indexes.update(range(left, right))
                 removed.append({
