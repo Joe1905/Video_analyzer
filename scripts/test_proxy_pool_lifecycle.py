@@ -523,7 +523,12 @@ def test_yaml_scalar_quotes_numeric_proxy_names() -> None:
 
 
 def test_stale_mihomo_listener_cleanup_preserves_unmanaged_config() -> None:
-    with isolated_proxy_db():
+    with (
+        isolated_proxy_db(),
+        patch.object(proxy_pool, "PROXY_CONFIG_NAMESPACE", "formal"),
+        patch.object(proxy_pool, "PROXY_PORT_START", 18900),
+        patch.object(proxy_pool, "PROXY_PORT_END", 18999),
+    ):
         stale = create_manual_pool("deleted-static", "203.0.113.60")
         with proxy_pool.connect() as conn:
             conn.execute(
@@ -572,7 +577,7 @@ profile:
 
 def test_mihomo_cleanup_preserves_other_environments() -> None:
     def listener(name: str, port: int, target: str, marker: str = "") -> str:
-        block = f'  - name: "{name}"\n    port: {port}\n    proxy: {target}\n'
+        block = f'  - name: "{name}"\n    port: {port}\n    proxy: {proxy_pool._yaml_scalar(target)}\n'
         return block + (f"    # proxy-pool-managed{marker}\n" if marker else "")
 
     formal_stale = listener("tiktok-25-old", 18908, "old", "-formal-id: 25")
@@ -590,7 +595,7 @@ def test_mihomo_cleanup_preserves_other_environments() -> None:
     dev_old_node = "  - name: dev-old\n    # proxy-pool-managed-dev-id: 91\n"
     config = (
         "mode: global\nproxies:\n"
-        "  - name: prod-node\n    # proxy-pool-managed-formal-id: 25\n"
+        '  - name: "prod-node"\n    # proxy-pool-managed-formal-id: 25\n'
         + formal_old_node + dev_old_node + "listeners:\n"
         + formal_stale + formal_current + formal_legacy + formal_unmarked
         + dev_current + dev_stale + dev_unmarked + foreign_name_on_formal_port
@@ -610,6 +615,7 @@ def test_mihomo_cleanup_preserves_other_environments() -> None:
         with (
             isolated_proxy_db(),
             patch.object(proxy_pool, "PROXY_CONFIG_NAMESPACE", namespace),
+            patch.object(proxy_pool, "PROXY_MIHOMO_NAME_PREFIX", "" if namespace == "formal" else "dev-"),
             patch.object(proxy_pool, "PROXY_PORT_START", start),
             patch.object(proxy_pool, "PROXY_PORT_END", start + 99),
             patch.object(proxy_pool, "_reload_mihomo_config") as reload,
