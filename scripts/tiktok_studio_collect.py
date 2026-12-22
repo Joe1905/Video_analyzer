@@ -34,6 +34,23 @@ RETENTION_MAX_SECONDS = max(10, int(os.getenv("TIKTOK_COLLECT_RETENTION_MAX_SECO
 DETAIL_SECTIONS_TIMEOUT_SECONDS = max(
     5, int(os.getenv("TIKTOK_COLLECT_DETAIL_SECTIONS_TIMEOUT_SECONDS", "20") or "20")
 )
+VIEWER_CARDS_TIMEOUT_SECONDS = 10
+VIEWER_CARD_NAMES = {
+    "age": ("Age", "年龄", "年齡"),
+    "gender": ("Gender", "性别", "性別"),
+}
+VIEWER_OTHER_HEADINGS = (
+    "Overview", "Viewers", "Engagement", "Total viewers", "Viewer types", "Locations",
+    "Most active times", "概览", "观众", "互动", "观众总数", "观众类型", "地区", "位置",
+)
+VIEWER_NO_DATA = re.compile(
+    r"^(?:no (?:viewer |audience )?data\b|not enough (?:data|viewers)\b|insufficient (?:data|viewers)\b|"
+    r"(?:viewer |audience )?data (?:isn['’]t available|is not available|will (?:show|appear|be (?:shown|available)) (?:when|once|after))\b|"
+    r"暂[无無]数据|数据不足|(?:播放量|观众人数).*(?:达到|满).*(?:显示|提供))",
+    re.I,
+)
+VIEWER_PERCENT = r"(?:[<＜≤]\s*)?\d+(?:[.,]\d+)?\s*[%％]"
+VIEWER_BLANK = r"(?:[-–—]+|N/?A)"
 WORKER_INTERVAL_SECONDS = max(3, int(os.getenv("TIKTOK_COLLECT_WORKER_INTERVAL_SECONDS", "10") or "10"))
 LIST_SCROLL_STEP_PX = max(60, min(240, int(os.getenv("TIKTOK_COLLECT_LIST_SCROLL_STEP_PX", "120") or "120")))
 LIST_SCROLL_WAIT_MS = max(300, min(3000, int(os.getenv("TIKTOK_COLLECT_LIST_SCROLL_WAIT_MS", "550") or "550")))
@@ -1630,7 +1647,137 @@ def _title_and_date(lines: list[str], hint: str) -> tuple[str, str]:
     return title, published
 
 
+def _viewer_card_result(tokens: list[str], page_no_data: bool) -> dict[str, Any]:
+    distribution: dict[str, str | None] = {}
+    label = ""
+    value_seen = False
+    no_data = page_no_data
+    for token in tokens:
+        if VIEWER_NO_DATA.match(token):
+            no_data = True
+            continue
+        value = re.fullmatch(rf"(?:{VIEWER_PERCENT}|{VIEWER_BLANK})", token, re.I)
+        inline = re.fullmatch(rf"(.+?)\s+({VIEWER_PERCENT}|{VIEWER_BLANK})", token, re.I)
+        if value and not label:
+            continue
+        if value or inline:
+            if inline and not value:
+                if label:
+                    distribution[label] = None
+                label, token = inline.groups()
+            distribution[label] = None if re.fullmatch(VIEWER_BLANK, token, re.I) else token
+            value_seen = True
+            label = ""
+        else:
+            if label:
+                distribution[label] = None
+            label = token
+    if value_seen:
+        if label:
+            distribution[label] = None
+        return {"status": "available", "distribution": distribution}
+    if no_data:
+        return {"status": "no_data", "distribution": {}}
+    return {"status": "unavailable", "distribution": {}, "reason": "card_not_ready" if tokens else "card_missing"}
+
+
+def _viewer_cards(page: Any) -> dict[str, Any]:
+    # Find card titles, then read only the visible DOM text inside each card.
+    # Separate text nodes also handle adjacent label/value spans without rendered whitespace.
+    cards = page.evaluate(
+        r"""({names, otherHeadings}) => {
+            const normalize = text => text.replace(/\s+/g, " ").trim();
+            const visible = el => el && el.getClientRects().length &&
+                getComputedStyle(el).visibility === "visible" &&
+                !el.closest('[aria-hidden="true"], svg, canvas');
+            const titles = new Set([...Object.values(names).flat(), ...otherHeadings]
+                .map(label => label.toLowerCase()));
+            const headings = [];
+            for (const el of [...document.querySelectorAll('h1,h2,h3,h4,h5,h6,[role=heading],div,span,p,strong,button,a')].reverse()) {
+                const label = normalize(el.textContent).toLowerCase();
+                if (titles.has(label) && visible(el) && !headings.some(h => el.contains(h.el))) {
+                    headings.push({el, label});
+                }
+            }
+            const readText = (root, title) => {
+                const tokens = [];
+                const walker = document.createTreeWalker(root, NodeFilter.SHOW_TEXT);
+                for (let node = walker.nextNode(); node; node = walker.nextNode()) {
+                    const el = node.parentElement;
+                    if (title?.contains(el) || !visible(el) || el.closest('script,style,button,[role=tooltip]')) continue;
+                    const token = normalize(node.nodeValue);
+                    if (token) tokens.push(token);
+                    // A rendered label/value row can have an empty value element.
+                    const next = el.nextElementSibling;
+                    if (token && normalize(el.textContent) === token && visible(next) &&
+                        !next.nextElementSibling && next.tagName === el.tagName &&
+                        !normalize(next.textContent) && !next.children.length) {
+                        tokens.push("—");
+                    }
+                }
+                return tokens;
+            };
+            const result = {};
+            for (const [key, labels] of Object.entries(names)) {
+                const title = headings.find(h => labels.some(label => h.label === label.toLowerCase()))?.el;
+                if (!title) continue;
+                let card = title;
+                while (card.parentElement && card.parentElement !== document.body &&
+                    !card.matches('section,article,[role=region]') &&
+                    !headings.some(h => h.el !== title && card.parentElement.contains(h.el))) {
+                    card = card.parentElement;
+                }
+                result[key] = readText(card, title);
+            }
+            const cardHeadings = headings.filter(h => !['overview','viewers','engagement','概览','观众','互动'].includes(h.label));
+            if (!cardHeadings.length) result.page = readText(document.body);
+            return result;
+        }""",
+        {"names": VIEWER_CARD_NAMES, "otherHeadings": VIEWER_OTHER_HEADINGS},
+    )
+    page_no_data = any(VIEWER_NO_DATA.match(token) for token in cards.get("page", []))
+    return {name: _viewer_card_result(cards.get(name, []), page_no_data) for name in VIEWER_CARD_NAMES}
+
+
+def _collect_viewer_demographics(page: Any, overview_url: str, video_id: str) -> dict[str, Any]:
+    from playwright.sync_api import Error as PlaywrightError
+
+    overview = urlparse(overview_url)
+    viewers_path = f"/tiktokstudio/analytics/{video_id}/viewers"
+    viewers_url = overview._replace(path=viewers_path, fragment="").geturl()
+
+    def on_video_viewers() -> bool:
+        current = urlparse(page.url)
+        return current.netloc == overview.netloc and current.path.rstrip("/") == viewers_path
+
+    def unavailable(reason: str) -> dict[str, Any]:
+        return {name: {"status": "unavailable", "distribution": {}, "reason": reason} for name in VIEWER_CARD_NAMES}
+
+    results = unavailable("navigation_failed")
+    try:
+        page.goto(viewers_url, wait_until="domcontentloaded", timeout=12000)
+        deadline = time.monotonic() + VIEWER_CARDS_TIMEOUT_SECONDS
+        while time.monotonic() < deadline:
+            if not on_video_viewers():
+                return unavailable("unexpected_page")
+            _assert_account_ready(page)
+            results = _viewer_cards(page)
+            if not on_video_viewers():
+                return unavailable("unexpected_page")
+            if all(card["status"] != "unavailable" for card in results.values()):
+                return results
+            page.wait_for_timeout(400)
+    except AccountReviewRequired:
+        return unavailable("account_review_required")
+    except PlaywrightError:
+        if not on_video_viewers():
+            return unavailable("navigation_failed")
+    return results
+
+
 def _collect_video(page: Any, job: dict[str, Any], source: dict[str, str], log_dir: Path) -> dict[str, Any]:
+    overview_path = f"/tiktokstudio/analytics/{source['id']}"
+    overview_paths = {overview_path, f"{overview_path}/overview"}
     page.goto(source["url"], wait_until="domcontentloaded", timeout=60000)
     _assert_account_ready(page)
     try:
@@ -1641,6 +1788,8 @@ def _collect_video(page: Any, job: dict[str, Any], source: dict[str, str], log_d
     except Exception:
         page.wait_for_timeout(2200)
     _assert_account_ready(page)
+    if urlparse(page.url).path.rstrip("/") not in overview_paths:
+        raise RuntimeError("视频分析页的视频 ID 与采集目标不一致")
     body = page.locator("body").inner_text(timeout=15000)
     lines = _lines(body)
     overview = _overview(lines)
@@ -1653,6 +1802,9 @@ def _collect_video(page: Any, job: dict[str, Any], source: dict[str, str], log_d
         page, _duration_seconds(source.get("title_hint", ""))
     )
     detail_lines, traffic_sources, search_queries, traffic_reason, search_reason = _wait_for_detail_sections(page)
+    overview_url = page.url
+    if urlparse(overview_url).path.rstrip("/") not in overview_paths:
+        raise RuntimeError("视频分析页的视频 ID 与采集目标不一致")
     if not traffic_sources and not traffic_reason:
         page.screenshot(path=str(log_dir / f"{source['id']}-missing-traffic-sources.png"), full_page=True)
         raise RuntimeError("视频分析页已加载概览，但流量来源区域在等待后仍未完整渲染")
@@ -1665,7 +1817,7 @@ def _collect_video(page: Any, job: dict[str, Any], source: dict[str, str], log_d
             "browser_session_id": job["session_id"],
         },
         "collection_job": {"job_id": job["id"], "trigger_type": job["trigger_type"]},
-        "video": {"id": source["id"], "title": title, "published_at": published_at, "url": page.url},
+        "video": {"id": source["id"], "title": title, "published_at": published_at, "url": overview_url},
         "time_filter": {
             "requested": {
                 "publish_date_start": job["publish_date_start"],
@@ -1693,6 +1845,7 @@ def _collect_video(page: Any, job: dict[str, Any], source: dict[str, str], log_d
         "collected_at": _iso(),
     }
     page.screenshot(path=str(log_dir / f"{source['id']}-collected.png"), full_page=True)
+    payload["viewer_demographics"] = _collect_viewer_demographics(page, overview_url, source["id"])
     return payload
 
 

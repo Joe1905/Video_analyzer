@@ -175,7 +175,8 @@ def load_performance_context(root, video_id):
     context.update(available=True,collection_id=row['id'],job_id=row['job_id'],account_id=row['account_id'],
                    published_at=row['published_at'],collected_at=row['collected_at'],title=row['title'],collection_source=source)
     for key in ('overview','engagement','retention','retention_complete','retention_reason','traffic_sources',
-                'traffic_sources_available','traffic_sources_reason','search_queries','search_queries_available','search_queries_reason','data_complete'):
+                'traffic_sources_available','traffic_sources_reason','search_queries','search_queries_available','search_queries_reason',
+                'viewer_demographics','data_complete'):
         if key in payload:context[key]=payload[key]
     if rows and (row['id'],source)!=(rows[0][0]['id'],rows[0][1]):
         context['limitations'].append('较新记录没有可用留存或有效指标，采用最近带有效留存的整份历史采集快照，不混入其他时间的指标')
