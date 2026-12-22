@@ -570,6 +570,77 @@ profile:
                 os.environ["MIHOMO_CONFIG_PATH"] = original_path
 
 
+def test_mihomo_cleanup_preserves_other_environments() -> None:
+    def listener(name: str, port: int, target: str, marker: str = "") -> str:
+        block = f'  - name: "{name}"\n    port: {port}\n    proxy: {target}\n'
+        return block + (f"    # proxy-pool-managed{marker}\n" if marker else "")
+
+    formal_stale = listener("tiktok-25-old", 18908, "old", "-formal-id: 25")
+    formal_current = listener("tiktok-25-prod", 18905, "prod-node", "-formal-id: 25")
+    formal_legacy = listener("tiktok-93-old", 18909, "old", "-id: 93")
+    formal_unmarked = listener("tiktok-26-old", 18912, "old")
+    dev_current = listener("tiktok-dev-25-direct", 19006, "GLOBAL", "-dev-id: 25")
+    dev_stale = listener("tiktok-dev-91-old", 19010, "old", "-dev-id: 91")
+    dev_unmarked = listener("tiktok-dev-26-old", 19013, "old")
+    foreign_name_on_formal_port = listener("tiktok-dev-27-foreign", 18913, "DIRECT")
+    foreign_name_on_dev_port = listener("tiktok-27-foreign", 19014, "DIRECT")
+    outside_owned_ports = listener("tiktok-99-outside", 19019, "old", "-formal-id: 99")
+    unmanaged = listener("user-listener", 18080, "DIRECT")
+    formal_old_node = "  - name: prod-old\n    # proxy-pool-managed-id: 93\n"
+    dev_old_node = "  - name: dev-old\n    # proxy-pool-managed-dev-id: 91\n"
+    config = (
+        "mode: global\nproxies:\n"
+        "  - name: prod-node\n    # proxy-pool-managed-formal-id: 25\n"
+        + formal_old_node + dev_old_node + "listeners:\n"
+        + formal_stale + formal_current + formal_legacy + formal_unmarked
+        + dev_current + dev_stale + dev_unmarked + foreign_name_on_formal_port
+        + foreign_name_on_dev_port + outside_owned_ports + unmanaged
+    )
+    reality_profile = json.dumps({
+        "server": "proxy.example", "port": 443, "uuid": "fixture", "query": {"pbk": "fixture"},
+    })
+    for namespace, start, live_pool, reality_ports, removed, preserved, removed_ports in (
+        ("formal", 18900, ("prod", "vmess", 18905, "prod-node"), (18912, 18913),
+         (formal_stale, formal_legacy, formal_unmarked, formal_old_node),
+         (dev_stale, dev_unmarked, dev_old_node), [18908, 18909, 18912]),
+        ("dev", 19000, ("direct", "direct", 19006, ""), (19013, 19014),
+         (dev_stale, dev_unmarked, dev_old_node),
+         (formal_stale, formal_legacy, formal_unmarked, formal_old_node), [19010, 19013]),
+    ):
+        with (
+            isolated_proxy_db(),
+            patch.object(proxy_pool, "PROXY_CONFIG_NAMESPACE", namespace),
+            patch.object(proxy_pool, "PROXY_PORT_START", start),
+            patch.object(proxy_pool, "PROXY_PORT_END", start + 99),
+            patch.object(proxy_pool, "_reload_mihomo_config") as reload,
+        ):
+            config_path = proxy_pool.DATA_DIR / "shared-mihomo.yaml"
+            config_path.write_text(config, encoding="utf-8")
+            now = proxy_pool.now_iso()
+            with proxy_pool.connect() as conn:
+                conn.executemany(
+                    """INSERT INTO proxy_profiles (
+                        id, name, source_type, local_port, mihomo_name, parsed_json,
+                        parse_status, created_at, updated_at
+                    ) VALUES (?, ?, ?, ?, ?, ?, 'ok', ?, ?)""",
+                    [
+                        (25, *live_pool, "{}", now, now),
+                        (26, "first-reality", "vless", reality_ports[0], "", reality_profile, now, now),
+                        (27, "second-reality", "vless", reality_ports[1], "", reality_profile, now, now),
+                    ],
+                )
+            with patch.dict(os.environ, {"MIHOMO_CONFIG_PATH": str(config_path), "PROXY_REALITY_CORE": "sing-box"}):
+                assert proxy_pool.cleanup_stale_mihomo_pool_configs()["removed_ports"] == removed_ports
+                updated = config_path.read_text(encoding="utf-8")
+                assert all(block not in updated for block in removed)
+                assert all(block in updated for block in (
+                    *preserved, formal_current, dev_current, foreign_name_on_formal_port,
+                    foreign_name_on_dev_port, outside_owned_ports, unmanaged,
+                ))
+                assert proxy_pool.cleanup_stale_mihomo_pool_configs()["removed"] == []
+            reload.assert_called_once()
+
+
 def test_account_state_exposes_instagram_login_without_cookie_value() -> None:
     with isolated_proxy_db():
         pool = create_manual_pool("instagram", "203.0.113.40")
@@ -641,6 +712,7 @@ def main() -> None:
     test_wait_for_mihomo_node_allows_reload_visibility_delay()
     test_yaml_scalar_quotes_numeric_proxy_names()
     test_stale_mihomo_listener_cleanup_preserves_unmanaged_config()
+    test_mihomo_cleanup_preserves_other_environments()
     test_account_state_exposes_instagram_login_without_cookie_value()
     print("proxy pool lifecycle tests passed")
 
