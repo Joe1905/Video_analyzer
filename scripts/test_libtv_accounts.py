@@ -243,6 +243,67 @@ class AccountTests(unittest.TestCase):
         with self.assertRaises(libtv.PoolError):
             asyncio.run(self.pool.complete("operator", query))
 
+    def test_pending_http_actions_isolate_sessions_and_preserve_existing_account(self):
+        self.authorize(1, "first")
+        binding = self.pool.pin(1)
+        request, _ = self.http_gateway()
+        host = {"Host": libtv.OPERATOR_HOST}
+        own = {**host, "Cookie": libtv.COOKIE + "=owner", "Origin": libtv.OPERATOR_ORIGIN}
+        other = {**host, "Cookie": libtv.COOKIE + "=other", "Origin": libtv.OPERATOR_ORIGIN}
+
+        def act(action, headers=own, expected=200):
+            status, body, _ = request("POST", libtv.API + "/2/" + action, **headers)
+            self.assertEqual(status, expected)
+            return json.loads(body)
+
+        def attempt(query):
+            state = query["state"][0]
+            return libtv.CALLBACK + "?" + urlencode({"state": state, "code": "synthetic"})
+
+        def parameters(result):
+            return parse_qs(urlsplit(result["authorization_url"]).query)
+
+        first = act("authorize")
+        self.assertEqual(first["accounts"][1]["authorization"], "in_progress")
+        self.assertEqual(parameters(first), parameters(act("authorize")))
+        status, body, _ = request("GET", libtv.API, **other)
+        self.assertEqual(status, 200)
+        self.assertEqual(json.loads(body)["accounts"][1]["authorization"], "other_session")
+        self.assertNotIn("authorization_url", act("authorize", other, 409))
+        self.assertEqual(act("restart", {**other, "Origin": "https://example.org"}, 403)["error"],
+                         "请通过开发版 SSH 转发入口操作")
+        act("cancel", other, 409)
+
+        restarted = parameters(act("restart"))
+        self.assertNotEqual(restarted["state"], parameters(first)["state"])
+        self.assertNotEqual(restarted["code_challenge"], parameters(first)["code_challenge"])
+        self.assertEqual(request("GET", attempt(parameters(first)), **own)[0], 400)
+
+        takeover = parameters(act("restart", other))
+        self.assertNotEqual(takeover["state"], restarted["state"])
+        self.assertEqual(request("GET", attempt(restarted), **own)[0], 400)
+        self.assertEqual(request("GET", attempt(takeover), **own)[0], 400)
+        self.assertEqual(parameters(act("authorize", other)), takeover)
+        self.assertTrue(act("cancel", other)["cancelled"])
+        self.assertFalse(act("cancel", other)["cancelled"])
+        self.assertEqual(request("GET", attempt(takeover), **other)[0], 400)
+        self.assertEqual(self.pool.pin(1), binding)
+        self.assertEqual(self.pool.public_accounts()[1]["status"], "unconnected")
+
+    def test_expired_pending_link_is_rejected_and_does_not_block_other_session(self):
+        self.authorize(1, "first")
+        binding = self.pool.pin(1)
+        query = self.prepare(1, "first")
+        owner, pending = self.pool.pending[1]
+        self.pool.pending[1] = (owner, pending.model_copy(update={"expires_at": time.time() - 1}))
+        with self.assertRaises(libtv.PoolError):
+            asyncio.run(self.pool.complete(owner, query))
+        self.assertEqual(self.pool.pin(1), binding)
+        new_query = self.prepare(1, "first", browser="new-session")
+        self.assertNotEqual(parse_qs(query)["state"], parse_qs(new_query)["state"])
+        self.assertEqual(self.pool.public_accounts("new-session")[0]["authorization"], "in_progress")
+        self.assertEqual(self.pool.public_accounts()[0]["status"], "connected")
+
     def http_gateway(self):
         pool = self.pool
         logs = []

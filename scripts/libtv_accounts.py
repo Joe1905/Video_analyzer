@@ -233,31 +233,47 @@ class LibTVAccounts:
             return "expired"
         return account["status"]
 
-    def public_accounts(self):
+    def _active_pending(self, slot):
+        """Return the live attempt while holding self.lock."""
+        current = self.pending.get(slot)
+        if current and current[1].expires_at <= time.time():
+            del self.pending[slot]
+            return None
+        return current
+
+    def public_accounts(self, browser=None):
         with self.lock:
             accounts = self._read()
-        return [
-            {
-                "slot": slot,
-                "identity": account["identity"] if account else None,
-                "status": self._status(account),
-                "refreshed_at": account["refreshed_at"] if account else None,
-                "general_credits": None,
-                "video_credits": None,
-            }
-            for slot in SLOTS
-            for account in [accounts.get(str(slot))]
-        ]
+            result = []
+            for slot in SLOTS:
+                account = accounts.get(str(slot))
+                current = self._active_pending(slot)
+                authorization = None
+                if current:
+                    authorization = "in_progress" if current[0] == browser else "other_session"
+                result.append({
+                    "slot": slot,
+                    "identity": account["identity"] if account else None,
+                    "status": self._status(account),
+                    "refreshed_at": account["refreshed_at"] if account else None,
+                    "authorization": authorization,
+                    "general_credits": None,
+                    "video_credits": None,
+                })
+            return result
 
-    async def begin(self, slot, browser):
+    async def begin(self, slot, browser, *, restart=False):
         with self.slot_locks[slot]:
             with self.lock:
                 account = self._read().get(str(slot))
-                current = self.pending.get(slot)
-                if current and current[1].expires_at > time.time():
-                    if current[0] == browser:
+                current = self._active_pending(slot)
+                if current:
+                    if restart:
+                        del self.pending[slot]
+                    elif current[0] == browser:
                         return current[1].url
-                    raise PoolError("该账号正在另一浏览器授权", HTTPStatus.CONFLICT)
+                    else:
+                        raise PoolError("该账号正在另一浏览器授权", HTTPStatus.CONFLICT)
             discovery = await self.steps.discover(self.context)
             server = discovery.authorization_server
             if (
@@ -277,19 +293,33 @@ class LibTVAccounts:
                 self.pending[slot] = (browser, pending)
             return pending.url
 
+    def cancel(self, slot, browser):
+        with self.slot_locks[slot], self.lock:
+            current = self._active_pending(slot)
+            if current is None:
+                return False
+            if current[0] != browser:
+                raise PoolError("请在发起授权的浏览器中取消，或在此重新发起", HTTPStatus.CONFLICT)
+            del self.pending[slot]
+            return True
+
     async def complete(self, browser, callback_query):
         state = parse_qs(callback_query, max_num_fields=12).get("state", [])
         with self.lock:
             match = next(
-                ((slot, pending) for slot, (owner, pending) in self.pending.items()
-                 if owner == browser and state == [pending.state]),
+                ((slot, current) for slot, current in self.pending.items()
+                 if current[0] == browser and state == [current[1].state]),
                 None,
             )
-            if match is None:
-                raise PoolError("授权已失效，请从原浏览器重新发起", stage="callback", kind="browser_or_state")
-            slot, pending = match
-            del self.pending[slot]
+        if match is None:
+            raise PoolError("此授权链接已失效，请返回账号池重新发起", stage="callback", kind="browser_or_state")
+        slot, current = match
         with self.slot_locks[slot]:
+            with self.lock:
+                if self._active_pending(slot) is not current:
+                    raise PoolError("此授权链接已失效，请返回账号池重新发起", stage="callback", kind="browser_or_state")
+                del self.pending[slot]
+            _, pending = current
             try:
                 tokens = await self.steps.finish_authorization(
                     self.context, pending, OPERATOR_ORIGIN + CALLBACK + "?" + callback_query
@@ -460,14 +490,17 @@ def handle(handler, parsed, pool, render_page):
             asyncio.run(pool.complete(browser, parsed.query))
             _reply(handler, HTTPStatus.SEE_OTHER, location=PAGE)
         elif path == API and handler.command == "GET":
-            _reply(handler, HTTPStatus.OK, {"accounts": pool.public_accounts()})
-        elif handler.command == "POST" and (route := re.fullmatch(API + r"/([12])/(authorize|refresh|select)", path)):
+            _reply(handler, HTTPStatus.OK, {"accounts": pool.public_accounts(browser)})
+        elif handler.command == "POST" and (route := re.fullmatch(API + r"/([12])/(authorize|restart|cancel|refresh|select)", path)):
             slot, action = int(route[1]), route[2]
-            if action == "authorize":
-                result = {"authorization_url": asyncio.run(pool.begin(slot, browser))}
+            if action in {"authorize", "restart"}:
+                url = asyncio.run(pool.begin(slot, browser, restart=action == "restart"))
+                result = {"authorization_url": url, "accounts": pool.public_accounts(browser)}
+            elif action == "cancel":
+                result = {"cancelled": pool.cancel(slot, browser), "accounts": pool.public_accounts(browser)}
             elif action == "refresh":
                 asyncio.run(pool.refresh(slot))
-                result = {"accounts": pool.public_accounts()}
+                result = {"accounts": pool.public_accounts(browser)}
             else:
                 result = {"binding": pool.pin(slot)}
             _reply(handler, HTTPStatus.OK, result)

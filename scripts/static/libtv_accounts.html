@@ -30,6 +30,7 @@
   button:disabled { opacity: .52; cursor: default; }
   a { color: #1749a8; }
   #notice, .help { margin-top: 13px; }
+  .authorization-state { margin: 0 0 10px; font-size: 13px; }
   #notice[data-error="yes"] { color: #a52f24; }
   #authorization { margin-top: 14px; }
   pre { overflow: auto; background: #edf2fa; border-radius: 8px; padding: 10px; }
@@ -41,7 +42,7 @@
 <header><nav class="app-nav" aria-label="主导航"></nav></header>
 <main>
   <h1>LibTV 账号池</h1>
-  <p class="intro">分别授权两个已有 LibTV 账号，手动指定本次使用的账号。</p>
+  <p class="intro">管理两个已有 LibTV 账号，并在本页选择已连接的账号。</p>
   <section class="panel" id="access">
     <h2>通过 SSH 打开管理入口</h2>
     <p class="help">使用你已有权限的 4003 SSH 凭据，把本机端口转发到开发版。</p>
@@ -55,7 +56,7 @@
       <a class="authorize-link primary" id="authorization-link" rel="noreferrer">继续到 LibTV 授权</a>
     </div>
     <p id="notice" role="status"></p>
-    <p class="help muted">通用积分与视频算力暂无法读取。可用对应账号登录 <a href="https://www.libtv.com/" target="_blank" rel="noopener noreferrer">LibTV 官网</a> 查看。</p>
+    <p class="help muted" id="balance-note" hidden>余额可登录 <a href="https://www.libtv.com/" target="_blank" rel="noopener noreferrer">LibTV 官网</a> 查看。</p>
   </section>
 </main>
 <template id="account-template">
@@ -64,13 +65,16 @@
     <dl>
       <div><dt>账号身份</dt><dd data-field="identity"></dd></div>
       <div><dt>最近刷新</dt><dd data-field="refreshed_at"></dd></div>
-      <div><dt>通用积分</dt><dd>暂无法读取</dd></div>
-      <div><dt>视频算力</dt><dd>暂无法读取</dd></div>
+      <div data-balance="general_credits" hidden><dt>通用积分</dt><dd></dd></div>
+      <div data-balance="video_credits" hidden><dt>视频算力</dt><dd></dd></div>
     </dl>
+    <p class="authorization-state muted" hidden></p>
     <div class="actions">
       <button type="button" data-action="authorize"></button>
+      <button type="button" data-action="restart" hidden>重新发起</button>
+      <button type="button" data-action="cancel" hidden>取消授权</button>
       <button type="button" data-action="refresh">刷新状态</button>
-      <button type="button" data-action="select" class="primary">本次使用</button>
+      <button type="button" data-action="select" class="primary">在本页选用</button>
     </div>
   </article>
 </template>
@@ -81,6 +85,8 @@
     const cards = document.querySelector("#accounts");
     const template = document.querySelector("#account-template");
     const authorization = document.querySelector("#authorization");
+    const authorizationLink = document.querySelector("#authorization-link");
+    const balanceNote = document.querySelector("#balance-note");
     const notice = document.querySelector("#notice");
     const statuses = {unconnected: "待授权", connected: "已连接", expired: "已失效", unknown: "待确认"};
     let accounts = [];
@@ -94,6 +100,7 @@
 
     function render() {
       cards.replaceChildren();
+      let missingBalance = false;
       for (const account of accounts) {
         const card = template.content.firstElementChild.cloneNode(true);
         const selected = selection?.slot === account.slot;
@@ -105,18 +112,39 @@
         card.querySelector('[data-field="identity"]').textContent = account.identity || "—";
         card.querySelector('[data-field="refreshed_at"]').textContent = account.refreshed_at
           ? new Date(account.refreshed_at).toLocaleString("zh-CN", {hour12: false}) : "—";
+        for (const row of card.querySelectorAll("[data-balance]")) {
+          const value = account[row.dataset.balance];
+          row.hidden = value == null || value === "";
+          if (row.hidden) missingBalance = true;
+          else row.querySelector("dd").textContent = String(value);
+        }
+        const inProgress = account.authorization === "in_progress";
+        const otherSession = account.authorization === "other_session";
+        const flowStatus = card.querySelector(".authorization-state");
+        flowStatus.hidden = !account.authorization;
+        flowStatus.textContent = otherSession
+          ? "另一浏览器正在授权。重新发起会使原链接失效。" : "授权进行中";
         const authorize = card.querySelector('[data-action="authorize"]');
-        authorize.textContent = account.identity ? "重新连接" : "连接账号";
+        authorize.hidden = otherSession;
+        authorize.textContent = inProgress ? "继续授权" : (account.identity ? "重新连接" : "连接账号");
+        authorize.disabled = busy;
+        const restart = card.querySelector('[data-action="restart"]');
+        restart.hidden = !account.authorization;
+        restart.textContent = otherSession ? "在此重新发起" : "重新发起";
+        restart.disabled = busy;
+        const cancel = card.querySelector('[data-action="cancel"]');
+        cancel.hidden = !inProgress;
+        cancel.disabled = busy;
         card.querySelector('[data-action="refresh"]').disabled = busy || !account.identity;
         const select = card.querySelector('[data-action="select"]');
-        select.textContent = selected ? "当前选用" : "本次使用";
+        select.textContent = selected ? "本页已选" : "在本页选用";
         select.disabled = busy || selected || account.status !== "connected";
-        authorize.disabled = busy;
         for (const button of card.querySelectorAll("button")) {
           button.addEventListener("click", () => act(account.slot, button.dataset.action));
         }
         cards.append(card);
       }
+      balanceNote.hidden = !missingBalance;
     }
 
     async function request(path = "", method = "GET") {
@@ -130,31 +158,30 @@
       busy = true;
       report("");
       authorization.hidden = true;
+      authorizationLink.removeAttribute("href");
       render();
       try {
         const result = await request("/" + slot + "/" + action, "POST");
-        if (action === "authorize") {
-          document.querySelector("#authorization-link").href = result.authorization_url;
+        if (result.accounts) updateAccounts(result.accounts);
+        if (action === "authorize" || action === "restart") {
+          authorizationLink.href = result.authorization_url;
           authorization.hidden = false;
-          document.querySelector("#authorization-link").focus();
+          authorizationLink.focus();
+        } else if (action === "cancel") {
+          report(result.cancelled ? "已取消该账号的待完成授权" : "该授权已结束");
         } else if (action === "refresh") {
-          accounts = result.accounts;
           const account = accounts.find(item => item.slot === slot);
-          if (selection?.slot === slot && account.status !== "connected") selection = null;
           report(account.status === "connected" ? "已刷新账号状态" : "请重新连接该账号");
         } else {
           selection = {slot, binding: result.binding};
-          report("本次已选用业务账号 " + slot);
+          report("本页已选业务账号 " + slot);
         }
       } catch (error) {
         report(error.message, true);
-        if (action === "refresh") {
-          try {
-            accounts = (await request()).accounts;
-            if (!accounts.some(item => item.slot === selection?.slot && item.status === "connected")) selection = null;
-          } catch {
-            selection = null;
-          }
+        try {
+          updateAccounts((await request()).accounts);
+        } catch {
+          selection = null;
         }
       } finally {
         busy = false;
@@ -162,10 +189,15 @@
       }
     }
 
+    function updateAccounts(nextAccounts) {
+      accounts = nextAccounts;
+      if (!accounts.some(item => item.slot === selection?.slot && item.status === "connected")) selection = null;
+    }
+
     access.hidden = true;
     management.hidden = false;
     request().then(result => {
-      accounts = result.accounts;
+      updateAccounts(result.accounts);
       render();
     }).catch(error => report(error.message, true));
   }
