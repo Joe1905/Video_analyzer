@@ -39,6 +39,7 @@ VIEWER_CARD_NAMES = {
     "age": ("Age", "年龄", "年齡"),
     "gender": ("Gender", "性别", "性別"),
 }
+FEISHU_VIEWER_FIELDS = {"age": "年龄占比", "gender": "性别占比"}
 VIEWER_OTHER_HEADINGS = (
     "Overview", "Viewers", "Engagement", "Total viewers", "Viewer types", "Locations",
     "Most active times", "概览", "观众", "互动", "观众总数", "观众类型", "地区", "位置",
@@ -262,6 +263,19 @@ def _validate_feishu_target(value: Any) -> dict[str, Any]:
             if isinstance(field, dict) and _clean_text(field.get("name"), 200)
         ],
     }
+
+
+def _refresh_feishu_viewer_target(target: dict[str, Any]) -> dict[str, Any]:
+    if not _target_key(target):
+        return target
+    names = {field.get("name") for field in target.get("fields") or [] if isinstance(field, dict)}
+    if all(name in names for name in FEISHU_VIEWER_FIELDS.values()):
+        return target
+    try:
+        return _validate_feishu_target(target)
+    except (FeishuCapabilityError, ValueError):
+        # A metadata lookup failure must not block the existing record write.
+        return target
 
 
 def _account(conn: Any, account_id: int) -> Any:
@@ -635,6 +649,24 @@ def _feishu_fields(target: dict[str, Any], payload: dict[str, Any]) -> dict[str,
             value = str(value)
         if value is not None and value != "":
             mapped[name] = value
+    demographics = payload.get("viewer_demographics")
+    if not is_instagram and isinstance(demographics, dict):
+        for dimension, name in FEISHU_VIEWER_FIELDS.items():
+            if (available.get(name) or {}).get("type") != 1:
+                continue
+            card = demographics.get(dimension)
+            if not isinstance(card, dict) or card.get("status") != "available":
+                continue
+            distribution = card.get("distribution")
+            if not isinstance(distribution, dict):
+                continue
+            lines = [
+                f"{label} {value}"
+                for label, value in distribution.items()
+                if label and isinstance(value, str) and re.fullmatch(VIEWER_PERCENT, value)
+            ]
+            if lines:
+                mapped[name] = "\n".join(lines)
     if not mapped:
         raise ValueError("目标多维表格没有可映射的视频统计字段")
     return mapped
@@ -1011,12 +1043,19 @@ def retry_failed_feishu_sync(payload: dict[str, Any]) -> dict[str, Any]:
             params,
         ).fetchall()
     outcomes: list[dict[str, Any]] = []
+    refreshed_targets: dict[str, dict[str, Any]] = {}
     for row in rows:
         target = _json_loads(row["job_target_json"], {})
         if not isinstance(target, dict) or not _target_key(target):
             target = _json_loads(row["feishu_target_json"], {})
         if not isinstance(target, dict):
             target = {}
+        result_payload = _json_loads(row["payload_json"], {})
+        target_key = _target_key(target)
+        if target_key and result_payload.get("viewer_demographics"):
+            if target_key not in refreshed_targets:
+                refreshed_targets[target_key] = _refresh_feishu_viewer_target(target)
+            target = refreshed_targets[target_key]
         result_id = int(row["id"])
         with proxy_pool.connect() as conn:
             conn.execute(
@@ -1032,7 +1071,7 @@ def retry_failed_feishu_sync(payload: dict[str, Any]) -> dict[str, Any]:
         _sync_result_to_feishu(
             result_id,
             {"account_id": int(row["account_id"]), "feishu_target": target},
-            _json_loads(row["payload_json"], {}),
+            result_payload,
         )
         with proxy_pool.connect() as conn:
             updated = conn.execute(
@@ -2348,6 +2387,8 @@ def _run_job(job_id: str) -> None:
         job = _load_job(job_id)
         if not job:
             return
+        if job.get("auto_sync") and _collect_platform(job.get("platform")) == "tiktok":
+            job["feishu_target"] = _refresh_feishu_viewer_target(_job_feishu_target(job))
         requested_session_id = int(job.get("session_id") or 0)
         session = proxy_pool.claim_observation_session_for_job(job["account_id"], requested_session_id, job_id)
         if session is not None:

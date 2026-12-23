@@ -1,5 +1,6 @@
 #!/usr/bin/env python3
 """Exercise per-video Viewers collection, SQLite, the dashboard and its detail UI."""
+import json
 from copy import deepcopy
 from http.server import ThreadingHTTPServer
 from threading import Thread
@@ -173,6 +174,72 @@ def test_viewer_demographics():
             thread.join()
 
 
+def test_viewer_demographics_feishu_sync():
+    target = {"appToken": "fixture-app", "tableId": "fixture-table", "fields": [
+        {"name": "24小时播放量", "type": 1},
+    ]}
+    current_target = {**target, "fields": [*target["fields"],
+        {"name": "年龄占比", "type": 1}, {"name": "性别占比", "type": 1},
+    ]}
+    payload = {
+        "video": {"id": VIDEO_ID}, "overview": {"play_count": "278"},
+        "viewer_demographics": {
+            "age": {"status": "available", "distribution": {
+                "18-24": "45%", "25-34": "29%", "35-44": "17%", "45-54": "8%", "55+": "1%",
+            }},
+            "gender": {"status": "available", "distribution": {
+                "Male": "52%", "Female": "48%", "Other": "0%", "Unspecified": "<1%", "Unknown": None,
+            }},
+        },
+        "collected_at": proxy_pool.now_iso(),
+    }
+    expected = {"24小时播放量": "278",
+                "年龄占比": "18-24 45%\n25-34 29%\n35-44 17%\n45-54 8%\n55+ 1%",
+                "性别占比": "Male 52%\nFemale 48%\nOther 0%\nUnspecified <1%"}
+    assert collect._feishu_fields(target, payload) == {"24小时播放量": "278"}
+    assert collect._feishu_fields(current_target, {**payload, "viewer_demographics": None}) == {"24小时播放量": "278"}
+    partial = deepcopy(payload)
+    partial["viewer_demographics"]["age"] = {"status": "no_data", "distribution": {}}
+    assert collect._feishu_fields(current_target, partial) == {"24小时播放量": "278", "性别占比": expected["性别占比"]}
+
+    with (
+        isolated_proxy_db(),
+        patch.object(collect._feishu_client, "list_bitable_targets", return_value={"targets": [current_target]}) as targets,
+        patch.object(collect._feishu_client, "create_bitable_record", return_value={"recordId": "fixture-record"}) as create,
+        patch.object(collect._feishu_client, "update_bitable_record", return_value={"recordId": "fixture-record"}) as update,
+    ):
+        now = proxy_pool.now_iso()
+        with proxy_pool.connect() as conn:
+            profile = conn.execute(
+                "INSERT INTO proxy_profiles(name,created_at,updated_at) VALUES (?,?,?)", ("fixture", now, now),
+            ).lastrowid
+            account = conn.execute(
+                "INSERT INTO tiktok_accounts(username,proxy_profile_id,proxy_bound,created_at,updated_at) VALUES (?,?,1,?,?)",
+                ("fixture", profile, now, now),
+            ).lastrowid
+        job = collect.create_job({
+            "account_id": account, "target_video_id": VIDEO_ID, "feishu_target": target,
+            "publish_date_start": "2026-12-20", "publish_date_end": "2026-12-20",
+        })["job"]
+        collect._save_result(job, payload)
+        targets.assert_called_once()
+        create.assert_called_once()
+        assert create.call_args.args[0]["fields"] == expected
+
+        # An existing job may still hold metadata saved before the columns were added.
+        with proxy_pool.connect() as conn:
+            conn.execute("UPDATE collect_jobs SET feishu_target_json = ?", (json.dumps(target),))
+            conn.execute("UPDATE collect_results SET feishu_sync_status = 'failed'")
+        targets.reset_mock()
+        outcome = collect.retry_failed_feishu_sync({"job_id": job["id"]})
+        assert outcome["synced"] == 1, outcome
+        targets.assert_called_once()
+        update.assert_called_once()
+        assert update.call_args.args[0]["recordId"] == "fixture-record"
+        assert update.call_args.args[0]["fields"] == expected
+
+
 if __name__ == "__main__":
     test_viewer_demographics()
+    test_viewer_demographics_feishu_sync()
     print("TikTok Studio Viewers fixture passed")
