@@ -202,6 +202,9 @@ import tiktok_studio_publish
 import tiktok_studio_collect
 import buffer_publish
 
+if os.getenv("WEB_PORT") == "4003":
+    import jimeng_preflight
+
 if os.getenv("WEB_PORT") == "4003" and os.getenv("LIBTV_ACCOUNTS_ENABLED") == "1":
     import libtv_accounts
 
@@ -14599,7 +14602,7 @@ class Handler(BaseHTTPRequestHandler):
 
     def log_request(self, code: int | str = "-", size: int | str = "-") -> None:
         path = getattr(self, "path", "").partition("?")[0]
-        if libtv_pool is not None and path.startswith(libtv_accounts.PAGE + "/oauth/"):
+        if path == "/api/jimeng/preflight" or (libtv_pool is not None and path.startswith(libtv_accounts.PAGE + "/oauth/")):
             self.log_message('"%s %s %s" %s %s', self.command, path, self.request_version, code, size)
             return
         super().log_request(code, size)
@@ -14633,6 +14636,9 @@ class Handler(BaseHTTPRequestHandler):
         if self.handle_page_editor():
             return
         parsed = urlparse(self.path)
+        if os.getenv("WEB_PORT") == "4003" and parsed.path == jimeng_preflight.API:
+            jimeng_preflight.handle(self, parsed, DATA_DIR)
+            return
         if self.handle_libtv_accounts(parsed):
             return
         if buffer_publish.handle(self, parsed):

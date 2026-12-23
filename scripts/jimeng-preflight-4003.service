@@ -1,0 +1,15 @@
+[Unit]
+Description=Video Analyzer 4003 Jimeng CLI preflight
+After=network-online.target
+
+[Service]
+WorkingDirectory=%h/.local/state/video-analyzer-jimeng-4003/home
+ExecStartPre=/usr/bin/rm -f %h/Video_analyzer-dev/data-dev/jimeng-preflight/cli.sock
+ExecStart=/usr/bin/python3 %h/Video_analyzer-dev/scripts/jimeng_preflight.py %h %h/Video_analyzer-dev/data-dev
+ExecStopPost=/usr/bin/rm -f %h/Video_analyzer-dev/data-dev/jimeng-preflight/cli.sock
+UMask=0077
+NoNewPrivileges=yes
+Restart=on-failure
+
+[Install]
+WantedBy=default.target
