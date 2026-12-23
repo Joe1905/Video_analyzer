@@ -202,7 +202,7 @@ import tiktok_studio_publish
 import tiktok_studio_collect
 import buffer_publish
 
-if os.getenv("WEB_PORT") == "4003":
+if os.getenv("WEB_PORT") == "4003" and os.getenv("LIBTV_ACCOUNTS_ENABLED") == "1":
     import libtv_accounts
 
     libtv_pool = libtv_accounts.LibTVAccounts(DATA_DIR / "libtv_accounts")

@@ -1,0 +1,5 @@
+ARG LIBTV_BASE_IMAGE=short-video-analyzer-dev:latest
+FROM ${LIBTV_BASE_IMAGE}
+
+RUN python -m pip install 'mcp==2.4.1' \
+    && python -m pip check

@@ -18,7 +18,7 @@ from pathlib import Path
 from urllib.parse import parse_qs, urlsplit
 
 import httpx2
-from mcp import Client
+from mcp import Client, MCPError
 from mcp.client.oauth import (
     AuthorizationFailedError,
     AuthorizationRequiredError,
@@ -98,7 +98,7 @@ class LibTVAccounts:
         self.steps = OAuthSteps()
         self.context = StepContext(
             server_url=MCP_URL,
-            client_name="Video Analyzer 4003 · LibTV 账号池",
+            client_name="Video Analyzer 4003 - LibTV Accounts",
             http_client_factory=http_client_factory,
             settings=ServerSettings(
                 issuer=ISSUER,
@@ -345,7 +345,7 @@ def handle(handler, parsed, pool, render_page):
             _reply(handler, HTTPStatus.OK, result)
         else:
             _reply(handler, HTTPStatus.NOT_FOUND, {"error": "未找到 LibTV 入口"})
-    except (PoolError, OAuthError, ValueError, OSError, ExceptionGroup, httpx2.HTTPError) as exc:
+    except (PoolError, OAuthError, MCPError, ValueError, OSError, ExceptionGroup, httpx2.HTTPError) as exc:
         if isinstance(exc, PoolError):
             status, message = exc.status, str(exc)
         elif isinstance(exc, AuthorizationFailedError) or (path == CALLBACK and isinstance(exc, ValueError)):

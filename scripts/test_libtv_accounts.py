@@ -116,9 +116,11 @@ class AccountTests(unittest.TestCase):
         asyncio.run(self.pool.complete("operator", query))
 
     def test_two_slots_selection_and_reauthorization(self):
-        self.authorize(1, "first")
+        query_first = self.prepare(1, "first")
+        query_second = self.prepare(2, "second", browser="second-browser")
+        asyncio.run(self.pool.complete("operator", query_first))
         first = self.pool.pin(1)
-        self.authorize(2, "second")
+        asyncio.run(self.pool.complete("second-browser", query_second))
         second = self.pool.pin(2)
         self.assertEqual(len(self.provider.clients), 2)
         self.assertEqual(self.pool.tokens_for_binding(first).refresh_token, "refresh-first")

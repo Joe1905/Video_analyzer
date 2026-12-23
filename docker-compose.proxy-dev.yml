@@ -1,7 +1,13 @@
-# Use with the base Compose file to isolate Proxy runtime without changing mounts.
+# Development runtime isolation without changing mounts.
 services:
   web:
+    image: short-video-analyzer-dev:libtv
+    build:
+      dockerfile: Dockerfile.libtv-dev
+      args:
+        LIBTV_BASE_IMAGE: ${ANALYZER_IMAGE:-short-video-analyzer-dev:latest}
     environment:
+      LIBTV_ACCOUNTS_ENABLED: "1"
       PROXY_POOL_CONFIG_NAMESPACE: dev
       PROXY_POOL_MIHOMO_PREFIX: dev-
       PROXY_POOL_PORT_START: "19000"
