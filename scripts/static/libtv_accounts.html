@@ -1,0 +1,174 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>LibTV 账号池</title>
+<style>
+  * { box-sizing: border-box; }
+  body { margin: 0; background: #f6f8fc; color: #182438; font: 15px/1.6 "Segoe UI", "Microsoft YaHei", sans-serif; }
+  header, main { width: min(980px, calc(100% - 32px)); margin-inline: auto; }
+  header { padding-top: 16px; }
+  main { padding: 26px 0 48px; }
+  h1, h2, p { margin: 0; }
+  h1 { font-size: 28px; letter-spacing: -.025em; }
+  h2 { font-size: 17px; }
+  .intro, dt, .muted { color: #52647a; }
+  .intro { margin: 5px 0 20px; }
+  .accounts { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 14px; }
+  .panel { padding: 20px; background: white; border: 1px solid #dfe6f0; border-radius: 14px; }
+  .panel.selected { border-color: #2563eb; }
+  .panel-title, dl div, .actions { display: flex; align-items: baseline; justify-content: space-between; gap: 10px; }
+  .status { font-size: 13px; color: #475569; }
+  .status[data-status="connected"] { color: #087446; }
+  .status[data-status="expired"] { color: #a52f24; }
+  dl { display: grid; gap: 7px; margin: 14px 0; }
+  dd { margin: 0; text-align: right; overflow-wrap: anywhere; }
+  .actions { justify-content: flex-end; flex-wrap: wrap; }
+  button, .authorize-link { display: inline-block; padding: 7px 12px; border: 1px solid #cbd6e8; border-radius: 8px; background: white; color: #1749a8; font: inherit; text-decoration: none; cursor: pointer; }
+  .primary { color: white; background: #2056c1; border-color: #2056c1; }
+  button:disabled { opacity: .52; cursor: default; }
+  a { color: #1749a8; }
+  #notice, .help { margin-top: 13px; }
+  #notice[data-error="yes"] { color: #a52f24; }
+  #authorization { margin-top: 14px; }
+  pre { overflow: auto; background: #edf2fa; border-radius: 8px; padding: 10px; }
+  [hidden] { display: none !important; }
+  @media (max-width: 640px) { .accounts { grid-template-columns: 1fr; } }
+</style>
+</head>
+<body data-operator="__LIBTV_OPERATOR__">
+<header><nav class="app-nav" aria-label="主导航"></nav></header>
+<main>
+  <h1>LibTV 账号池</h1>
+  <p class="intro">分别授权两个已有 LibTV 账号，手动指定本次使用的账号。</p>
+  <section class="panel" id="access">
+    <h2>通过 SSH 打开管理入口</h2>
+    <p class="help">使用你已有权限的 4003 SSH 凭据，把本机端口转发到开发版。</p>
+    <pre>ssh -N -L 127.0.0.1:44003:127.0.0.1:4003 openclaw@192.168.1.254</pre>
+    <a href="http://127.0.0.1:44003/libtv-accounts">打开本机管理入口</a>
+  </section>
+  <section id="management" hidden aria-label="账号管理">
+    <div class="accounts" id="accounts"></div>
+    <div id="authorization" class="panel" hidden>
+      <p>请在 LibTV 官方页面确认登录的是对应的已有账号。完成后会自动回到账号池。</p>
+      <a class="authorize-link primary" id="authorization-link" rel="noreferrer">继续到 LibTV 授权</a>
+    </div>
+    <p id="notice" role="status"></p>
+    <p class="help muted">通用积分与视频算力暂无法读取。可用对应账号登录 <a href="https://www.libtv.com/" target="_blank" rel="noopener noreferrer">LibTV 官网</a> 查看。</p>
+  </section>
+</main>
+<template id="account-template">
+  <article class="panel">
+    <div class="panel-title"><h2></h2><span class="status"></span></div>
+    <dl>
+      <div><dt>账号身份</dt><dd data-field="identity"></dd></div>
+      <div><dt>最近刷新</dt><dd data-field="refreshed_at"></dd></div>
+      <div><dt>通用积分</dt><dd>暂无法读取</dd></div>
+      <div><dt>视频算力</dt><dd>暂无法读取</dd></div>
+    </dl>
+    <div class="actions">
+      <button type="button" data-action="authorize"></button>
+      <button type="button" data-action="refresh">刷新状态</button>
+      <button type="button" data-action="select" class="primary">本次使用</button>
+    </div>
+  </article>
+</template>
+<script>
+  if (document.body.dataset.operator === "yes") {
+    const access = document.querySelector("#access");
+    const management = document.querySelector("#management");
+    const cards = document.querySelector("#accounts");
+    const template = document.querySelector("#account-template");
+    const authorization = document.querySelector("#authorization");
+    const notice = document.querySelector("#notice");
+    const statuses = {unconnected: "待授权", connected: "已连接", expired: "已失效", unknown: "待确认"};
+    let accounts = [];
+    let selection = null;
+    let busy = false;
+
+    function report(message, error = false) {
+      notice.textContent = message;
+      notice.dataset.error = error ? "yes" : "no";
+    }
+
+    function render() {
+      cards.replaceChildren();
+      for (const account of accounts) {
+        const card = template.content.firstElementChild.cloneNode(true);
+        const selected = selection?.slot === account.slot;
+        card.classList.toggle("selected", selected);
+        card.querySelector("h2").textContent = "业务账号 " + account.slot;
+        const status = card.querySelector(".status");
+        status.dataset.status = account.status;
+        status.textContent = statuses[account.status];
+        card.querySelector('[data-field="identity"]').textContent = account.identity || "—";
+        card.querySelector('[data-field="refreshed_at"]').textContent = account.refreshed_at
+          ? new Date(account.refreshed_at).toLocaleString("zh-CN", {hour12: false}) : "—";
+        const authorize = card.querySelector('[data-action="authorize"]');
+        authorize.textContent = account.identity ? "重新连接" : "连接账号";
+        card.querySelector('[data-action="refresh"]').disabled = busy || !account.identity;
+        const select = card.querySelector('[data-action="select"]');
+        select.textContent = selected ? "当前选用" : "本次使用";
+        select.disabled = busy || selected || account.status !== "connected";
+        authorize.disabled = busy;
+        for (const button of card.querySelectorAll("button")) {
+          button.addEventListener("click", () => act(account.slot, button.dataset.action));
+        }
+        cards.append(card);
+      }
+    }
+
+    async function request(path = "", method = "GET") {
+      const response = await fetch("/api/libtv-accounts" + path, {method, cache: "no-store"});
+      const result = await response.json();
+      if (!response.ok) throw new Error(result.error || "操作失败");
+      return result;
+    }
+
+    async function act(slot, action) {
+      busy = true;
+      report("");
+      authorization.hidden = true;
+      render();
+      try {
+        const result = await request("/" + slot + "/" + action, "POST");
+        if (action === "authorize") {
+          document.querySelector("#authorization-link").href = result.authorization_url;
+          authorization.hidden = false;
+          document.querySelector("#authorization-link").focus();
+        } else if (action === "refresh") {
+          accounts = result.accounts;
+          const account = accounts.find(item => item.slot === slot);
+          if (selection?.slot === slot && account.status !== "connected") selection = null;
+          report(account.status === "connected" ? "已刷新账号状态" : "请重新连接该账号");
+        } else {
+          selection = {slot, binding: result.binding};
+          report("本次已选用业务账号 " + slot);
+        }
+      } catch (error) {
+        report(error.message, true);
+        if (action === "refresh") {
+          try {
+            accounts = (await request()).accounts;
+            if (!accounts.some(item => item.slot === selection?.slot && item.status === "connected")) selection = null;
+          } catch {
+            selection = null;
+          }
+        }
+      } finally {
+        busy = false;
+        render();
+      }
+    }
+
+    access.hidden = true;
+    management.hidden = false;
+    request().then(result => {
+      accounts = result.accounts;
+      render();
+    }).catch(error => report(error.message, true));
+  }
+</script>
+</body>
+</html>

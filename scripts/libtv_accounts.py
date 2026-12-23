@@ -1,0 +1,361 @@
+"""The developer LibTV account pool. Only the official account-read scope is used."""
+
+import asyncio
+import hashlib
+import json
+import os
+import re
+import secrets
+import tempfile
+import threading
+import time
+from dataclasses import replace
+from datetime import datetime, timezone
+from html import escape
+from http import HTTPStatus
+from http.cookies import CookieError, SimpleCookie
+from pathlib import Path
+from urllib.parse import parse_qs, urlsplit
+
+import httpx2
+from mcp import Client
+from mcp.client.oauth import (
+    AuthorizationFailedError,
+    AuthorizationRequiredError,
+    BearerAuth,
+    OAuthError,
+    OAuthSteps,
+    ServerSettings,
+    StepContext,
+    Tokens,
+    issuer_hash,
+)
+from mcp.client.streamable_http import streamable_http_client
+
+
+PAGE = "/libtv-accounts"
+API = "/api/libtv-accounts"
+ISSUER = "https://mcp.liblib.tv/"
+MCP_URL = ISSUER + "mcp"
+READ_SCOPE = "libtv:account:read"
+OPERATOR_HOST = "127.0.0.1:44003"
+OPERATOR_ORIGIN = "http://" + OPERATOR_HOST
+CALLBACK = f"{PAGE}/oauth/{issuer_hash(ISSUER)}/callback"
+COOKIE = "libtv_operator"
+SLOTS = (1, 2)
+
+
+class PoolError(Exception):
+    def __init__(self, message, status=HTTPStatus.BAD_REQUEST):
+        super().__init__(message)
+        self.status = status
+
+
+def _account_identity(result):
+    """Only a provider account ID can establish or re-confirm a slot."""
+    if result.isError:
+        raise PoolError("LibTV 未返回可用的只读账号身份", HTTPStatus.BAD_GATEWAY)
+    profile = result.structuredContent
+    if not profile and len(result.content) == 1 and result.content[0].type == "text":
+        try:
+            profile = json.loads(result.content[0].text)
+        except ValueError:
+            pass
+    if isinstance(profile, dict) and isinstance(profile.get("data"), dict):
+        profile = profile["data"]
+    if isinstance(profile, dict):
+        profile = profile.get("account", profile.get("user", profile))
+    if not isinstance(profile, dict):
+        raise PoolError("LibTV 未返回可用的只读账号身份", HTTPStatus.BAD_GATEWAY)
+    subject = next(
+        (str(profile[key]).strip() for key in ("userId", "user_id", "accountId", "account_id", "uid", "id", "sub")
+         if type(profile.get(key)) in (int, str) and str(profile[key]).strip()),
+        "",
+    )
+    if not subject or len(subject) > 256 or "*" in subject:
+        raise PoolError("LibTV 未返回可用于绑定的稳定账号 ID", HTTPStatus.BAD_GATEWAY)
+    for key in ("maskedPhone", "phoneMasked", "phoneMask", "masked_phone", "phone", "mobile"):
+        phone = str(profile.get(key) or "").strip().removeprefix("+86").strip()
+        if re.fullmatch(r"[0-9]{3}\*{4}[0-9]{4}", phone):
+            return subject, phone
+        if re.fullmatch(r"[0-9]{11}", phone):
+            return subject, phone[:3] + "****" + phone[-4:]
+    return subject, "账号 ····" + hashlib.sha256(subject.encode()).hexdigest()[:6]
+
+
+def _require_read_tokens(tokens):
+    if set(tokens.scopes) != {READ_SCOPE}:
+        raise PoolError("LibTV 未授予预期的只读账号权限", HTTPStatus.BAD_GATEWAY)
+
+
+class LibTVAccounts:
+    def __init__(self, directory: Path, *, http_client_factory=None):
+        self.directory = directory
+        self.path = directory / "accounts.json"
+        self.lock = threading.RLock()
+        self.slot_locks = {slot: threading.Lock() for slot in SLOTS}
+        self.pending = {}
+        self.steps = OAuthSteps()
+        self.context = StepContext(
+            server_url=MCP_URL,
+            client_name="Video Analyzer 4003 · LibTV 账号池",
+            http_client_factory=http_client_factory,
+            settings=ServerSettings(
+                issuer=ISSUER,
+                resource=MCP_URL,
+                scopes=[READ_SCOPE],
+                redirect_uri=OPERATOR_ORIGIN + PAGE + "/oauth/{issuer_hash}/callback",
+                token_timeout=12,
+            ),
+        )
+
+    def _read(self):
+        try:
+            return json.loads(self.path.read_text(encoding="utf-8"))
+        except FileNotFoundError:
+            return {}
+
+    def _save(self, slot, account):
+        # Match the project's private, atomic Buffer credential storage.
+        with self.lock:
+            accounts = self._read()
+            accounts[str(slot)] = account
+            self.directory.mkdir(mode=0o700, parents=True, exist_ok=True)
+            self.directory.chmod(0o700)
+            fd, temporary = tempfile.mkstemp(dir=self.directory)
+            try:
+                with os.fdopen(fd, "w", encoding="utf-8") as stream:
+                    json.dump(accounts, stream, ensure_ascii=False)
+                os.replace(temporary, self.path)
+            finally:
+                Path(temporary).unlink(missing_ok=True)
+
+    @staticmethod
+    def _status(account):
+        if account is None:
+            return "unconnected"
+        if account["status"] == "expired" or Tokens.model_validate(account["tokens"]).expired:
+            return "expired"
+        return account["status"]
+
+    def public_accounts(self):
+        with self.lock:
+            accounts = self._read()
+        return [
+            {
+                "slot": slot,
+                "identity": account["identity"] if account else None,
+                "status": self._status(account),
+                "refreshed_at": account["refreshed_at"] if account else None,
+                "general_credits": None,
+                "video_credits": None,
+            }
+            for slot in SLOTS
+            for account in [accounts.get(str(slot))]
+        ]
+
+    async def begin(self, slot, browser):
+        with self.slot_locks[slot]:
+            with self.lock:
+                account = self._read().get(str(slot))
+                current = self.pending.get(slot)
+                if current and current[1].expires_at > time.time():
+                    if current[0] == browser:
+                        return current[1].url
+                    raise PoolError("该账号正在另一浏览器授权", HTTPStatus.CONFLICT)
+            discovery = await self.steps.discover(self.context)
+            server = discovery.authorization_server
+            if (
+                server.issuer.rstrip("/") != ISSUER.rstrip("/")
+                or server.authorization_endpoint != ISSUER + "authorize"
+                or server.token_endpoint != ISSUER + "token"
+                or server.registration_endpoint != ISSUER + "register"
+            ):
+                raise PoolError("LibTV 官方 OAuth 元数据已变更，暂不能发起授权", HTTPStatus.BAD_GATEWAY)
+            existing = Tokens.model_validate(account["tokens"]).client if account and account["tokens"] else None
+            if existing and existing.client_secret_expires_at and existing.client_secret_expires_at <= time.time():
+                existing = None
+            context = replace(self.context, reusable_client=existing)
+            client = await self.steps.get_client(context, discovery, [READ_SCOPE])
+            pending = await self.steps.start_authorization(context, discovery, client, [READ_SCOPE])
+            with self.lock:
+                self.pending[slot] = (browser, pending)
+            return pending.url
+
+    async def complete(self, browser, callback_query):
+        state = parse_qs(callback_query, max_num_fields=12).get("state", [])
+        with self.lock:
+            match = next(
+                ((slot, pending) for slot, (owner, pending) in self.pending.items()
+                 if owner == browser and state == [pending.state]),
+                None,
+            )
+            if match is None:
+                raise PoolError("授权已失效，请从原浏览器重新发起")
+            slot, pending = match
+            del self.pending[slot]
+        with self.slot_locks[slot]:
+            tokens = await self.steps.finish_authorization(
+                self.context, pending, OPERATOR_ORIGIN + CALLBACK + "?" + callback_query
+            )
+            _require_read_tokens(tokens)
+            subject, identity = await self._identity(tokens)
+            with self.lock:
+                accounts = self._read()
+                previous = accounts.get(str(slot))
+                if previous and previous["subject"] != subject:
+                    raise PoolError("登录身份与该账号位不一致，请切换为原 LibTV 账号", HTTPStatus.CONFLICT)
+                if any(key != str(slot) and item["subject"] == subject for key, item in accounts.items()):
+                    raise PoolError("此身份已授权，请在原账号位重新连接", HTTPStatus.CONFLICT)
+                self._save(slot, {
+                    "subject": subject,
+                    "identity": identity,
+                    "grant_id": secrets.token_urlsafe(24),
+                    "status": "connected",
+                    "refreshed_at": datetime.now(timezone.utc).isoformat(),
+                    "tokens": tokens.model_dump(mode="json", exclude={"extra"}),
+                })
+
+    async def _identity(self, tokens):
+        transport = self.context.http_client_factory
+        async with asyncio.timeout(15):
+            http = transport() if transport else httpx2.AsyncClient(timeout=10, trust_env=False)
+            async with http:
+                http.auth = BearerAuth(tokens.access_token)
+                try:
+                    async with Client(streamable_http_client(MCP_URL, http_client=http)) as client:
+                        result = await client.call_tool("account_user", {})
+                except ExceptionGroup as exc:
+                    rejected, remainder = exc.split(AuthorizationRequiredError)
+                    if rejected and remainder is None:
+                        raise AuthorizationRequiredError() from None
+                    raise
+        return _account_identity(result)
+
+    async def refresh(self, slot):
+        with self.slot_locks[slot]:
+            with self.lock:
+                account = self._read().get(str(slot))
+            if not account or not account["tokens"]:
+                raise PoolError("请先连接 LibTV 账号", HTTPStatus.CONFLICT)
+            tokens = Tokens.model_validate(account["tokens"])
+            try:
+                if tokens.expires_soon and tokens.refresh_token:
+                    tokens = await self.steps.refresh(self.context, tokens)
+                    _require_read_tokens(tokens)
+                    # Save a rotated token before the read-only identity call, which may time out.
+                    account.update(status="unknown", tokens=tokens.model_dump(mode="json", exclude={"extra"}))
+                    self._save(slot, account)
+                if tokens.expired:
+                    raise AuthorizationRequiredError()
+                subject, identity = await self._identity(tokens)
+            except AuthorizationRequiredError:
+                self._save(slot, {**account, "status": "expired"})
+                return
+            except Exception:
+                self._save(slot, {**account, "status": "unknown"})
+                raise
+            if subject != account["subject"]:
+                self._save(slot, {**account, "status": "expired", "tokens": None})
+                raise PoolError("LibTV 返回的身份与已绑定账号不一致，请重新连接", HTTPStatus.CONFLICT)
+            self._save(slot, {
+                **account, "identity": identity, "status": "connected",
+                "refreshed_at": datetime.now(timezone.utc).isoformat(),
+            })
+
+    def pin(self, slot):
+        """Capture the grant at selection time. Job runners must persist this ID."""
+        with self.lock:
+            account = self._read().get(str(slot))
+            if self._status(account) != "connected":
+                raise PoolError("请先连接并刷新该账号", HTTPStatus.CONFLICT)
+            return account["grant_id"]
+
+    def tokens_for_binding(self, grant_id):
+        """Resolve a job's captured grant without falling back to another grant or slot."""
+        with self.lock:
+            for account in self._read().values():
+                if account["grant_id"] == grant_id and self._status(account) == "connected":
+                    return Tokens.model_validate(account["tokens"])
+        raise PoolError("原授权已失效，请重新选择账号", HTTPStatus.CONFLICT)
+
+
+def _operator(handler):
+    return (
+        handler.client_address[0] in {"127.0.0.1", "::1"}
+        and handler.headers.get_all("Host") == [OPERATOR_HOST]
+        and not any(header in handler.headers for header in
+                    ("Forwarded", "X-Forwarded-For", "X-Forwarded-Host", "X-Forwarded-Proto", "X-Real-IP"))
+    )
+
+
+def _reply(handler, status, payload=None, *, location=None, cookie=None, html=False):
+    if html:
+        body = payload.encode("utf-8")
+    else:
+        body = b"" if payload is None else json.dumps(payload, ensure_ascii=False).encode("utf-8")
+    handler.send_response(status)
+    handler.send_header("Cache-Control", "no-store")
+    handler.send_header("Referrer-Policy", "no-referrer")
+    handler.send_header("Content-Security-Policy", "frame-ancestors 'none'")
+    handler.send_header("Content-Type", ("text/html" if html else "application/json") + "; charset=utf-8")
+    handler.send_header("Content-Length", str(len(body)))
+    if location:
+        handler.send_header("Location", location)
+    if cookie:
+        handler.send_header("Set-Cookie", f"{COOKIE}={cookie}; Path=/; HttpOnly; SameSite=Lax")
+    handler.end_headers()
+    handler.wfile.write(body)
+
+
+def handle(handler, parsed, pool, render_page):
+    path = parsed.path
+    if path != PAGE and path != API and not path.startswith((PAGE + "/", API + "/")):
+        return False
+    private = _operator(handler)
+    try:
+        cookies = SimpleCookie(handler.headers.get("Cookie", ""))
+    except CookieError:
+        cookies = {}
+    browser = cookies[COOKIE].value if COOKIE in cookies else ""
+    if path == PAGE and handler.command == "GET":
+        _reply(handler, HTTPStatus.OK, render_page(private), html=True,
+               cookie=secrets.token_urlsafe(32) if private and not browser else None)
+        return True
+    if not private or not browser or (
+        handler.command == "POST" and handler.headers.get_all("Origin") != [OPERATOR_ORIGIN]
+    ):
+        _reply(handler, HTTPStatus.FORBIDDEN, {"error": "请通过开发版 SSH 转发入口操作"})
+        return True
+    try:
+        if path == CALLBACK and handler.command == "GET":
+            asyncio.run(pool.complete(browser, parsed.query))
+            _reply(handler, HTTPStatus.SEE_OTHER, location=PAGE)
+        elif path == API and handler.command == "GET":
+            _reply(handler, HTTPStatus.OK, {"accounts": pool.public_accounts()})
+        elif handler.command == "POST" and (route := re.fullmatch(API + r"/([12])/(authorize|refresh|select)", path)):
+            slot, action = int(route[1]), route[2]
+            if action == "authorize":
+                result = {"authorization_url": asyncio.run(pool.begin(slot, browser))}
+            elif action == "refresh":
+                asyncio.run(pool.refresh(slot))
+                result = {"accounts": pool.public_accounts()}
+            else:
+                result = {"binding": pool.pin(slot)}
+            _reply(handler, HTTPStatus.OK, result)
+        else:
+            _reply(handler, HTTPStatus.NOT_FOUND, {"error": "未找到 LibTV 入口"})
+    except (PoolError, OAuthError, ValueError, OSError, ExceptionGroup, httpx2.HTTPError) as exc:
+        if isinstance(exc, PoolError):
+            status, message = exc.status, str(exc)
+        elif isinstance(exc, AuthorizationFailedError) or (path == CALLBACK and isinstance(exc, ValueError)):
+            status, message = HTTPStatus.BAD_REQUEST, "授权未完成，请回到账号池重新连接"
+        elif isinstance(exc, OAuthError) and exc.reason in {"registration_not_supported", "registration_refused"}:
+            status, message = HTTPStatus.BAD_GATEWAY, "LibTV 拒绝注册项目 OAuth 客户端，请确认项目回调已获支持"
+        else:
+            status, message = HTTPStatus.BAD_GATEWAY, "LibTV 授权或状态检查失败，请稍后重试"
+        if path == CALLBACK:
+            _reply(handler, status, f'<meta charset="utf-8"><p>{escape(message)}</p><a href="{PAGE}">返回 LibTV 账号池</a>', html=True)
+        else:
+            _reply(handler, status, {"error": message})
+    return True

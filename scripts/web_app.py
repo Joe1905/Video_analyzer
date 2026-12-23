@@ -201,6 +201,14 @@ import product_video_workspace
 import tiktok_studio_publish
 import tiktok_studio_collect
 import buffer_publish
+
+if os.getenv("WEB_PORT") == "4003":
+    import libtv_accounts
+
+    libtv_pool = libtv_accounts.LibTVAccounts(DATA_DIR / "libtv_accounts")
+else:
+    libtv_pool = None
+
 MAX_UPLOAD_BYTES = 2 * 1024 * 1024 * 1024
 TOOL_MAX_UPLOAD_BYTES = 200 * 1024 * 1024
 TOOL_MAX_FILES = 100
@@ -455,6 +463,8 @@ NAV_ITEMS = [
     {"key": "storyboard", "href": "/storyboard", "label": "分镜", "title": "分镜提取", "icon": '<path d="M3 5h18v14H3zM9 5v14M15 5v14"/>'},
 ]
 NAV_ITEMS.append({"key": "video-production", "href": "http://192.168.1.254:8501", "label": "视频制作", "title": "NarratoAI 原版制作试验", "icon": '<path d="M3 5h18v14H3z"/><path d="m10 9 5 3-5 3z"/>'})
+if libtv_pool is not None:
+    NAV_ITEMS.append({"key": "libtv-accounts", "href": libtv_accounts.PAGE, "label": "LibTV", "title": "LibTV 账号池", "icon": '<circle cx="9" cy="8" r="3"/><path d="M3 20v-2a6 6 0 0 1 12 0v2m3-15a3 3 0 0 1 0 6m0 3a5 5 0 0 1 3 4v2"/>'})
 if not PROXY_POOL_ENABLED:
     NAV_ITEMS = [item for item in NAV_ITEMS if item["key"] != "proxy"]
 APP_NAV_CSS = """
@@ -14587,6 +14597,24 @@ class Handler(BaseHTTPRequestHandler):
     def log_message(self, format: str, *args: Any) -> None:
         print(f"{self.address_string()} - {format % args}")
 
+    def log_request(self, code: int | str = "-", size: int | str = "-") -> None:
+        path = getattr(self, "path", "").partition("?")[0]
+        if libtv_pool is not None and path.startswith(libtv_accounts.PAGE + "/oauth/"):
+            self.log_message('"%s %s %s" %s %s', self.command, path, self.request_version, code, size)
+            return
+        super().log_request(code, size)
+
+    def handle_libtv_accounts(self, parsed) -> bool:
+        if libtv_pool is None:
+            return False
+
+        def render_page(operator: bool) -> str:
+            page = (SCRIPTS_DIR / "static" / "libtv_accounts.html").read_text(encoding="utf-8")
+            page = page.replace("__LIBTV_OPERATOR__", "yes" if operator else "no")
+            return inject_unified_nav(page, libtv_accounts.PAGE)
+
+        return libtv_accounts.handle(self, parsed, libtv_pool, render_page)
+
     def handle_page_editor(self) -> bool:
         path, separator, query = self.path.partition("?")
         if path == "/page-editor":
@@ -14605,6 +14633,8 @@ class Handler(BaseHTTPRequestHandler):
         if self.handle_page_editor():
             return
         parsed = urlparse(self.path)
+        if self.handle_libtv_accounts(parsed):
+            return
         if buffer_publish.handle(self, parsed):
             return
         if parsed.path == "/publish":
@@ -15322,6 +15352,8 @@ class Handler(BaseHTTPRequestHandler):
         if self.handle_page_editor():
             return
         parsed = urlparse(self.path)
+        if self.handle_libtv_accounts(parsed):
+            return
         if buffer_publish.handle(self, parsed):
             return
         if remote_clipboard.forward(self):

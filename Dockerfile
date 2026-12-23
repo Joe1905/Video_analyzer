@@ -58,6 +58,8 @@ RUN apt-get update \
     && apt-get install -y --no-install-recommends nodejs \
     && rm -rf /var/lib/apt/lists/*
 
+RUN python -m pip install 'mcp==2.4.1'
+
 COPY scripts/ /workspace/scripts/
 COPY sellersprite_mcp_chat/ /workspace/sellersprite_mcp_chat/
 
