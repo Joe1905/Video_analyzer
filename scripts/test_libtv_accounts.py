@@ -11,6 +11,7 @@ import unittest
 from http.client import HTTPConnection
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
+from unittest.mock import patch
 from urllib.parse import parse_qs, urlencode, urlsplit
 
 import httpx2
@@ -26,6 +27,11 @@ class Provider:
         self.access = {}
         self.revoked = set()
         self.tool_calls = []
+        self.reject_discover = False
+        self.token_failure = None
+        self.initialize_failure = False
+        self.account_available = True
+        self.doctor_has_id = True
 
     def http(self):
         return httpx2.AsyncClient(transport=httpx2.MockTransport(self.respond))
@@ -55,6 +61,11 @@ class Provider:
         if path == "/token":
             form = {key: value[0] for key, value in parse_qs(request.content.decode()).items()}
             assert form["client_id"] in self.clients
+            assert form["resource"] == libtv.MCP_URL
+            if self.token_failure == "network":
+                raise httpx2.ConnectError("private upstream network detail")
+            if self.token_failure == "refused":
+                return httpx2.Response(400, json={"error": "invalid_grant", "error_description": "private token detail"})
             if form["grant_type"] == "authorization_code":
                 subject, challenge = self.codes.pop(form["code"])
                 digest = hashlib.sha256(form["code_verifier"].encode()).digest()
@@ -80,19 +91,36 @@ class Provider:
         rpc = json.loads(request.content)
         method = rpc["method"]
         if method == "server/discover":
+            if self.reject_discover:
+                raise httpx2.RemoteProtocolError("legacy gateway closed the unsupported probe")
             return httpx2.Response(200, json={"jsonrpc": "2.0", "id": rpc["id"],
                  "error": {"code": -32601, "message": "Method not found"}})
         if method == "initialize":
+            if self.initialize_failure:
+                return httpx2.Response(200, json={"jsonrpc": "2.0", "id": rpc["id"],
+                     "error": {"code": -32603, "message": "private initialization detail"}})
             result = {"protocolVersion": "2025-11-25", "capabilities": {"tools": {}},
                       "serverInfo": {"name": "LibTV fixture", "version": "1"}}
         elif method == "notifications/initialized":
             return httpx2.Response(202)
         elif method == "tools/list":
-            result = {"tools": [{"name": "account_user", "inputSchema": {"type": "object"}}]}
+            result = {"tools": [{"name": name, "inputSchema": {"type": "object"}}
+                                for name in ("account_user", "doctor")]}
         else:
-            assert method == "tools/call" and rpc["params"]["name"] == "account_user"
+            assert method == "tools/call"
+            name = rpc["params"]["name"]
+            assert name in {"account_user", "doctor"}
             self.tool_calls.append(subject)
-            result = {"content": [], "structuredContent": {"userId": subject, "phone": "18001234567"}}
+            profile = {"userId": subject, "phone": "18001234567"}
+            if name == "doctor":
+                if not self.doctor_has_id:
+                    del profile["userId"]
+                result = {"content": [], "structuredContent": {"status": "ready", "account": profile}}
+            elif self.account_available:
+                result = {"content": [], "structuredContent": profile}
+            else:
+                return httpx2.Response(200, json={"jsonrpc": "2.0", "id": rpc["id"],
+                     "error": {"code": -32601, "message": "private tool detail"}})
         return httpx2.Response(200, json={"jsonrpc": "2.0", "id": rpc["id"], "result": result})
 
 
@@ -106,6 +134,7 @@ class AccountTests(unittest.TestCase):
         url = asyncio.run(self.pool.begin(slot, browser))
         parameters = parse_qs(urlsplit(url).query)
         self.assertEqual(parameters["scope"], [libtv.READ_SCOPE])
+        self.assertEqual(parameters["resource"], [libtv.MCP_URL])
         self.assertEqual(parameters["code_challenge_method"], ["S256"])
         code = "code-" + parameters["state"][0]
         self.provider.codes[code] = (subject, parameters["code_challenge"][0])
@@ -185,8 +214,9 @@ class AccountTests(unittest.TestCase):
         with self.assertRaises(libtv.PoolError):
             asyncio.run(self.pool.complete("operator", query))
 
-    def test_http_rejects_lan_forwarded_and_cross_origin_requests(self):
+    def http_gateway(self):
         pool = self.pool
+        logs = []
 
         class Handler(BaseHTTPRequestHandler):
             def handle_request(self):
@@ -194,31 +224,81 @@ class AccountTests(unittest.TestCase):
 
             do_GET = do_POST = handle_request
 
-            def log_message(self, *args):
+            def log_request(self, *args):
                 pass
 
-        with ThreadingHTTPServer(("127.0.0.1", 0), Handler) as server:
-            threading.Thread(target=server.serve_forever, daemon=True).start()
-            self.addCleanup(server.shutdown)
-            connection = HTTPConnection(*server.server_address, timeout=2)
+            def log_message(self, message, *args):
+                logs.append(message % args)
 
-            def request(method, path, **headers):
-                connection.request(method, path, headers=headers)
-                response = connection.getresponse()
-                return response.status, response.read(), response.headers
+        server = self.enterContext(ThreadingHTTPServer(("127.0.0.1", 0), Handler))
+        threading.Thread(target=server.serve_forever, daemon=True).start()
+        self.addCleanup(server.shutdown)
+        connection = HTTPConnection(*server.server_address, timeout=2)
+        self.addCleanup(connection.close)
 
-            self.assertEqual(request("GET", libtv.PAGE)[1], b"False")
-            self.assertEqual(request("GET", libtv.API)[0], 403)
-            host = {"Host": libtv.OPERATOR_HOST}
-            status, body, headers = request("GET", libtv.PAGE, **host)
-            self.assertEqual((status, body), (200, b"True"))
-            host["Cookie"] = headers["Set-Cookie"].split(";")[0]
-            self.assertEqual(request("GET", libtv.API, **host)[0], 200)
-            self.assertEqual(request("GET", libtv.API, **host, **{"X-Forwarded-For": "127.0.0.1"})[0], 403)
-            self.assertEqual(request("POST", libtv.API + "/1/authorize", **host, Origin="https://example.org")[0], 403)
-            self.assertEqual(request("POST", libtv.API + "/1/select", **host, Origin=libtv.OPERATOR_ORIGIN)[0], 409)
-            self.assertFalse(self.provider.clients)
-            connection.close()
+        def request(method, path, **headers):
+            connection.request(method, path, headers=headers)
+            response = connection.getresponse()
+            return response.status, response.read(), response.headers
+
+        return request, logs
+
+    def test_http_rejects_lan_forwarded_and_cross_origin_requests(self):
+        request, _ = self.http_gateway()
+        self.assertEqual(request("GET", libtv.PAGE)[1], b"False")
+        self.assertEqual(request("GET", libtv.API)[0], 403)
+        host = {"Host": libtv.OPERATOR_HOST}
+        status, body, headers = request("GET", libtv.PAGE, **host)
+        self.assertEqual((status, body), (200, b"True"))
+        host["Cookie"] = headers["Set-Cookie"].split(";")[0]
+        self.assertEqual(request("GET", libtv.API, **host)[0], 200)
+        self.assertEqual(request("GET", libtv.API, **host, **{"X-Forwarded-For": "127.0.0.1"})[0], 403)
+        self.assertEqual(request("POST", libtv.API + "/1/authorize", **host, Origin="https://example.org")[0], 403)
+        self.assertEqual(request("POST", libtv.API + "/1/select", **host, Origin=libtv.OPERATOR_ORIGIN)[0], 409)
+        self.assertFalse(self.provider.clients)
+
+    def test_normal_http_callback_on_legacy_remote(self):
+        self.provider.reject_discover = True
+        self.provider.account_available = False
+        request, logs = self.http_gateway()
+        host = {"Host": libtv.OPERATOR_HOST, "Cookie": libtv.COOKIE + "=operator"}
+        query = self.prepare(1, "first")
+        status, _, headers = request("GET", libtv.CALLBACK + "?" + query, **host)
+        self.assertEqual((status, headers["Location"]), (303, libtv.PAGE))
+        self.assertEqual(self.pool.public_accounts()[0]["status"], "connected")
+        self.assertEqual(self.pool.public_accounts()[1]["status"], "unconnected")
+        self.assertFalse(logs)
+
+    def test_callback_failures_distinguish_stage_and_hide_sensitive_details(self):
+        request, logs = self.http_gateway()
+        host = {"Host": libtv.OPERATOR_HOST, "Cookie": libtv.COOKIE + "=operator"}
+
+        def callback(kind, stage, response_status):
+            query = self.prepare(1, "first")
+            status, body, _ = request("GET", libtv.CALLBACK + "?" + query, **host)
+            self.assertEqual(status, response_status)
+            self.assertIn(f"stage={stage} kind={kind}", logs[-1])
+            self.assertNotIn("private", logs[-1])
+            self.assertNotIn(b"private", body)
+            for value in parse_qs(query).values():
+                self.assertNotIn(value[0], logs[-1])
+                self.assertNotIn(value[0].encode(), body)
+            self.assertFalse(self.pool.path.exists())
+
+        self.provider.token_failure = "refused"
+        callback("token_refused", "token", 502)
+        self.provider.token_failure = "network"
+        callback("network", "token", 502)
+        self.provider.token_failure = None
+        self.provider.initialize_failure = True
+        callback("rpc", "mcp_init", 502)
+        self.provider.initialize_failure = False
+        self.provider.account_available = False
+        self.provider.doctor_has_id = False
+        callback("stable_id_missing", "identity", 502)
+        self.provider.doctor_has_id = True
+        with patch.object(self.pool, "_save", side_effect=PermissionError("private storage path")):
+            callback("storage_error", "store", 500)
 
 
 if __name__ == "__main__":

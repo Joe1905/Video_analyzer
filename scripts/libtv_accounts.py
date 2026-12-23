@@ -46,34 +46,86 @@ SLOTS = (1, 2)
 
 
 class PoolError(Exception):
-    def __init__(self, message, status=HTTPStatus.BAD_REQUEST):
+    def __init__(self, message, status=HTTPStatus.BAD_REQUEST, *, stage=None, kind=None, upstream=None):
         super().__init__(message)
         self.status = status
+        self.stage = stage
+        self.kind = kind
+        self.upstream = upstream
 
 
-def _account_identity(result):
+class IdentityRejected(AuthorizationRequiredError):
+    def __init__(self, stage):
+        super().__init__()
+        self.stage = stage
+
+
+TOKEN_REFUSALS = {"client_rejected", "token_request_refused", "invalid_response"}
+
+
+def _upstream_failure(stage, exc):
+    failure = exc
+    while isinstance(failure, ExceptionGroup):
+        failure = failure.exceptions[0]
+    response = getattr(failure, "response", None)
+    upstream = getattr(response, "status_code", None)
+    reason = getattr(failure, "reason", None)
+    if (
+        isinstance(failure, (TimeoutError, httpx2.TimeoutException))
+        or reason == "timeout"
+    ):
+        kind = "timeout"
+    elif (
+        isinstance(failure, httpx2.RequestError)
+        or isinstance(failure.__cause__, httpx2.RequestError)
+        or reason == "network_error"
+    ):
+        kind = "network"
+    elif isinstance(failure, AuthorizationRequiredError):
+        kind = "credential_rejected"
+    elif reason in TOKEN_REFUSALS:
+        kind = "token_refused"
+    elif reason == "server_unavailable":
+        kind = "provider_unavailable"
+    elif isinstance(failure, MCPError):
+        kind = "rpc"
+    else:
+        kind = "unexpected_response"
+    message = {
+        "token": "LibTV 令牌交换失败，请返回账号池重新连接",
+        "mcp_init": "LibTV 授权已回跳，但账号服务连接失败，请返回账号池重新连接",
+        "identity": "LibTV 只读账号身份查询失败，请返回账号池重新连接",
+    }[stage]
+    return PoolError(message, HTTPStatus.BAD_GATEWAY, stage=stage, kind=kind, upstream=upstream)
+
+
+def _account_identity(result, *, from_doctor=False):
     """Only a provider account ID can establish or re-confirm a slot."""
+    status = HTTPStatus.BAD_GATEWAY
     if result.is_error:
-        raise PoolError("LibTV 未返回可用的只读账号身份", HTTPStatus.BAD_GATEWAY)
+        raise PoolError("LibTV 未返回可用的只读账号身份", status, stage="identity", kind="tool_error")
     profile = result.structured_content
     if not profile and len(result.content) == 1 and result.content[0].type == "text":
         try:
             profile = json.loads(result.content[0].text)
         except ValueError:
             pass
-    if isinstance(profile, dict) and isinstance(profile.get("data"), dict):
-        profile = profile["data"]
+    for wrapper in ("result", "data"):
+        if isinstance(profile, dict) and isinstance(profile.get(wrapper), dict):
+            profile = profile[wrapper]
     if isinstance(profile, dict):
-        profile = profile.get("account", profile.get("user", profile))
+        account = profile.get("account", profile.get("user"))
+        if isinstance(account, dict) or from_doctor:
+            profile = account
     if not isinstance(profile, dict):
-        raise PoolError("LibTV 未返回可用的只读账号身份", HTTPStatus.BAD_GATEWAY)
+        raise PoolError("LibTV 未返回可用的只读账号身份", status, stage="identity", kind="profile_missing")
     subject = next(
-        (str(profile[key]).strip() for key in ("userId", "user_id", "accountId", "account_id", "uid", "id", "sub")
+        (str(profile[key]).strip() for key in ("userId", "user_id", "accountId", "account_id", "uid", "id", "sub", "subject")
          if type(profile.get(key)) in (int, str) and str(profile[key]).strip()),
         "",
     )
     if not subject or len(subject) > 256 or "*" in subject:
-        raise PoolError("LibTV 未返回可用于绑定的稳定账号 ID", HTTPStatus.BAD_GATEWAY)
+        raise PoolError("LibTV 未返回可用于绑定的稳定账号 ID", status, stage="identity", kind="stable_id_missing")
     for key in ("maskedPhone", "phoneMasked", "phoneMask", "masked_phone", "phone", "mobile"):
         phone = str(profile.get(key) or "").strip().removeprefix("+86").strip()
         if re.fullmatch(r"[0-9]{3}\*{4}[0-9]{4}", phone):
@@ -85,7 +137,7 @@ def _account_identity(result):
 
 def _require_read_tokens(tokens):
     if set(tokens.scopes) != {READ_SCOPE}:
-        raise PoolError("LibTV 未授予预期的只读账号权限", HTTPStatus.BAD_GATEWAY)
+        raise PoolError("LibTV 未授予预期的只读账号权限", HTTPStatus.BAD_GATEWAY, stage="token", kind="scope_mismatch")
 
 
 class LibTVAccounts:
@@ -191,46 +243,78 @@ class LibTVAccounts:
                 None,
             )
             if match is None:
-                raise PoolError("授权已失效，请从原浏览器重新发起")
+                raise PoolError("授权已失效，请从原浏览器重新发起", stage="callback", kind="browser_or_state")
             slot, pending = match
             del self.pending[slot]
         with self.slot_locks[slot]:
-            tokens = await self.steps.finish_authorization(
-                self.context, pending, OPERATOR_ORIGIN + CALLBACK + "?" + callback_query
-            )
+            try:
+                tokens = await self.steps.finish_authorization(
+                    self.context, pending, OPERATOR_ORIGIN + CALLBACK + "?" + callback_query
+                )
+            except AuthorizationFailedError as exc:
+                if exc.reason not in TOKEN_REFUSALS:
+                    raise
+                raise _upstream_failure("token", exc) from None
+            except (OAuthError, httpx2.HTTPError) as exc:
+                raise _upstream_failure("token", exc) from None
             _require_read_tokens(tokens)
-            subject, identity = await self._identity(tokens)
-            with self.lock:
-                accounts = self._read()
-                previous = accounts.get(str(slot))
-                if previous and previous["subject"] != subject:
-                    raise PoolError("登录身份与该账号位不一致，请切换为原 LibTV 账号", HTTPStatus.CONFLICT)
-                if any(key != str(slot) and item["subject"] == subject for key, item in accounts.items()):
-                    raise PoolError("此身份已授权，请在原账号位重新连接", HTTPStatus.CONFLICT)
-                self._save(slot, {
-                    "subject": subject,
-                    "identity": identity,
-                    "grant_id": secrets.token_urlsafe(24),
-                    "status": "connected",
-                    "refreshed_at": datetime.now(timezone.utc).isoformat(),
-                    "tokens": tokens.model_dump(mode="json", exclude={"extra"}),
-                })
+            try:
+                subject, identity = await self._identity(tokens)
+            except IdentityRejected as exc:
+                raise _upstream_failure(exc.stage, exc) from None
+            try:
+                self._bind(slot, subject, identity, tokens)
+            except (OSError, json.JSONDecodeError):
+                raise PoolError(
+                    "LibTV 身份已核验，但账号记录保存失败，请联系开发版管理员",
+                    HTTPStatus.INTERNAL_SERVER_ERROR, stage="store", kind="storage_error",
+                ) from None
+
+    def _bind(self, slot, subject, identity, tokens):
+        with self.lock:
+            accounts = self._read()
+            previous = accounts.get(str(slot))
+            if previous and previous["subject"] != subject:
+                raise PoolError("登录身份与该账号位不一致，请切换为原 LibTV 账号", HTTPStatus.CONFLICT)
+            if any(key != str(slot) and item["subject"] == subject for key, item in accounts.items()):
+                raise PoolError("此身份已授权，请在原账号位重新连接", HTTPStatus.CONFLICT)
+            self._save(slot, {
+                "subject": subject,
+                "identity": identity,
+                "grant_id": secrets.token_urlsafe(24),
+                "status": "connected",
+                "refreshed_at": datetime.now(timezone.utc).isoformat(),
+                "tokens": tokens.model_dump(mode="json", exclude={"extra"}),
+            })
 
     async def _identity(self, tokens):
         transport = self.context.http_client_factory
-        async with asyncio.timeout(15):
-            http = transport() if transport else httpx2.AsyncClient(timeout=10, trust_env=False)
-            async with http:
-                http.auth = BearerAuth(tokens.access_token)
-                try:
-                    async with Client(streamable_http_client(MCP_URL, http_client=http)) as client:
-                        result = await client.call_tool("account_user", {})
-                except ExceptionGroup as exc:
-                    rejected, remainder = exc.split(AuthorizationRequiredError)
-                    if rejected and remainder is None:
-                        raise AuthorizationRequiredError() from None
-                    raise
-        return _account_identity(result)
+        stage = "mcp_init"
+        try:
+            async with asyncio.timeout(15):
+                http = transport() if transport else httpx2.AsyncClient(timeout=10, trust_env=False)
+                async with http:
+                    http.auth = BearerAuth(tokens.access_token)
+                    # LibTV uses the session-based initialize handshake.
+                    async with Client(streamable_http_client(MCP_URL, http_client=http), mode="legacy") as client:
+                        stage = "identity"
+                        try:
+                            return _account_identity(await client.call_tool("account_user", {}))
+                        except MCPError as exc:
+                            if exc.code not in {-32601, -32602}:
+                                raise
+                        except PoolError:
+                            pass
+                        return _account_identity(await client.call_tool("doctor", {}), from_doctor=True)
+        except AuthorizationRequiredError:
+            raise IdentityRejected(stage) from None
+        except ExceptionGroup as exc:
+            rejected, remainder = exc.split(AuthorizationRequiredError)
+            if rejected and remainder is None:
+                raise IdentityRejected(stage) from None
+            raise _upstream_failure(stage, exc) from None
+        except (MCPError, OAuthError, httpx2.HTTPError, TimeoutError, ValueError) as exc:
+            raise _upstream_failure(stage, exc) from None
 
     async def refresh(self, slot):
         with self.slot_locks[slot]:
@@ -348,6 +432,8 @@ def handle(handler, parsed, pool, render_page):
     except (PoolError, OAuthError, MCPError, ValueError, OSError, ExceptionGroup, httpx2.HTTPError) as exc:
         if isinstance(exc, PoolError):
             status, message = exc.status, str(exc)
+        elif isinstance(exc, AuthorizationFailedError) and exc.reason == "access_denied":
+            status, message = HTTPStatus.BAD_REQUEST, "LibTV 授权已取消，请返回账号池重新连接"
         elif isinstance(exc, AuthorizationFailedError) or (path == CALLBACK and isinstance(exc, ValueError)):
             status, message = HTTPStatus.BAD_REQUEST, "授权未完成，请回到账号池重新连接"
         elif isinstance(exc, OAuthError) and exc.reason in {"registration_not_supported", "registration_refused"}:
@@ -355,6 +441,16 @@ def handle(handler, parsed, pool, render_page):
         else:
             status, message = HTTPStatus.BAD_GATEWAY, "LibTV 授权或状态检查失败，请稍后重试"
         if path == CALLBACK:
+            # Only fixed categories and status codes enter the log. The callback query and upstream bodies are sensitive.
+            stage = getattr(exc, "stage", None) or "callback"
+            kind = getattr(exc, "kind", None) or (
+                "provider_denied" if isinstance(exc, AuthorizationFailedError) and exc.reason == "access_denied"
+                else "invalid_callback" if status == HTTPStatus.BAD_REQUEST
+                else "binding_conflict" if status == HTTPStatus.CONFLICT
+                else "unknown_error"
+            )
+            handler.log_message("LibTV callback failed stage=%s kind=%s status=%s upstream=%s",
+                                stage, kind, status.value, getattr(exc, "upstream", None) or "-")
             _reply(handler, status, f'<meta charset="utf-8"><p>{escape(message)}</p><a href="{PAGE}">返回 LibTV 账号池</a>', html=True)
         else:
             _reply(handler, status, {"error": message})
