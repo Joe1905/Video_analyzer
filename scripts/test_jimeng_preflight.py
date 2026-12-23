@@ -49,7 +49,7 @@ class JimengPreflightTests(unittest.TestCase):
         self.assertEqual(jimeng.preflight(query, run), {
             "status": "ok", "data": {"balance": 0}, "space": {"type": "team", "teamId": "123"},
         })
-        run.assert_called_once_with(["credit", "get", "--scope", "me", "--team-id", "123", "--json", "--full"])
+        run.assert_called_once_with("1", ["credit", "get", "--scope", "me", "--team-id", "123", "--json", "--full"])
         for value in (None, False, "0", float("nan")):
             run.return_value = success({"balance": value}, "123")
             self.assertEqual(jimeng.preflight(query, run), {"status": "upstream_failure"})
@@ -64,9 +64,11 @@ class JimengPreflightTests(unittest.TestCase):
         model = {"modelId": "Seedance_2.5", "kind": "video"}
         run = Mock(return_value=success({"models": [{**model, "uid": "secret"}]}))
         self.assertEqual(jimeng.preflight("operation=models&type=video", run)["data"], {"models": [model]})
-        run.return_value = success({**model, "resolutions": ["720p"], "uid": "secret"})
+        duration = {"min": 4, "max": 30, "default": 10, "step": 1}
+        run.return_value = success({**model, "type": "video", "durations": duration, "resolutions": ["720p"],
+                                    "uid": "secret"})
         self.assertEqual(jimeng.preflight("operation=model&model_id=Seedance_2.5", run)["data"],
-                         {**model, "resolutions": ["720p"]})
+                         {**model, "type": "video", "durations": duration, "resolutions": ["720p"]})
 
     def test_quote_uses_model_only_and_rechecks_same_balance(self):
         run = Mock(side_effect=[success({"balance": 0}), success({"total": 12, "unknownCount": 0,
@@ -77,17 +79,32 @@ class JimengPreflightTests(unittest.TestCase):
             "params": {"ratio": "9:16", "duration": 5, "resolution": "720p"},
             "balanceBefore": 0, "balanceAfter": 0, "balanceUnchanged": True,
         })
-        before, quote, after = [call.args[0] for call in run.call_args_list]
+        before, quote, after = [call.args[1] for call in run.call_args_list]
         self.assertEqual(before, after)
         self.assertEqual(quote, ["credit", "estimate", "--team-id", "0", "--model-id", "Seedance_2.5", "--type",
                                  "video", "--param", "ratio=9:16", "--param", "duration=5", "--param",
                                  "resolution=720p", "--json", "--full"])
 
+    def test_single_model_quote_uses_selected_profile_and_live_schema(self):
+        run = Mock(side_effect=[success({"balance": 73}), success({"modelId": "Seedance_2.5",
+                                                                 "estimatedCredits": 100,
+                                                                 "priceStatus": "reference",
+                                                                 "affordable": False}), success({"balance": 73})])
+        result = jimeng.preflight("operation=quote&profile=2", run)
+        self.assertEqual(result["profile"], "2")
+        self.assertEqual(result["data"]["priceStatus"], "reference")
+        self.assertEqual(result["data"]["estimatedCredits"], 100)
+        self.assertIs(result["data"]["affordable"], False)
+        self.assertIs(result["data"]["balanceUnchanged"], True)
+        self.assertEqual([call.args[0] for call in run.call_args_list], ["2", "2", "2"])
+        self.assertNotEqual(jimeng.PROFILE_HOMES["1"], jimeng.PROFILE_HOMES["2"])
+
     def test_invalid_queries_never_reach_cli(self):
         run = Mock()
         for query in ("operation=login", "operation=quote&project_id=1", "operation=model&model_id=--help",
                       "operation=credits&team_id=0&team_id=123", "operation=credits&scope=team",
-                      "operation=credits&operation=quote", "operation=quote&model_id=any-model"):
+                      "operation=credits&operation=quote", "operation=quote&model_id=any-model",
+                      "profile=3", "profile=2&profile=1", "profile=../home"):
             with self.subTest(query=query):
                 self.assertEqual(jimeng.preflight(query, run), {"status": "invalid_request"})
         run.assert_not_called()
@@ -98,7 +115,7 @@ class JimengPreflightTests(unittest.TestCase):
         with patch.object(jimeng.subprocess, "run") as proc:
             proc.side_effect = [subprocess.TimeoutExpired([], 15), SimpleNamespace(stdout=b"invalid", returncode=0)]
             for status in ("timeout", "upstream_failure"):
-                result = jimeng.preflight("", lambda args: jimeng.run_cli(program, state_home, args))
+                result = jimeng.preflight("", lambda profile, args: jimeng.run_cli(program, state_home, args))
                 self.assertEqual(result, {"status": status})
             self.assertEqual(proc.call_args.args[0], [str(program), "status", "--json", "--full"])
             self.assertEqual(proc.call_args.kwargs["env"]["HOME"], str(state_home))

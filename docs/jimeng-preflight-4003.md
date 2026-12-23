@@ -21,7 +21,9 @@ curl -i -H 'X-Jimeng-Preflight: 1' 'http://127.0.0.1:4003/api/jimeng/preflight?o
 
 空间默认 `team_id=0`（个人空间），传团队 ID 可单次查该团队的成员余额。响应成功时带空间标识。账号查询仅显示该空间是否可访问。`balance: 0` 为真实返回的余额。`not_logged_in`、`login_expired`、`space_mismatch`、`upstream_failure`、`timeout` 和 `unavailable` 分别表示待登录、凭据失效、空间不符、上游查询失败、调用超时和宿主服务不可用。
 
-报价固定为 Seedance 2.5、9:16、5 秒、720p 的商品镜头规格。CLI 1.0.23 的 `credit estimate --help` 明确支持按模型无节点报价，同时说明报价不扣分。响应含前后两次同空间余额及 `balanceUnchanged`，`estimatedCredits: null` 表示上游无法定价。报价不带提示词、参考素材或画布参数。 [即梦短剧创作 CLI 官方指南](https://jimeng.jianying.com/tutorials/drama-cli)
+所有操作可加 `profile=2` 选择第二个独立账号，省略时使用账号 1。账号 2 的成功响应带 `profile: "2"`。
+
+报价固定为 Seedance 2.5、9:16、5 秒、720p 的商品镜头规格。CLI 1.0.23 的 `credit estimate --help` 明确支持按模型无节点报价，同时说明报价不扣分。响应含同账号、同空间的前后余额及 `balanceUnchanged`；`priceStatus: "reference"` 表示官方参考价，`estimatedCredits: null` 表示上游无法定价。报价不带提示词、参考素材或画布参数。 [即梦短剧创作 CLI 官方指南](https://jimeng.jianying.com/tutorials/drama-cli)
 
 ## 部署和授权
 
@@ -30,6 +32,7 @@ curl -i -H 'X-Jimeng-Preflight: 1' 'http://127.0.0.1:4003/api/jimeng/preflight?o
 ```sh
 cd /home/openclaw/Video_analyzer-dev
 install -d -m 700 "$HOME/.local/state/video-analyzer-jimeng-4003/home"
+install -d -m 700 "$HOME/.local/state/video-analyzer-jimeng-4003/home-2"
 sudo -n install -d -o openclaw -g openclaw -m 700 data-dev/jimeng-preflight
 systemctl --user enable --now "$PWD/scripts/jimeng-preflight-4003.service"
 docker-compose -p short-video-analyzer-dev -f docker-compose.yml -f docker-compose.proxy-dev.yml restart web
@@ -47,6 +50,8 @@ env -i HOME="$jimeng_home" XDG_CONFIG_HOME="$jimeng_home/.config" \
     PATH=/usr/bin:/bin LANG=C.UTF-8 METRICS_LOG_LEVEL=none \
     "$jimeng_cli" login --no-browser --timeout 10m
 ```
+
+为账号 2 授权时，将上述 `jimeng_home` 末段改为 `home-2`，并在官方浏览器页选择对应账号。
 
 检查 `status` → `account` → `models&type=video` → `model&model_id=Seedance_2.5` → `credits` → `quote`。团队验收应对每次空间查询传同一 `team_id`，并核对响应的空间标识。
 

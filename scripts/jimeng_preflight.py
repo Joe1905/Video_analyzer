@@ -8,6 +8,7 @@ import socket
 import socketserver
 import subprocess
 import sys
+from functools import partial
 from http import HTTPStatus
 from pathlib import Path
 from urllib.parse import parse_qsl
@@ -17,7 +18,8 @@ API = "/api/jimeng/preflight"
 OPERATOR_HOST = "127.0.0.1:4003"
 SOCKET_FILE = Path("jimeng-preflight/cli.sock")
 CLI_RELEASE = ".local/share/jimeng-novel/releases/jimeng-novel-1.0.23-linux-amd64-2a7534d6c75a/jimeng-novel"
-STATE_HOME = ".local/state/video-analyzer-jimeng-4003/home"
+STATE_ROOT = Path(".local/state/video-analyzer-jimeng-4003")
+PROFILE_HOMES = {"1": "home", "2": "home-2"}
 COMMAND_TIMEOUT = 15
 MAX_REPLY = 512 * 1024
 COMMANDS = {
@@ -42,16 +44,19 @@ class PreflightError(Exception):
 def request_parameters(query):
     if not isinstance(query, str) or len(query) > 256:
         raise PreflightError("invalid_request")
+    if not query:
+        return "status", "0", "", None, "1"
     try:
-        pairs = parse_qsl(query, keep_blank_values=True, strict_parsing=True, max_num_fields=4)
+        pairs = parse_qsl(query, keep_blank_values=True, strict_parsing=True, max_num_fields=5)
     except ValueError:
         raise PreflightError("invalid_request") from None
     params = dict(pairs)
     if len(params) != len(pairs):
         raise PreflightError("invalid_request")
     operation = params.pop("operation", "status")
+    profile = params.pop("profile", "1")
     allowed = {"status": set(), "models": {"type", "team_id"}, "model": {"model_id", "team_id"}}
-    if operation not in COMMANDS or params.keys() - allowed.get(operation, {"team_id"}):
+    if operation not in COMMANDS or profile not in PROFILE_HOMES or params.keys() - allowed.get(operation, {"team_id"}):
         raise PreflightError("invalid_request")
     team_id = params.get("team_id", "0")
     model_id = QUOTE_MODEL if operation == "quote" else params.get("model_id", "")
@@ -62,7 +67,7 @@ def request_parameters(query):
         raise PreflightError("invalid_request")
     if model_type is not None and model_type not in MODEL_TYPES:
         raise PreflightError("invalid_request")
-    return operation, team_id, model_id, model_type
+    return operation, team_id, model_id, model_type, profile
 
 
 def cli_args(operation, team_id, model_id, model_type):
@@ -171,8 +176,8 @@ def read_result(operation, team_id, run, args):
         return {"models": [model_summary(model) for model in data["models"]]}
     if operation == "model":
         model = model_summary(data)
-        # These fields are model configuration from the official describe command.
-        for key in ("ratios", "resolutions", "duration", "durationRange", "referenceLimits", "params", "paramSchema", "capabilities"):
+        for key in ("type", "ratios", "resolutions", "defaultResolution", "durations", "referenceLimits",
+                    "firstFrame", "lastFrame", "supportsGenerateAudio"):
             if key in data:
                 model[key] = data[key]
         if model:
@@ -180,15 +185,25 @@ def read_result(operation, team_id, run, args):
     if operation == "credits":
         return {"balance": balance(data.get("balance"))}
     if operation == "quote":
+        if data.get("modelId") == QUOTE_MODEL:
+            price_status = data.get("priceStatus")
+            if isinstance(price_status, str) and re.fullmatch(r"[a-z_]{1,32}", price_status):
+                unknown = price_status == "unknown"
+                value = None if unknown else balance(data.get("estimatedCredits"))
+                quote = {"estimatedCredits": value, "unknownCount": int(unknown), "priceStatus": price_status}
+                if type(data.get("affordable")) is bool:
+                    quote["affordable"] = data["affordable"]
+                return quote
         unknown = data.get("unknownCount")
         if type(unknown) is int and unknown in (0, 1):
             return {"estimatedCredits": None if unknown else balance(data.get("total")), "unknownCount": unknown}
     raise PreflightError("upstream_failure")
 
 
-def preflight(query, run):
+def preflight(query, runner):
     try:
-        operation, team_id, model_id, model_type = request_parameters(query)
+        operation, team_id, model_id, model_type, profile = request_parameters(query)
+        run = partial(runner, profile)
         args = cli_args(operation, team_id, model_id, model_type)
         if operation == "quote":
             credit_args = cli_args("credits", team_id, "", None)
@@ -200,6 +215,8 @@ def preflight(query, run):
         else:
             data = read_result(operation, team_id, run, args)
         result = {"status": "ok", "data": data}
+        if profile != "1":
+            result["profile"] = profile
         if operation != "status":
             result["space"] = {"type": "personal"} if team_id == "0" else {"type": "team", "teamId": team_id}
         return result
@@ -283,11 +300,10 @@ class HostRequest(socketserver.StreamRequestHandler):
 
 def serve(host_home, data_dir):
     os.umask(0o077)
-    state_home = host_home / STATE_HOME
     program = host_home / CLI_RELEASE
     socket_path = data_dir / SOCKET_FILE
     with socketserver.UnixStreamServer(str(socket_path), HostRequest) as server:
-        server.run_cli = lambda args: run_cli(program, state_home, args)
+        server.run_cli = lambda profile, args: run_cli(program, host_home / STATE_ROOT / PROFILE_HOMES[profile], args)
         server.serve_forever()
 
 
