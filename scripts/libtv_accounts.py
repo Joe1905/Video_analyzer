@@ -53,9 +53,9 @@ class PoolError(Exception):
 
 def _account_identity(result):
     """Only a provider account ID can establish or re-confirm a slot."""
-    if result.isError:
+    if result.is_error:
         raise PoolError("LibTV 未返回可用的只读账号身份", HTTPStatus.BAD_GATEWAY)
-    profile = result.structuredContent
+    profile = result.structured_content
     if not profile and len(result.content) == 1 and result.content[0].type == "text":
         try:
             profile = json.loads(result.content[0].text)
