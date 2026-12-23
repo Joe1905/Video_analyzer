@@ -99,40 +99,83 @@ def _upstream_failure(stage, exc):
     return PoolError(message, HTTPStatus.BAD_GATEWAY, stage=stage, kind=kind, upstream=upstream)
 
 
+def _identity_payloads(result):
+    if isinstance(result.structured_content, dict):
+        yield result.structured_content
+    for block in result.content:
+        if block.type != "text":
+            continue
+        try:
+            candidate = json.loads(block.text)
+        except ValueError:
+            continue
+        if isinstance(candidate, dict):
+            yield candidate
+
+
+def _masked_identity(subject, profile, *, display_names=()):
+    phones = [profile.get(key) for key in ("maskedPhone", "phoneMasked", "phoneMask", "masked_phone", "phone", "mobile")]
+    for value in (*phones, *display_names):
+        phone = str(value or "").strip().removeprefix("+86").strip()
+        if re.fullmatch(r"[0-9]{3}\*{4}[0-9]{4}", phone):
+            return phone
+        if re.fullmatch(r"[0-9]{11}", phone):
+            return phone[:3] + "****" + phone[-4:]
+    return "账号 ····" + hashlib.sha256(subject.encode()).hexdigest()[:6]
+
+
+def _active_doctor_identity(identity):
+    """Bind the active LibTV account, which may differ from the signed-in user."""
+    status = HTTPStatus.BAD_GATEWAY
+    if not isinstance(identity, dict):
+        raise PoolError("LibTV 未返回可用的只读账号身份", status, stage="identity", kind="profile_missing")
+    active_id = identity.get("activeAccountId")
+    if type(active_id) not in (int, str) or not re.fullmatch(r"[1-9][0-9]{0,31}", str(active_id)):
+        raise PoolError("LibTV 未返回可用于绑定的活动账号 ID", status, stage="identity", kind="active_id_missing")
+    subject = str(active_id)
+    container = identity.get("accounts")
+    accounts = container.get("accounts") if isinstance(container, dict) else None
+    if not isinstance(accounts, list):
+        accounts = []
+    matches = [
+        account for account in accounts
+        if isinstance(account, dict) and type(account.get("accountId")) in (int, str)
+        and str(account["accountId"]) == subject
+    ]
+    if len(matches) != 1:
+        raise PoolError("LibTV 返回的活动账号无法唯一匹配账号列表", status, stage="identity", kind="active_account_unmatched")
+    account = matches[0]
+    return subject, _masked_identity(subject, account, display_names=(account.get("accountName"), identity.get("nickname")))
+
+
 def _account_identity(result, *, from_doctor=False):
     """Only a provider account ID can establish or re-confirm a slot."""
     status = HTTPStatus.BAD_GATEWAY
     if result.is_error:
         raise PoolError("LibTV 未返回可用的只读账号身份", status, stage="identity", kind="tool_error")
-    profile = result.structured_content
-    if not profile and len(result.content) == 1 and result.content[0].type == "text":
-        try:
-            profile = json.loads(result.content[0].text)
-        except ValueError:
-            pass
-    for wrapper in ("result", "data"):
-        if isinstance(profile, dict) and isinstance(profile.get(wrapper), dict):
-            profile = profile[wrapper]
-    if isinstance(profile, dict):
+    matched_profile = False
+    for profile in _identity_payloads(result):
+        for wrapper in ("result", "data"):
+            if isinstance(profile.get(wrapper), dict):
+                profile = profile[wrapper]
+        if from_doctor and "identity" in profile:
+            return _active_doctor_identity(profile["identity"])
         account = profile.get("account", profile.get("user"))
         if isinstance(account, dict) or from_doctor:
             profile = account
-    if not isinstance(profile, dict):
-        raise PoolError("LibTV 未返回可用的只读账号身份", status, stage="identity", kind="profile_missing")
-    subject = next(
-        (str(profile[key]).strip() for key in ("userId", "user_id", "accountId", "account_id", "uid", "id", "sub", "subject")
-         if type(profile.get(key)) in (int, str) and str(profile[key]).strip()),
-        "",
-    )
-    if not subject or len(subject) > 256 or "*" in subject:
+        if not isinstance(profile, dict):
+            continue
+        matched_profile = True
+        subject = next(
+            (str(profile[key]).strip() for key in ("userId", "user_id", "accountId", "account_id", "uid", "id", "sub", "subject")
+             if type(profile.get(key)) in (int, str) and str(profile[key]).strip()),
+            "",
+        )
+        if subject and len(subject) <= 256 and "*" not in subject:
+            return subject, _masked_identity(subject, profile)
+    if matched_profile:
         raise PoolError("LibTV 未返回可用于绑定的稳定账号 ID", status, stage="identity", kind="stable_id_missing")
-    for key in ("maskedPhone", "phoneMasked", "phoneMask", "masked_phone", "phone", "mobile"):
-        phone = str(profile.get(key) or "").strip().removeprefix("+86").strip()
-        if re.fullmatch(r"[0-9]{3}\*{4}[0-9]{4}", phone):
-            return subject, phone
-        if re.fullmatch(r"[0-9]{11}", phone):
-            return subject, phone[:3] + "****" + phone[-4:]
-    return subject, "账号 ····" + hashlib.sha256(subject.encode()).hexdigest()[:6]
+    raise PoolError("LibTV 未返回可用的只读账号身份", status, stage="identity", kind="profile_missing")
 
 
 def _require_read_tokens(tokens):
@@ -290,6 +333,7 @@ class LibTVAccounts:
     async def _identity(self, tokens):
         transport = self.context.http_client_factory
         stage = "mcp_init"
+        tool = "doctor"
         try:
             async with asyncio.timeout(15):
                 http = transport() if transport else httpx2.AsyncClient(timeout=10, trust_env=False)
@@ -299,14 +343,13 @@ class LibTVAccounts:
                     async with Client(streamable_http_client(MCP_URL, http_client=http), mode="legacy") as client:
                         stage = "identity"
                         try:
-                            return _account_identity(await client.call_tool("account_user", {}))
+                            result = await client.call_tool(tool, {})
                         except MCPError as exc:
                             if exc.code not in {-32601, -32602}:
                                 raise
-                        except PoolError:
-                            pass
-                        doctor_result = await client.call_tool("doctor", {})
-            return _account_identity(doctor_result, from_doctor=True)
+                            tool = "account_user"
+                            result = await client.call_tool(tool, {})
+            return _account_identity(result, from_doctor=tool == "doctor")
         except AuthorizationRequiredError:
             raise IdentityRejected(stage) from None
         except ExceptionGroup as exc:

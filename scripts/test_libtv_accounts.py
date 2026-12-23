@@ -32,6 +32,9 @@ class Provider:
         self.initialize_failure = False
         self.account_available = True
         self.doctor_has_id = True
+        self.doctor_layout = "legacy"
+        self.doctor_available = True
+        self.invalid_active_accounts = None
 
     def http(self):
         return httpx2.AsyncClient(transport=httpx2.MockTransport(self.respond))
@@ -113,15 +116,41 @@ class Provider:
             self.tool_calls.append(subject)
             profile = {"userId": subject, "phone": "18001234567"}
             if name == "doctor":
-                if not self.doctor_has_id:
-                    del profile["userId"]
-                result = {"content": [], "structuredContent": {"status": "ready", "account": profile}}
+                if not self.doctor_available:
+                    return httpx2.Response(200, json={"jsonrpc": "2.0", "id": rpc["id"],
+                         "error": {"code": -32601, "message": "private tool detail"}})
+                result = self.doctor_reply(subject, profile)
             elif self.account_available:
                 result = {"content": [], "structuredContent": profile}
             else:
                 return httpx2.Response(200, json={"jsonrpc": "2.0", "id": rpc["id"],
                      "error": {"code": -32601, "message": "private tool detail"}})
         return httpx2.Response(200, json={"jsonrpc": "2.0", "id": rpc["id"], "result": result})
+
+    def doctor_reply(self, subject, profile):
+        if self.doctor_layout == "legacy":
+            if not self.doctor_has_id:
+                del profile["userId"]
+            return {"content": [], "structuredContent": {"status": "ready", "account": profile}}
+        active_id = {"first": 101, "second": 102}[subject]
+        selected = {"accountId": active_id, "accountName": "180****4567", "accountType": 1, "isActive": True}
+        entries = [{"accountId": 90, "accountName": "181****0000", "isActive": False}]
+        if self.invalid_active_accounts != "missing":
+            entries.append(selected)
+        if self.invalid_active_accounts == "duplicate":
+            entries.append({**selected, "accountName": "182****5555"})
+        payload = {
+            "status": "ready", "executionAdmission": {},
+            "identity": {
+                "userId": 450, "nickname": "fixture display name", "activeAccountId": active_id,
+                "activeTeamId": 0, "accounts": {"accounts": entries},
+            },
+        }
+        result = {"content": [{"type": "text", "text": "doctor succeeded"},
+                              {"type": "text", "text": json.dumps(payload)}]}
+        if self.doctor_layout != "text":
+            result["structuredContent"] = payload
+        return result
 
 
 class AccountTests(unittest.TestCase):
@@ -259,7 +288,6 @@ class AccountTests(unittest.TestCase):
 
     def test_normal_http_callback_on_legacy_remote(self):
         self.provider.reject_discover = True
-        self.provider.account_available = False
         request, logs = self.http_gateway()
         host = {"Host": libtv.OPERATOR_HOST, "Cookie": libtv.COOKIE + "=operator"}
         query = self.prepare(1, "first")
@@ -268,6 +296,32 @@ class AccountTests(unittest.TestCase):
         self.assertEqual(self.pool.public_accounts()[0]["status"], "connected")
         self.assertEqual(self.pool.public_accounts()[1]["status"], "unconnected")
         self.assertFalse(logs)
+
+    def test_doctor_binds_the_active_account_from_structured_and_text_results(self):
+        self.provider.account_available = False
+        self.provider.doctor_layout = "structured"
+        self.authorize(1, "first")
+        self.provider.doctor_layout = "text"
+        self.authorize(2, "second")
+        self.assertEqual([self.pool._read()[str(slot)]["subject"] for slot in libtv.SLOTS], ["101", "102"])
+        self.assertEqual([slot["identity"] for slot in self.pool.public_accounts()], ["180****4567", "180****4567"])
+        self.authorize(1, "first")
+        self.assertEqual(self.pool._read()["2"]["subject"], "102")
+
+    def test_doctor_rejects_missing_or_ambiguous_active_account(self):
+        self.provider.doctor_layout = "structured"
+        for shape in ("missing", "duplicate"):
+            with self.subTest(shape=shape):
+                self.provider.invalid_active_accounts = shape
+                with self.assertRaises(libtv.PoolError) as caught:
+                    self.authorize(1, "first")
+                self.assertEqual(caught.exception.kind, "active_account_unmatched")
+                self.assertFalse(self.pool.path.exists())
+
+    def test_legacy_account_tool_is_used_only_if_doctor_is_unavailable(self):
+        self.provider.doctor_available = False
+        self.authorize(1, "first")
+        self.assertEqual(self.pool._read()["1"]["subject"], "first")
 
     def test_callback_failures_distinguish_stage_and_hide_sensitive_details(self):
         request, logs = self.http_gateway()
@@ -293,7 +347,6 @@ class AccountTests(unittest.TestCase):
         self.provider.initialize_failure = True
         callback("rpc", "mcp_init", 502)
         self.provider.initialize_failure = False
-        self.provider.account_available = False
         self.provider.doctor_has_id = False
         callback("stable_id_missing", "identity", 502)
         self.provider.doctor_has_id = True
