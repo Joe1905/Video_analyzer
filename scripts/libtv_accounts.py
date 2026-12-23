@@ -305,7 +305,8 @@ class LibTVAccounts:
                                 raise
                         except PoolError:
                             pass
-                        return _account_identity(await client.call_tool("doctor", {}), from_doctor=True)
+                        doctor_result = await client.call_tool("doctor", {})
+            return _account_identity(doctor_result, from_doctor=True)
         except AuthorizationRequiredError:
             raise IdentityRejected(stage) from None
         except ExceptionGroup as exc:
