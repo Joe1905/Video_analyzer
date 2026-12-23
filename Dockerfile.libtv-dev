@@ -1,5 +1,7 @@
 ARG LIBTV_BASE_IMAGE=short-video-analyzer-dev:latest
 FROM ${LIBTV_BASE_IMAGE}
 
-RUN python -m pip install 'mcp==2.4.1' \
+# The host's loopback proxy is not reachable from the build container.
+RUN env -u HTTP_PROXY -u HTTPS_PROXY -u ALL_PROXY -u http_proxy -u https_proxy -u all_proxy \
+    python -m pip install 'mcp==2.4.1' \
     && python -m pip check
