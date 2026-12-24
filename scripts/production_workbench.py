@@ -43,7 +43,8 @@ VISIBILITY = {"private": "仅自己可见", "preview": "可查阅共享", "share
 ASSET_TYPES = {"jpg": "image", "jpeg": "image", "png": "image", "mp4": "video"}
 MAX_UPLOAD = 50 * 1024 * 1024
 TABLES = """
-CREATE TABLE IF NOT EXISTS sessions(token TEXT PRIMARY KEY, tenant TEXT, subject TEXT, name TEXT, expires REAL);
+CREATE TABLE IF NOT EXISTS sessions(token TEXT PRIMARY KEY, tenant TEXT, subject TEXT, name TEXT, expires REAL,
+                                    verified INTEGER DEFAULT 0);
 CREATE TABLE IF NOT EXISTS oauth_states(token TEXT PRIMARY KEY, verifier TEXT, expires REAL);
 CREATE TABLE IF NOT EXISTS projects(id TEXT PRIMARY KEY, tenant TEXT, owner TEXT, title TEXT, brief TEXT,
                                     source TEXT, head INTEGER, updated REAL);
@@ -121,6 +122,8 @@ class Workbench:
                 with sqlite3.connect(self.root / "workbench.sqlite") as init:
                     init.execute("PRAGMA journal_mode=WAL")
                     init.executescript(TABLES)
+                    if "verified" not in {row[1] for row in init.execute("PRAGMA table_info(sessions)")}:
+                        init.execute("ALTER TABLE sessions ADD COLUMN verified INTEGER DEFAULT 0")
                 (self.root / "workbench.sqlite").chmod(0o600)
                 self.initialized = True
         conn = sqlite3.connect(self.root / "workbench.sqlite", timeout=10)
@@ -152,7 +155,7 @@ class Workbench:
     @staticmethod
     def can_manage(user, config):
         matches = config.get("asset_managers", {}).get(user["tenant"], [])
-        return isinstance(matches, list) and user["subject"] in matches
+        return user.get("verified") is True and isinstance(matches, list) and user["subject"] in matches
 
     def project(self, conn, user, key):
         row = conn.execute("SELECT * FROM projects WHERE id=? AND tenant=? AND owner=?",
@@ -242,7 +245,7 @@ class Workbench:
                 target = next((shot for shot in shots if shot["id"] == body.get("shot")), None)
                 if target is None:
                     raise WorkbenchError("找不到该镜头", 404)
-                shots[shots.index(target)] = self.rewrite(project, shots, target, note)
+                shots[shots.index(target)] = self.rewrite(project, shots, target, note, verified=user["verified"])
                 reason = "重制镜头：" + note
         with self.db() as conn:
             conn.execute("BEGIN IMMEDIATE")
@@ -254,14 +257,14 @@ class Workbench:
             conn.execute("UPDATE projects SET head=?, updated=? WHERE id=?", (number, time.time(), key))
         return self.project_details(user, key)
 
-    def rewrite(self, project, shots, target, note):
+    def rewrite(self, project, shots, target, note, *, verified):
         config = self.config()
-        if config.get("text_live") is not True:
+        if config.get("text_live") is not True or not verified:
             return {**target, "prompt": clean(target["prompt"] + "\n重制要求：" + note, 3000, "提示词")}
         api_key = os.getenv("DEEPSEEK_API_KEY")
         if not api_key:
             raise WorkbenchError("文本服务尚未配置", 503)
-        from deepseek_postprocess import call_deepseek
+        from deepseek_postprocess import call_deepseek, extract_content, parse_json_content
 
         prompt = pack({"instruction": "只重写指定镜头，返回 timing、visual、dialogue、prompt 四个字符串字段。",
                        "rules": RULES, "source": project["source"], "brief": project["brief"], "shots": shots,
@@ -270,7 +273,7 @@ class Workbench:
             result = call_deepseek(api_key=api_key, prompt=prompt, api_url=os.getenv("DEEPSEEK_API_URL") or
                                    "https://api.deepseek.com/v1", model=os.getenv("DEEPSEEK_MODEL") or
                                    "deepseek-v4-flash", max_tokens=1600, reasoning_effort="disabled")
-            candidate = json.loads(result["choices"][0]["message"]["content"])
+            candidate = parse_json_content(extract_content(result))
             return script_value([{**candidate, "id": target["id"]}])[0]
         except Exception as exc:
             raise WorkbenchError("文本重制失败。可重试当前镜头或手动编辑", 502) from exc
@@ -417,6 +420,8 @@ class Workbench:
         for platform in platforms.CONTRACTS:
             key = "mock-" + platform
             accounts[key] = {"id": key, "binding": key, "platform": platform, "mode": "mock", "label": "模拟账号"}
+        if not user.get("verified"):
+            return accounts
         for record in config.get("accounts", []):
             if (not isinstance(record, dict) or record.get("tenant") != user["tenant"]
                     or user["subject"] not in record.get("owners", [])):
@@ -447,7 +452,9 @@ class Workbench:
         accounts = self.accounts(user, config)
         return {"name": user["name"], "projects": self.projects(user), "platforms": platforms.CONTRACTS,
                 "ratios": platforms.RATIOS, "visibility": VISIBILITY, "manage": self.can_manage(user, config),
-                "live": config.get("live") is True, "text_live": config.get("text_live") is True,
+                "live": bool(user["verified"]) and config.get("live") is True,
+                "text_live": bool(user["verified"]) and config.get("text_live") is True,
+                "context": user["context"], "selection": not user["verified"],
                 "fixture": self.fixture(config) is not None,
                 "accounts": [{key: item.get(key) for key in ("id", "label", "mode", "platform")}
                              for item in accounts.values()],
@@ -683,6 +690,9 @@ class Workbench:
         if response.get("remote"):
             result["remote"] = response["remote"]
         if action == "submit":
+            if response.get("error") == "host_live_disabled":
+                result.update(state="failed", message="宿主机未开启真实生成")
+                return
             result.update(state="running" if result.get("remote") else "unknown", message=
                           "已接单，可续查原任务" if result.get("remote") else "提交状态未知，保留原任务编号供核对")
         elif response.get("state") == "succeeded":
@@ -750,7 +760,7 @@ def request_json(handler, length):
     return value
 
 
-def handle(handler, parsed, workbench, serve_file, render):
+def handle(handler, parsed, workbench, serve_file, render, directory):
     if parsed.path == PAGE and handler.command == "GET":
         respond(handler, 200, render(), html=True)
         return True
@@ -763,8 +773,25 @@ def handle(handler, parsed, workbench, serve_file, render):
         oauth = auth.oauth_settings(config.get("oauth"))
         query = parse_qs(parsed.query, keep_blank_values=True, max_num_fields=12)
         params = {key: values[0] for key, values in query.items()}
+        lan = os.getenv("WEB_PORT") == "4003" and auth.is_lan(handler)
         if method == "GET" and path == "/auth":
-            respond(handler, 200, {"oauth": bool(oauth)})
+            respond(handler, 200, {"oauth": bool(oauth), "selection": lan})
+            return True
+        if lan and method == "GET" and path == "/directory":
+            respond(handler, 200, [{key: entry[key] for key in ("id", "name", "avatarUrl")}
+                                   for entry in directory(refresh=True)])
+            return True
+        if lan and method == "POST" and path == "/select":
+            auth.ensure_origin(handler, oauth, lan=True)
+            body = request_json(handler, request_length(handler))
+            selected = next((entry for entry in directory(refresh=False) if entry["id"] == body.get("id")), None)
+            if not selected:
+                raise WorkbenchError("该人员不在当前飞书目录中", 404)
+            auth.clear_session(workbench.db, handler)
+            token = auth.issue_session(workbench.db, oauth["tenant"] if oauth else "feishu-lan",
+                                       selected["subject"], selected["name"], verified=False)
+            respond(handler, 200, {"ok": True}, cookies=(auth.lan_cookie(token, 8 * 3600),
+                                                        auth.cookie(SESSION, "", 0)))
             return True
         if method == "GET" and path == "/oauth/start":
             destination, state = auth.oauth_start(workbench.db, oauth)
@@ -772,15 +799,15 @@ def handle(handler, parsed, workbench, serve_file, render):
             return True
         if method == "GET" and path == "/oauth/callback":
             token = auth.oauth_finish(workbench.db, handler, oauth, query)
-            old = auth.cookie_value(handler, SESSION)
-            if old:
-                with workbench.db() as conn:
-                    conn.execute("DELETE FROM sessions WHERE token=?", (auth.digest(old),))
-            respond(handler, 303, location=PAGE, cookies=(token, auth.cookie(STATE, "", 0, API + "/oauth/callback")))
+            auth.clear_session(workbench.db, handler)
+            respond(handler, 303, location=PAGE, cookies=(token, auth.cookie(STATE, "", 0, API + "/oauth/callback"),
+                                                         auth.lan_cookie("", 0)))
             return True
         user = auth.authenticate(workbench.db, handler)
         if method == "POST":
-            auth.ensure_origin(handler, config.get("oauth"))
+            auth.ensure_origin(handler, config.get("oauth"), lan=not user["verified"])
+            if not user["verified"] and handler.headers.get("X-Workbench-Context") != user["context"]:
+                raise WorkbenchError("工作区已切换，请重新载入页面", 409)
         asset = re.fullmatch(r"/assets/([a-f0-9]{32})(?:/(preview|original|download|replace|visibility|delete))?", path)
         project = re.fullmatch(r"/projects/([a-f0-9]{32})(?:/(save|rewrite|restore|jobs|assets))?", path)
         job = re.fullmatch(r"/jobs/([a-f0-9]{32})(?:/(advance|media/([a-f0-9]{32})))?", path)
@@ -823,9 +850,8 @@ def handle(handler, parsed, workbench, serve_file, render):
             else:
                 body = request_json(handler, length)
                 if path == "/logout":
-                    with workbench.db() as conn:
-                        conn.execute("DELETE FROM sessions WHERE token=?", (auth.digest(auth.cookie_value(handler, SESSION)),))
-                    respond(handler, 200, {"ok": True}, cookies=(auth.cookie(SESSION, "", 0),))
+                    auth.clear_session(workbench.db, handler)
+                    respond(handler, 200, {"ok": True}, cookies=(auth.cookie(SESSION, "", 0), auth.lan_cookie("", 0)))
                     return True
                 if path == "/projects":
                     result = workbench.create(user, body)

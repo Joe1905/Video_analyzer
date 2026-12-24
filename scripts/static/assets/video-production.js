@@ -7,7 +7,9 @@
     query_error:"可续查", failed:"失败", unknown:"待核对原提交", connected:"授权有效", expired:"授权过期",
     not_logged_in:"未登录", unconnected:"未连接", scope_limited:"权限受限", unavailable:"服务不可用", mock:"模拟账号"};
   let app, project, shots = [], assets = [], jobs = [], plan, shotId, dirty = false, loading = false;
-  let selection = 0, polling = false;
+  let selection = 0, polling = false, switching = false;
+  let requests = new AbortController();
+  const selectionKey = "video-production.selection-change";
 
   function node(tag, text, className) {
     const element = document.createElement(tag);
@@ -33,10 +35,11 @@
     $("notice").dataset.error = String(error);
   }
   async function api(path, body, raw = false) {
-    const response = await fetch(base + path, body === undefined ? {} : {
-      method:"POST", headers:{"Content-Type":raw ? "application/octet-stream" : "application/json"},
-      body:raw ? body : JSON.stringify(body),
-    });
+    const headers = {};
+    if (app?.context) headers["X-Workbench-Context"] = app.context;
+    if (body !== undefined) headers["Content-Type"] = raw ? "application/octet-stream" : "application/json";
+    const response = await fetch(base + path, {headers, signal:requests.signal,
+      method:body === undefined ? "GET" : "POST", body:body === undefined || raw ? body : JSON.stringify(body)});
     const value = await response.json();
     if (!response.ok) {
       const error = new Error(value.error || "请求失败");
@@ -50,6 +53,7 @@
     message();
     try { await work(); }
     catch (error) {
+      if (switching || error.name === "AbortError") return;
       message(error.message, true);
       const open = document.querySelector("dialog[open]");
       if (open) {
@@ -93,12 +97,18 @@
       const auth = await api("/auth");
       $("signin").hidden = false;
       $("signin-link").hidden = !auth.oauth;
-      if (!auth.oauth) $("signin-note").textContent = "4003 工作台的飞书应用和 HTTPS 回调待管理员配置。";
+      if (auth.selection) {
+        $("signin-note").textContent = "选择飞书人员进入对应工作区。内网选人模式使用模拟平台账号。";
+        await loadPeople("signin-people");
+      } else {
+        $("signin-note").textContent = auth.oauth ? "使用飞书账号进入工作台。" : "当前地址未开放内网人员选择。";
+      }
       return;
     }
     $("signin").hidden = true;
     $("workspace").hidden = false;
     $("identity").textContent = app.name;
+    $("switch-person").hidden = !app.selection;
     $("logout").hidden = false;
     $("basic-label").hidden = !app.manage;
     $("live-state").textContent = app.live ? "真实生成可用，需账号授权" : "当前仅模拟生成";
@@ -111,6 +121,51 @@
     await refreshAssets();
     if (app.projects.length) await loadProject(app.projects[0].id);
   }
+  async function loadPeople(container) {
+    const people = await api("/directory");
+    $(container).replaceChildren(...people.map(person => {
+      const action = button(person.name, () => selectPerson(person.id));
+      const avatar = node("img");
+      avatar.alt = "";
+      avatar.src = person.avatarUrl;
+      action.prepend(avatar);
+      return action;
+    }));
+  }
+  function clearWorkspace() {
+    switching = true;
+    ++selection;
+    requests.abort();
+    $("workspace").hidden = true;
+    $("identity").textContent = "";
+    for (const id of ["projects", "shots", "asset-list", "scope", "reference-list", "jobs", "comparison",
+      "project-title", "source", "brief", "rules", "plan-summary", "plan-prompts"]) $(id).replaceChildren();
+    document.querySelectorAll("dialog[open]").forEach(dialog => dialog.close());
+    app = project = plan = undefined;
+    shots = assets = jobs = [];
+  }
+  async function selectPerson(id) {
+    if (switching || !canLeave()) return;
+    clearWorkspace();
+    try {
+      const response = await fetch(base + "/select", {method:"POST", headers:{"Content-Type":"application/json"},
+        body:JSON.stringify({id})});
+      const result = await response.json();
+      if (!response.ok) throw new Error(result.error || "人员选择失败");
+      localStorage.setItem(selectionKey, String(Date.now()));
+      location.replace("/video-production");
+    } catch (error) {
+      requests = new AbortController();
+      switching = false;
+      await start();
+      throw error;
+    }
+  }
+  addEventListener("storage", event => {
+    if (event.key !== selectionKey || switching) return;
+    clearWorkspace();
+    location.reload();
+  });
   function drawProjects() {
     $("projects").replaceChildren(...app.projects.map(item => {
       const action = button(item.title, () => { if (canLeave()) return loadProject(item.id); });
@@ -386,6 +441,10 @@
     if (current === project?.id) { jobs = list; drawJobs(); }
   }, $("reload-jobs"));
   $("logout").onclick = () => run(async () => { if (canLeave()) { await api("/logout", {}); location.reload(); } }, $("logout"));
+  $("switch-person").onclick = () => run(async () => {
+    await loadPeople("switch-people");
+    openDialog("people-dialog");
+  }, $("switch-person"));
   onForm("create-form", async () => {
     const detail = await api("/projects", {title:$("title").value, brief:$("new-brief").value, source:$("new-source").value});
     app.projects.unshift(detail);
@@ -437,12 +496,12 @@
     $("job-panel").scrollIntoView({block:"nearest"});
   });
   setInterval(async () => {
-    if (loading || polling || !project || document.hidden) return;
+    if (loading || polling || switching || !project || document.hidden) return;
     const pending = jobs.filter(job => job.items.some(item => ["queued", "running", "submitting", "checking"].includes(item.state)));
     if (!pending.length) return;
     polling = true;
     try { for (const job of pending) await advance(job.id); }
-    catch (error) { message(error.message, true); }
+    catch (error) { if (!switching && error.name !== "AbortError") message(error.message, true); }
     finally { polling = false; }
   }, 3600);
   run(start);

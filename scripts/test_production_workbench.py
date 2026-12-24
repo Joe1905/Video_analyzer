@@ -3,9 +3,10 @@
 import io
 import json
 import os
-import time
 import uuid
 from pathlib import Path
+from tempfile import TemporaryDirectory
+from unittest.mock import patch
 
 import requests
 from PIL import Image
@@ -36,13 +37,40 @@ def owner_session(store, tenant, subject, name):
     return session, token
 
 
+def accept_local_contracts(store):
+    from deepseek_postprocess import call_deepseek
+
+    callback = "https://workbench.example.invalid" + auth.API + "/oauth/callback"
+    config = {"client_id": "fixture", "client_secret": "fixture", "tenant": "fixture", "redirect_uri": callback}
+    assert auth.oauth_settings(config)
+    assert auth.oauth_settings({**config, "redirect_uri": callback.replace("https:", "http:")}) is None
+    assert "Secure" in auth.cookie(auth.SESSION, "fixture", 1)
+    source = {"source": "N1 取餐", "brief": "测试文本重写"}
+    original = {"id": uuid.uuid4().hex, "timing": "0–3 秒", "visual": "两个窗口", "dialogue": "", "prompt": "收据"}
+    rewrite = {"timing": "0–3 秒", "visual": "顾客核对收据", "dialogue": "", "prompt": "从顾客视线切到二号窗口"}
+    completion = {"choices": [{"message": {"content": json.dumps(rewrite, ensure_ascii=False)}}]}
+    with patch.dict(os.environ, {"DEEPSEEK_API_KEY": "synthetic"}), patch.object(
+            store, "config", return_value={"text_live": True}), patch(
+            call_deepseek.__module__ + ".call_deepseek", return_value=completion) as text_call:
+        result = store.rewrite(source, [original], original, "改变画面", verified=True)
+    assert result == {"id": original["id"], **rewrite}
+    assert text_call.call_count == 1 and "改变画面" in text_call.call_args.kwargs["prompt"]
+    with TemporaryDirectory() as directory:
+        home = Path(directory)
+        for name in ("jimeng", "vidu"):
+            assert platforms.host_request({"platform": name, "profile": "1", "action": "submit"}, home, home) == {
+                "error": "host_live_disabled"
+            }
+    print("PASS secure OAuth settings, controlled text-rewrite response and host spend guard")
+
+
 def project(session, title):
     return call(session, "/projects", body={"title": title, "brief": "只换开场字幕"}).json()
 
 
 def accept_api(store, alice, bob, outsider):
     call(requests.Session(), "/bootstrap", 401)
-    assert call(requests.Session(), "/auth").json() == {"oauth": False}
+    assert call(requests.Session(), "/auth").json() == {"oauth": False, "selection": True}
     first, other = project(alice, "验收 · N1 取餐"), project(bob, "验收 · N1 柜台")
     route = "/projects/" + first["id"]
     call(bob, route, 404)
@@ -137,13 +165,16 @@ def accept_api(store, alice, bob, outsider):
         print("PASS", platform, "quote, confirmation, dedup, timeout, original recovery, range and download")
 
 
-def accept_browser(token):
+def accept_browser(token, second_token, evidence=None):
     from playwright.sync_api import sync_playwright
 
     with sync_playwright() as playwright:
         browser = playwright.chromium.launch(headless=True, args=["--no-sandbox"])
         context = browser.new_context(viewport={"width": 1360, "height": 1000})
         context.add_cookies([{"name": auth.SESSION, "value": token, "url": ORIGIN}])
+        teammate = browser.new_context()
+        teammate.add_cookies([{"name": auth.SESSION, "value": second_token, "url": ORIGIN}])
+        shared_page = teammate.new_page()
         page = context.new_page()
         errors = []
         page.on("pageerror", lambda error: errors.append(str(error)))
@@ -162,14 +193,47 @@ def accept_browser(token):
         page.locator("#comparison article[data-changed=true]").first.wait_for()
         page.get_by_role("button", name="恢复为新版本").click()
         page.locator("#revision-label").get_by_text("版本 3").wait_for()
+        if evidence:
+            page.screenshot(path=evidence / "01-workbench.png")
+            page.locator("#shots article").first.screenshot(path=evidence / "02-storyboard.png")
+        image = io.BytesIO()
+        Image.new("RGB", (720, 500), color="#547482").save(image, "PNG")
+        page.locator("#asset-file").set_input_files({"name": "浏览器测试图.png", "mimeType": "image/png",
+                                                    "buffer": image.getvalue()})
+        page.locator("#asset-basic").check()
+        assert page.locator("#asset-visibility").input_value() == "shared"
+        page.get_by_role("button", name="上传到工作台").click()
+        asset = page.locator("#asset-list .asset").filter(has_text="浏览器测试图.png")
+        asset.get_by_text("N1 基础素材").wait_for()
+        shared_page.goto(ORIGIN + auth.PAGE, wait_until="networkidle")
+        peer_asset = shared_page.locator("#asset-list .asset").filter(has_text="浏览器测试图.png")
+        peer_asset.get_by_role("button", name="引用到当前项目").click()
+        peer_asset.get_by_role("button", name="从项目移除").wait_for()
+        asset.get_by_label("浏览器测试图.png 共享范围").select_option("preview")
+        asset.get_by_text("可查阅共享", exact=True).wait_for()
+        shared_page.get_by_role("button", name="刷新", exact=True).click()
+        peer_asset.get_by_text("可查阅共享", exact=True).wait_for()
+        assert not peer_asset.get_by_role("link", name="下载", exact=True).count()
+        assert not peer_asset.get_by_role("button", name="引用到当前项目", exact=True).count()
+        peer_asset.get_by_role("button", name="预览").click()
+        shared_page.wait_for_function("document.querySelector('#image-preview').naturalWidth === 480")
+        shared_page.locator("#media-dialog [data-close]").click()
+        teammate.close()
+        if evidence:
+            page.locator("#assets").screenshot(path=evidence / "03-assets.png")
+        print("PASS browser asset upload, N1 default, reference, scope change and preview restriction")
         for platform in platforms.CONTRACTS:
             page.locator("#platform").select_option(platform)
             page.get_by_role("button", name="检查账号授权").click()
             page.locator("#account-note").get_by_text("模拟账号", exact=False).wait_for()
             page.locator("#transient").check()
             page.get_by_role("button", name="查看报价与确认单").click()
+            page.locator("#confirm-dialog[open]").wait_for()
             page.locator("#consent").check()
-            page.get_by_role("button", name="确认提交").click()
+            with page.expect_response(lambda response: response.url.endswith(auth.API + "/jobs")
+                                      and response.request.method == "POST") as submitted:
+                page.get_by_role("button", name="确认提交").click()
+            assert submitted.value.status == 200
             card = page.locator("#jobs .job").filter(has_text=platforms.CONTRACTS[platform]["label"]).first
             card.get_by_text("模拟状态查询超时", exact=False).wait_for(timeout=16000)
             card.get_by_role("button", name="回查原任务").click()
@@ -178,6 +242,9 @@ def accept_browser(token):
             page.wait_for_function("document.querySelector('#player').readyState >= 2")
             page.locator("#player").evaluate("video => video.play()")
             page.wait_for_function("document.querySelector('#player').currentTime > 0")
+            if evidence and platform == "vidu":
+                page.locator("#player").evaluate("video => { video.pause(); }")
+                page.screenshot(path=evidence / "04-player.png")
             with page.expect_download() as download:
                 page.locator("#download").click()
             assert download.value.suggested_filename.endswith(".mp4")
@@ -206,12 +273,19 @@ def main():
     temp.touch(mode=0o600, exist_ok=False)
     temp.write_text(json.dumps(config), encoding="utf-8")
     temp.replace(config_path)
+    evidence = None
+    if os.getenv("WORKBENCH_EVIDENCE") == "1":
+        evidence = Path("/workspace/output") / ("workbench-evidence-" + uuid.uuid4().hex[:8])
+        evidence.mkdir()
     alice, token = owner_session(store, acceptance_tenant, "alice", "验收成员 A")
-    bob, _ = owner_session(store, acceptance_tenant, "bob", "验收成员 B")
+    bob, second_token = owner_session(store, acceptance_tenant, "bob", "验收成员 B")
     outsider, _ = owner_session(store, other_tenant, "outside", "外部团队")
     try:
+        accept_local_contracts(store)
         accept_api(store, alice, bob, outsider)
-        accept_browser(token)
+        accept_browser(token, second_token, evidence)
+        if evidence:
+            print("EVIDENCE", evidence)
     finally:
         with store.db() as conn:
             rows = conn.execute("SELECT * FROM assets WHERE tenant=?", (acceptance_tenant,)).fetchall()

@@ -1,6 +1,6 @@
 # NeuroBuddie N1 视频制作工作台
 
-开发版入口是 `/video-production`，也可从导航进入「视频制作」。项目保存原稿、N1 模板规则、简述与每次脚本修订。每个平台任务固定使用提交时的脚本版本、镜头、已选素材、账号授权和预算。
+开发版入口是 `/video-production`，也可从导航进入「视频制作」。从现有飞书人员目录选人进入对应工作区，可以随时切换。内网选人允许访问所选人员的工作区。选人会话可以操作脚本、项目和素材，可用平台账号为模拟账号。项目保存原稿、N1 模板规则、简述与每次脚本修订。每个平台任务固定使用提交时的脚本版本、镜头、已选素材、账号授权和预算。
 
 ## 4003 验收
 
@@ -12,20 +12,24 @@ docker-compose -p short-video-analyzer-dev -f docker-compose.yml -f docker-compo
 
 模拟操作走固定测试视频。即梦和 Vidu 使用已有 `jimeng-preflight-4003` 的受保护宿主机套接字，更新其 Python 实现后需由宿主机用户运行 `systemctl --user restart jimeng-preflight-4003`。既有预检 HTTP 路由仍仅供本机运维使用。真实生成开关默认关闭，文本功能默认只在选中镜头中写入重制要求。
 
+需要截图时，在 `exec -T web` 后使用 `env WORKBENCH_EVIDENCE=1 python scripts/test_production_workbench.py`。截图保存到命令打印的 `/workspace/output/workbench-evidence-*`。
+
 ## 受保护配置
 
 在环境数据卷的 `production-workbench/runtime.json` 配置以下字段，文件权限为 `0600`。开发版使用 `data-dev`。账号白名单默认只有三个模拟账号。
 
 | 字段 | 用途 |
 | --- | --- |
-| `oauth` | 飞书自建应用的 `client_id`、`client_secret`、团队 `tenant` 和 `redirect_uri`。登记 HTTPS 回调 `/api/video-production/oauth/callback`，飞书应用使用范围应覆盖被授权成员。 |
+| `oauth` | 供需要本人身份核验的管理及真实平台授权使用。配置飞书自建应用的 `client_id`、`client_secret`、团队 `tenant` 和 `redirect_uri`，登记 HTTPS 回调 `/api/video-production/oauth/callback`。 |
 | `asset_managers` | 团队 `tenant_key` 到素材管理员 `open_id` 数组的映射。仅管理员可把素材标为 N1 基础素材。 |
 | `accounts` | 私有平台账号白名单。每个条目包含 `id`、`label`、`tenant`、`owners`（有权使用的飞书 `open_id` 数组）、`platform`、`profile` 和 `binding`（32 位小写十六进制）。更换平台授权时换掉对应的 `binding`。 |
 | `mock_fixture` | 容器内经管理员核实的非敏感 MP4 绝对路径。 |
 | `text_live` | 管理员允许后，使用项目已有 DeepSeek 文本服务做局部重制。 |
 | `live` | 管理员允许真实付费生成的总开关。即梦和 Vidu 还要求宿主机 `~/.local/state/production-workbench/live-enabled`，本轮不设置。 |
 
-飞书回调按服务端核验的 `tenant_key` / `open_id` 命名空间存储。原邻聊与云盘仍各自处理已有账户，工作台登录使用飞书签发的授权码。 [飞书网站身份验证](https://open.feishu.cn/document/ukTMukTMukTM/uETOwYjLxkDM24SM5AjN)
+4003 的内网 HTTP 入口复用邻聊和云盘的飞书目录。服务端按选中的飞书标识读写工作区。需要本人身份核验的操作依赖独立的飞书 OAuth 会话，按飞书核验的 `tenant_key` / `open_id` 处理。 [飞书网站身份验证](https://open.feishu.cn/document/ukTMukTMukTM/uETOwYjLxkDM24SM5AjN)
+
+部署本人 OAuth 时使用 HTTPS 来保护 OAuth state 与会话 Cookie。飞书要求回调地址登记到应用白名单。 [飞书访问凭证文档](https://open.feishu.cn/document/server-docs/api-call-guide/calling-process/get-access-token)
 
 素材在同一飞书团队内共享。个人上传默认私有，管理员标记 N1 基础素材时默认完全共享。可查阅素材提供降分辨率站内预览，生成及引用要求完全共享或本人所有。调整权限后，服务端对每次请求和提交前的快照重新校验。
 

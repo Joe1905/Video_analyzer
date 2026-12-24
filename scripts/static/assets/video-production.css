@@ -26,6 +26,9 @@ button:disabled{cursor:default;opacity:.55}
 button:focus-visible,a:focus-visible,select:focus-visible,input:focus-visible,textarea:focus-visible{outline:2px solid var(--accent);outline-offset:2px}
 .project-button{text-align:left;overflow-wrap:anywhere}
 .project-button[aria-current="true"]{background:var(--soft);border-color:#ddbaa9;font-weight:700}
+.people{display:grid;grid-template-columns:repeat(auto-fill,minmax(160px,1fr));gap:8px;margin-top:12px}
+.people button{display:flex;align-items:center;text-align:left;gap:8px}
+.people img{width:30px;height:30px;border-radius:50%;object-fit:cover;background:var(--back)}
 label{display:grid;gap:3px;min-width:0;color:var(--text)}
 label.check{display:flex;align-items:center;gap:6px}
 input,textarea,select{font:inherit;color:inherit}

@@ -2,7 +2,7 @@
 
 import base64
 import hashlib
-import json
+import ipaddress
 import secrets
 import time
 from http.cookies import CookieError, SimpleCookie
@@ -13,7 +13,9 @@ import requests
 PAGE = "/video-production"
 API = "/api/video-production"
 SESSION = "video_production_session"
+LAN_SESSION = "video_production_lan"
 STATE = "video_production_oauth"
+LAN_HOSTS = {"127.0.0.1:4003", "localhost:4003", "192.168.1.254:4003", "tymy-beta.local"}
 
 
 class WorkbenchError(Exception):
@@ -39,30 +41,59 @@ def cookie(name, value, age, path=API):
     return f"{name}={value}; Path={path}; Max-Age={age}; HttpOnly; Secure; SameSite=Lax"
 
 
-def issue_session(db, tenant, subject, name, age=8 * 3600):
+def lan_cookie(value, age):
+    return f"{LAN_SESSION}={value}; Path={API}; Max-Age={age}; HttpOnly; SameSite=Strict"
+
+
+def is_lan(handler):
+    peer = ipaddress.ip_address(handler.client_address[0])
+    return handler.headers.get("Host", "") in LAN_HOSTS and (peer.is_private or peer.is_loopback)
+
+
+def issue_session(db, tenant, subject, name, age=8 * 3600, verified=True):
     token = secrets.token_urlsafe(32)
     with db() as conn:
         conn.execute("DELETE FROM sessions WHERE expires <= ?", (time.time(),))
-        conn.execute("INSERT INTO sessions VALUES (?, ?, ?, ?, ?)",
-                     (digest(token), tenant, subject, name, time.time() + age))
+        conn.execute("INSERT INTO sessions(token, tenant, subject, name, expires, verified) VALUES (?, ?, ?, ?, ?, ?)",
+                     (digest(token), tenant, subject, name, time.time() + age, int(verified)))
     return token
 
 
 def authenticate(db, handler):
-    token = cookie_value(handler, SESSION)
+    token = current_token(handler)
     with db() as conn:
-        row = conn.execute("SELECT tenant, subject, name FROM sessions WHERE token=? AND expires>?",
+        row = conn.execute("SELECT tenant, subject, name, verified FROM sessions WHERE token=? AND expires>?",
                            (digest(token), time.time())).fetchone() if token else None
     if not row:
-        raise WorkbenchError("请使用本人飞书账号登录工作台", 401)
-    return dict(row)
+        raise WorkbenchError("请选择要进入的工作区", 401)
+    user = dict(row)
+    user["verified"] = bool(user["verified"])
+    if not user["verified"] and not is_lan(handler):
+        raise WorkbenchError("内网选人会话只能在开发版内网入口使用", 403)
+    context = handler.headers.get("X-Workbench-Context")
+    current = digest(token)
+    if context and not secrets.compare_digest(context.encode(), current.encode()):
+        raise WorkbenchError("工作区已切换，请重新载入页面", 409)
+    return {**user, "context": current}
 
 
-def ensure_origin(handler, oauth):
+def current_token(handler):
+    return cookie_value(handler, LAN_SESSION) or cookie_value(handler, SESSION)
+
+
+def clear_session(db, handler):
+    tokens = [cookie_value(handler, name) for name in (LAN_SESSION, SESSION)]
+    with db() as conn:
+        conn.executemany("DELETE FROM sessions WHERE token=?", [(digest(token),) for token in tokens if token])
+
+
+def ensure_origin(handler, oauth, *, lan=False):
     configured = oauth_settings(oauth)
     origin = handler.headers.get("Origin", "")
     host = handler.headers.get("Host", "")
-    if configured:
+    if lan:
+        allowed = is_lan(handler) and origin == f"http://{host}"
+    elif configured:
         callback = urlsplit(configured["redirect_uri"])
         allowed = host == callback.netloc and origin in {"", f"{callback.scheme}://{callback.netloc}"}
     else:
