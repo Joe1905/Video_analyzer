@@ -984,13 +984,13 @@ class Workbench:
                 raise WorkbenchError("请先加载并保存最新脚本", 409)
             source_hash = auth.digest(project["source"])
             refs = self.refs(conn, user, body.get("refs", []), platform, config, spec["model"])
+            if platform == "vidu" and spec["model"] == vidu_studio.MODEL and not refs:
+                raise WorkbenchError("请为 Vidu Q4 作业绑定至少一张已入库图片", 409)
             if studio is not None:
                 if (platform != "vidu" or spec["model"] != vidu_studio.MODEL or not isinstance(studio, dict)
                         or studio.get("source_hash") != source_hash):
                     raise WorkbenchError("请重新核对 Vidu Q4 作业单和项目版本", 409)
                 result = vidu_studio.job_draft(project, studio, spec, refs)
-                if not result["ready"]:
-                    raise WorkbenchError("请为 Vidu Q4 作业绑定至少一张已入库图片", 409)
                 shots = [result["shot"]]
             else:
                 row = conn.execute("SELECT script FROM revisions WHERE project=? AND number=?",

@@ -15,7 +15,7 @@ import requests
 
 import production_auth as auth
 import production_happywan as happywan
-from production_workbench import Workbench, handle, pack, respond, uid
+from production_workbench import Workbench, WorkbenchError, handle, pack, respond, uid
 
 
 STATIC = Path(__file__).with_name("static")
