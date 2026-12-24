@@ -884,7 +884,13 @@ def accept_lan_directory(store):
             assert boot_a["selection"] and not boot_a["manage"]
             real_accounts = [item["id"] for item in boot_a["accounts"] if item["mode"] == "live"]
             if store.config().get("live"):
-                assert {"real-jimeng-1", "real-jimeng-2", "real-vidu-1", "real-libtv-1", "real-libtv-2"} <= set(real_accounts)
+                assert {"real-jimeng-1", "real-jimeng-2", "real-vidu-1"} <= set(real_accounts)
+                libtv = next(item for item in page.request.get(ORIGIN + auth.API + "/platform-status").json()
+                             if item["id"] == "libtv")
+                for account in libtv["accounts"]:
+                    key = "real-libtv-" + account["id"].rsplit("-", 1)[-1]
+                    assert (key in real_accounts) == (account["state"] != "personal_connected")
+                assert not any(item.get("personal") for item in boot_a["accounts"])
             page.locator("#tab-platforms").click()
             page.locator("#platform-summary [data-platform=vidu]").wait_for()
             page.locator("#tab-library").click()
