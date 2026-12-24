@@ -646,6 +646,37 @@ def accept_browser(store, token, second_token, evidence=None):
         teammate.close()
         print("PASS browser shot edit and recovery, inline player, drag-drop, isolated batch drawers and single-file retry")
         page.locator("#tab-render").click()
+        page.locator("#platform").select_option("libtv")
+        page.locator("#account").select_option("mock-libtv")
+        plan_route = "**/api/video-production/plans"
+
+        def unknown_libtv_price(route):
+            result = route.fetch().json()
+            result["spec"]["mode"] = "live"
+            result.update(price=None, can_submit=False, official_url="https://www.libtv.com/")
+            route.fulfill(json=result)
+
+        page.route(plan_route, unknown_libtv_price)
+        page.evaluate("""() => {
+            Object.defineProperty(navigator, 'clipboard', {value:undefined, configurable:true});
+            document.execCommand = command => {
+                const field = document.activeElement;
+                if (command !== 'copy' || field.tagName !== 'TEXTAREA') return false;
+                window.acceptanceClipboard = field.value;
+                return true;
+            };
+        }""")
+        with page.expect_response(lambda response: response.url.endswith(auth.API + "/plans")) as quoted:
+            page.get_by_role("button", name="查看报价与确认单").click()
+        expected = "\n\n".join(shot["prompt"] if shot.get("raw") else "\n".join(
+            (shot["prompt"], shot["visual"], shot["dialogue"])) for shot in quoted.value.json()["spec"]["shots"])
+        page.locator("#plan-copy-prompts").click()
+        assert page.evaluate("window.acceptanceClipboard") == expected
+        assert page.locator("#plan-official").get_attribute("href") == "https://www.libtv.com/"
+        assert page.locator("#confirm-submit").is_disabled()
+        page.locator("#confirm-dialog [data-close]").click()
+        page.unroute(plan_route)
+        print("PASS browser LibTV unknown price, copy exact prompts, official link and disabled submission")
         for platform in platforms.CONTRACTS:
             page.locator("#platform").select_option(platform)
             page.locator("#account").select_option("mock-" + platform)

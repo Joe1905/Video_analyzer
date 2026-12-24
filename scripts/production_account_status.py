@@ -63,13 +63,16 @@ class PlatformStatus:
         if pending:
             state = "unconnected"
             balance = balance_at = None
-        generation = platform != "libtv" and state == "connected"
+        stale = bool(checked and (state == "disconnected" or time.time() - checked > STALE_AFTER))
+        generation = platform != "libtv" and state == "connected" and not stale
+        if state == "connected" and stale and platform != "libtv":
+            reason = "账号状态已过时，请刷新后核对"
         if state == "personal_connected":
-            reason = "个人空间仅可由本人按官方权限使用。CLI 无可核验的单次报价，请本人前往官网核价制作。"
+            reason = "个人账号供他人使用须经 LibTV 书面同意。CLI 无可核验的单次报价，请本人前往官网核价制作。"
         return {"id":key, "label":f"账号 {profile.zfill(2)}", "platform":platform, "method":method,
                 "mode":"real", "configured":not pending, "state":state, "balance":balance,
                 "checked_at":checked, "balance_at":balance_at, "attempted_at":attempt,
-                "stale":bool(checked and (state == "disconnected" or time.time() - checked > STALE_AFTER)),
+                "stale":stale,
                 "capability":capability if state == "connected" or platform == "libtv" else "余额与报价待核验",
                 "generation":generation, "reason":"账号未授权，请先登录授权" if state == "unconnected" else
                 "官网登录已保留，请从安全入口查看可用空间" if state == "team_required" else
