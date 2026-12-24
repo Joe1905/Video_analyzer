@@ -383,7 +383,28 @@ class Workbench:
                 conn.execute("UPDATE projects SET title=?, brief=?, updated=? WHERE id=?", (title, brief, time.time(), key))
         return self.project_details(user, key)
 
+    @contextmanager
+    def script_operation(self, key):
+        with self.script_lock:
+            if key in self.script_projects:
+                raise WorkbenchError("此项目已有脚本请求在处理，请稍后查看版本", 409)
+            if not self.script_slots.acquire(blocking=False):
+                raise WorkbenchError("正在处理其他脚本，本次尚未提交模型，请稍后再试", 503)
+            self.script_projects.add(key)
+        try:
+            yield
+        finally:
+            with self.script_lock:
+                self.script_projects.remove(key)
+                self.script_slots.release()
+
     def revise(self, user, key, body, action):
+        if action == "rewrite" and body.get("mode") == "deepseek":
+            with self.script_operation(key):
+                return self.apply_revision(user, key, body, action)
+        return self.apply_revision(user, key, body, action)
+
+    def apply_revision(self, user, key, body, action):
         with self.db() as conn:
             project = self.project(conn, user, key)
             if type(body.get("base")) is not int or body["base"] != project["head"]:
@@ -536,20 +557,10 @@ class Workbench:
                 raise WorkbenchError("没有可复用的参考视频分析，且视频理解服务尚未开放", 503)
             if body.get("confirm_vision") is not True:
                 raise WorkbenchError("该视频无已有分析，请确认调用视频理解服务后再继续", 409)
-        with self.script_lock:
-            if key in self.script_projects:
-                raise WorkbenchError("此项目已有脚本请求在处理，请稍后查看版本", 409)
-            if not self.script_slots.acquire(blocking=False):
-                raise WorkbenchError("正在处理其他脚本，本次尚未提交模型，请稍后再试", 503)
-            self.script_projects.add(key)
-        try:
+        with self.script_operation(key):
             return self.run_happywan(user, project, source_hash, target, note, previous, inputs, settings, manifest,
                                     reference, cached, limit, original if target is None else "", old_shots if target is None else [],
                                     recover, fixes, review_token, ai_repair)
-        finally:
-            with self.script_lock:
-                self.script_projects.remove(key)
-                self.script_slots.release()
 
     def run_happywan(self, user, project, source_hash, target, note, previous, inputs, settings, manifest,
                      reference, cached, limit, original, old_shots, recover=False, fixes=None, review_token=None,
@@ -695,20 +706,19 @@ class Workbench:
                             if state == "received":
                                 conn.execute("INSERT OR REPLACE INTO happywan_failed VALUES (?, ?, ?, ?)", (*repair_key, raw))
         if fixes is not None:
-            if not saved or review_token != token(raw, "voice"):
+            manual = review_token == token(raw, "manual")
+            if not saved or (not manual and review_token != token(raw, "voice")):
                 raise WorkbenchError("待修订响应已改变，请重新打开恢复预览", 409)
-            baseline = happywan.parse_candidate(raw)
-            if target:
-                baseline = [*previous["parts"][:target - 1], *baseline, *previous["parts"][target:]]
-            try:
-                happywan.validate(baseline, settings, manifest, repair=True, target=target)
-            except happywan.VoiceConflict as conflict:
-                allowed = {(conflict.part, line) for line in conflict.lines}
-                if not isinstance(fixes, list) or any(not isinstance(fix, dict) or
-                        (fix.get("segment"), fix.get("line")) not in allowed for fix in fixes):
-                    raise WorkbenchError("请只修订当前显示的冲突台词", 409) from None
-            else:
-                raise WorkbenchError("当前响应没有待修订的语言冲突", 409)
+            if not manual:
+                try:
+                    validate_raw(raw)
+                except happywan.VoiceConflict as conflict:
+                    allowed = {(conflict.part, line) for line in conflict.lines}
+                    if not isinstance(fixes, list) or any(not isinstance(fix, dict) or
+                            (fix.get("segment"), fix.get("line")) not in allowed for fix in fixes):
+                        raise WorkbenchError("请只修订当前显示的冲突台词", 409) from None
+                else:
+                    raise WorkbenchError("当前响应没有待修订的语言冲突", 409)
             raw = happywan.correct_voices(raw, fixes, target)
             review_token = None
         try:
@@ -785,6 +795,10 @@ class Workbench:
                 if isinstance(exc, happywan.VoiceConflict):
                     review.update(rows=happywan.conflict_rows(raw, exc, target), token=token(raw, "voice"),
                                   ai_eligible=bool(happywan.correction_scope(raw, exc, target)))
+                if not review.get("rows"):
+                    manual_rows = happywan.manual_voice_rows(raw, target)
+                    if manual_rows:
+                        review.update(manual_rows=manual_rows, token=token(raw, "manual"))
                 raise happywan.DraftError(str(exc), raw, review) from None
             raise
         except Exception as exc:

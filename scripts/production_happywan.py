@@ -410,6 +410,27 @@ def conflict_rows(raw, conflict, target):
     return result
 
 
+def manual_voice_rows(raw, target):
+    try:
+        parts = parse_candidate(raw)
+    except DraftError:
+        return []
+    result = []
+    for index, part in enumerate(parts[:8], 1):
+        rows = part.get("timeline") if isinstance(part, dict) else None
+        if not isinstance(rows, list):
+            continue
+        for line, row in enumerate(rows[:75], 1):
+            voice = row.get("voice") if isinstance(row, dict) else None
+            if not isinstance(voice, dict):
+                continue
+            result.append({"segment":target or index, "line":line,
+                           "start":row.get("start", "?"), "end":row.get("end", "?"),
+                           **{field:voice.get(field) if isinstance(voice.get(field), str) else ""
+                              for field in ("kind", "speaker", "listener", "language", "text")}})
+    return result
+
+
 def correct_voices(raw, fixes, target):
     parts = parse_candidate(raw)
     if not isinstance(fixes, list) or not 1 <= len(fixes) <= 2:
@@ -424,8 +445,10 @@ def correct_voices(raw, fixes, target):
                 or (target is None and not 1 <= segment <= len(parts)) or (segment, line) in seen):
             raise WorkbenchError("台词修订超出当前响应范围")
         seen.add((segment, line))
-        rows = parts[0 if target is not None else segment - 1]["timeline"]
-        if line > len(rows) or not isinstance(rows[line - 1].get("voice"), dict):
+        part = parts[0 if target is not None else segment - 1]
+        rows = part.get("timeline") if isinstance(part, dict) else None
+        if (not isinstance(rows, list) or line > len(rows) or not isinstance(rows[line - 1], dict)
+                or not isinstance(rows[line - 1].get("voice"), dict)):
             raise WorkbenchError("该行没有可修订的台词")
         voice = rows[line - 1]["voice"]
         fields = {"language":24, "speaker":60, "listener":60, "text":800}

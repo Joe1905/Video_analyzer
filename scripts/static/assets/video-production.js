@@ -753,7 +753,7 @@
     $("happywan-ai-consent").checked = false;
     $("happywan-ai-apply").textContent = "运行 AI 局部纠错（最多额外 " + aiLeft + " 次）";
     $("happywan-recovery-preview").replaceChildren(...(review.preview || []).map(part => node("p", `${part.seconds} 秒 · ${part.goal}`)));
-    const rows = (review.rows || []).map(row => {
+    const makeRow = row => {
       const group = node("fieldset");
       const kind = {original:"原声", device:"设备译音", offscreen:"画外音", repeat:"跟读"}[row.kind] || "台词";
       group.append(node("legend", `第 ${row.segment} 段第 ${row.line} 行 · ${row.start}–${row.end} 秒 · ${kind}`));
@@ -770,11 +770,23 @@
         fields[name] = field;
       }
       return {row, group, fields};
-    });
-    $("happywan-recovery-rows").replaceChildren(...rows.map(item => item.group));
-    $("happywan-recovery-action").hidden = !review.preview && !rows.length;
+    };
+    const manualRows = review.manual_rows || [];
+    $("happywan-manual-label").hidden = !manualRows.length;
+    options($("happywan-manual-line"), [["", "请选择一行"], ...manualRows.map((row, index) =>
+      [String(index), `第 ${row.segment} 段第 ${row.line} 行 · ${row.speaker || "发声者待核对"} · ${row.start}–${row.end} 秒`])], "");
     $("happywan-recovery-action").textContent = review.preview ? "确认并另存新版本（不计费）" : "重新校验台词（不计费）";
-    happywanRetry = {...pending, review, rows};
+    happywanRetry = {...pending, review};
+    function showRows(values) {
+      const rows = values.map(makeRow);
+      $("happywan-recovery-rows").replaceChildren(...rows.map(item => item.group));
+      $("happywan-recovery-action").hidden = !review.preview && !rows.length;
+      happywanRetry.rows = rows;
+    }
+    $("happywan-manual-line").onchange = event => {
+      showRows(event.target.value === "" ? [] : [manualRows[Number(event.target.value)]]);
+    };
+    showRows(review.rows || []);
     if (!$("happywan-failure-dialog").open) openDialog("happywan-failure-dialog");
   }
   async function submitHappywan(input, done) {
@@ -849,6 +861,8 @@
     for (const id of ["happywan-failure-source", "happywan-failure-note", "happywan-recovery-preview", "happywan-recovery-rows", "happywan-ai-changes"]) {
       $(id).replaceChildren();
     }
+    $("happywan-manual-line").replaceChildren();
+    $("happywan-manual-line").onchange = null;
     happywanRetry = null;
   });
   function revisionInput() {

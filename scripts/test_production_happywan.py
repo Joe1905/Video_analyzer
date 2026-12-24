@@ -374,6 +374,12 @@ def accept_ai_and_projects(origin, store, alice, bob, video, calls):
     restored = call(path + "/unarchive", {"confirm":True})
     assert restored["assets"] == [video] and restored["versions"] == edited["versions"]
     call("/assets/" + video)
+    _, fallback_path, fallback_args = draft("无法定位占位")
+    fallback = call(fallback_path + "/happywan", fallback_args | {"ai_repair":consent}, 422)["happywan_review"]
+    assert fallback["manual_rows"][0]["line"] == 1 and fallback["ai"]["used"] == 0 and not fallback.get("ai_eligible")
+    preview = call(fallback_path + "/happywan", fallback_args | {"recover_only":True, "review_token":fallback["token"],
+                   "voice_fixes":[{"segment":1,"line":1,"text":"A"}]})["happywan_review"]
+    assert preview["preview"] and call(fallback_path)["head"] == 1
     print("PASS project CRUD, trash, active-job guard, and owner-only two-call AI correction with preview and deduplication")
 
 
@@ -449,6 +455,8 @@ def accept_browser(origin, video, evidence):
         page.locator("#happywan-topic").fill("浏览器配对占位")
         page.locator("#happywan-consent").check()
         page.locator("#happywan-ai").check()
+        if evidence:
+            page.locator("#project-panel").screenshot(path=evidence / "04-desktop-projects.png")
         page.locator("#happywan-submit").click()
         expect(recovery.locator("#happywan-failure-title")).to_have_text("核对恢复来源与内容")
         recovery.get_by_text("AI 纠错前后对照", exact=True).click()
@@ -532,6 +540,8 @@ def main():
                 parts[0]["timeline"][2]["voice"]["text"] = "out of scope"
             if "纠错断开占位" in prompt:
                 parts[0]["timeline"][2]["voice"]["text"] = "timeout cue"
+        elif "无法定位占位" in prompt:
+            parts[0]["timeline"][0]["voice"]["text"] = ""
         elif "只改占位描述" in prompt:
             revised = part(ending="接点占位", cut="transition")
             revised["goal"] = "已经修订的占位。"
