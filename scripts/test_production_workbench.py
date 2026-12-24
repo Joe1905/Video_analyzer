@@ -6,6 +6,7 @@ import os
 import uuid
 from pathlib import Path
 from tempfile import TemporaryDirectory
+from types import SimpleNamespace
 from unittest.mock import patch
 
 import requests
@@ -55,6 +56,8 @@ def accept_local_contracts(store):
         result = store.rewrite(source, [original], original, "改变画面", verified=True)
     assert result == {"id": original["id"], **rewrite}
     assert text_call.call_count == 1 and "改变画面" in text_call.call_args.kwargs["prompt"]
+    wrapped = SimpleNamespace(structured_content={"data": {"task_id": "task-example"}}, is_error=False)
+    assert platforms.libtv_result(wrapped, "submit") == {"remote": ["task-example"]}
     with TemporaryDirectory() as directory:
         home = Path(directory)
         for name in ("jimeng", "vidu"):

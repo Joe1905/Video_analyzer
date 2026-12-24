@@ -3,6 +3,7 @@
 import asyncio
 import json
 import math
+import os
 import re
 import subprocess
 from urllib.parse import urlsplit
@@ -222,45 +223,63 @@ def libtv_action(account, action, spec, remote, job, root):
     from libtv_accounts import BearerAuth, Client, MCP_URL, Tokens, httpx2, streamable_http_client
 
     async def invoke():
-        with (root / "grants" / (account["binding"] + ".json")).open(encoding="utf-8") as stream:
+        path = root / "grants" / (account["binding"] + ".json")
+        if path.is_symlink() or (os.name == "posix" and path.stat().st_mode & 0o077):
+            return {"state": "scope_limited", "detail": "生成授权文件权限无效"}
+        with path.open(encoding="utf-8") as stream:
             grant = Tokens.model_validate(json.load(stream))
-        if grant.expired or set(grant.scopes) == {"libtv:account:read"}:
+        if grant.expired or not set(grant.scopes) - {"libtv:account:read"}:
             return {"state": "expired" if grant.expired else "scope_limited"}
+        project = remote_id(account.get("project_id"))
         async with asyncio.timeout(30):
             async with httpx2.AsyncClient(timeout=20, trust_env=False, auth=BearerAuth(grant.access_token)) as http:
                 async with Client(streamable_http_client(MCP_URL, http_client=http), mode="legacy") as client:
-                    tools = {tool.name: tool.inputSchema for tool in (await client.list_tools()).tools}
+                    tools = {tool.name: tool.input_schema for tool in (await client.list_tools()).tools}
                     find = lambda name: tools.get(name, {}).get("properties", {})
                     if action == "status":
-                        return {"state": "connected" if {"generation_submit", "task_status"} <= tools.keys() else "scope_limited"}
+                        return {"state": "connected" if project and {"generation_submit", "task_status"} <= tools.keys()
+                                else "scope_limited"}
                     if action in {"quote", "submit"}:
+                        if action == "quote" and "request" not in find("generation_quote"):
+                            return {"credits": None}
                         model = account.get("model")
-                        if not isinstance(model, str) or not model:
+                        if not project or not isinstance(model, str) or not model:
                             raise PlatformError("missing_model_contract")
-                        request = {"model": model, "params": {"duration": spec["duration"],
-                                   "ratio": spec["ratio"], "resolution": spec["size"]}}
+                        definition = libtv_payload(await client.call_tool("get_model", {"model": model}))
+                        contract = definition.get("inputContract", {})
+                        schema = contract.get("parameterSchemas", {})
+                        names = account.get("model_params", {})
+                        if (not contract.get("model") or not isinstance(schema, dict)
+                                or any(names.get(key) not in schema for key in ("duration", "ratio", "size"))):
+                            raise PlatformError("missing_model_contract")
+                        request = {"model": contract["model"], "prompt": spec.get("prompt", ""),
+                                   "params": {names[key]: spec[key] for key in ("duration", "ratio", "size")}}
                         if action == "quote":
-                            if "request" not in find("generation_quote"):
-                                return {"credits": None}
-                            return libtv_result(await client.call_tool("generation_quote", {"request": request}), action)
-                        if not {"request", "idempotency_key"} <= find("generation_submit").keys():
+                            args = {"request": request, "project_id": project, "kind": "video"}
+                            args = {key: value for key, value in args.items() if key in find("generation_quote")}
+                            return libtv_result(await client.call_tool("generation_quote", args), action)
+                        if not {"request", "idempotency_key", "project_id", "kind"} <= find("generation_submit").keys():
                             raise PlatformError("missing_idempotency_contract")
-                        request["prompt"] = spec["prompt"]
                         return libtv_result(await client.call_tool("generation_submit", {
-                            "request": request, "idempotency_key": job,
+                            "request": request, "idempotency_key": job, "project_id": project, "kind": "video",
                         }), action)
                     field = "task_id" if remote else "idempotency_key"
                     if field not in find("task_status"):
-                        raise PlatformError("original_lookup_unavailable")
-                    return libtv_result(await client.call_tool("task_status", {field: remote[0] if remote else job}), action)
+                        return {"state": "unknown", "message": "平台没有提供原任务号，需核对平台任务记录"}
+                    args = {field: remote[0] if remote else job}
+                    if project and "project_id" in find("task_status"):
+                        args["project_id"] = project
+                    return libtv_result(await client.call_tool("task_status", args), action)
     try:
         return asyncio.run(invoke())
     except Exception:
         return {"error": "libtv_unavailable"}
 
 
-def libtv_result(result, action):
-    data = getattr(result, "structuredContent", None)
+def libtv_payload(result):
+    if getattr(result, "is_error", False):
+        return {}
+    data = getattr(result, "structured_content", None)
     if not data:
         for block in getattr(result, "content", []):
             if getattr(block, "type", "") == "text":
@@ -270,9 +289,16 @@ def libtv_result(result, action):
                     continue
                 break
     if not isinstance(data, dict):
-        return {"error": "invalid_response"}
+        return {}
     if isinstance(data.get("data"), dict):
         data = data["data"]
+    return data
+
+
+def libtv_result(result, action):
+    data = libtv_payload(result)
+    if not data:
+        return {"error": "invalid_response"}
     if action == "quote":
         return unpack("libtv", action, data)
     task = data.get("task") if isinstance(data.get("task"), dict) else data

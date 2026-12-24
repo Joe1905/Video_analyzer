@@ -35,7 +35,7 @@ docker-compose -p short-video-analyzer-dev -f docker-compose.yml -f docker-compo
 
 ## 平台边界
 
-- **LibTV** 的配置 `profile` 为 `1` 或 `2` 时仅核查既有账号池和刷新授权。生成需单独提供 `profile: "generation"`、授权范围适当的 MCP 凭据 `grants/<binding>.json`、该授权下经模型目录核对的 `model` 和批准的 `media_domains`。提交需要持久幂等键，超时按同一键回查。如果实际 MCP 工具契约未提供可核对的报价，工作台不放行付费提交。
+- **LibTV** 的配置 `profile` 为 `1` 或 `2` 时仅核查既有账号池和刷新授权。生成需要单独提供 `profile: "generation"`、授权范围适当且权限为 `0600` 的 MCP 凭据 `grants/<binding>.json`、批准的 `project_id`、模型 `model`、将 `duration`、`ratio` 和 `size` 映射到模型契约的 `model_params`，以及批准的 `media_domains`。提交附带持久幂等键，拿到任务号后按原任务号回查。当前只读连接可见的 MCP 工具没有报价接口，工作台会显示报价未知并阻止付费提交。
 - **即梦** 的 `profile` 为 `1` 或 `2`，分别使用已有的独立授权目录。报价缺失或高于确认价格时停止。正常提交保存 `thread_id` / `run_id`；续查调用 `query-result`。
 - **Vidu** 的 `profile` 为 `1`，使用宿主机 `~/.local/bin/vidu-cli`。当前适配 v0.2.48 的 `task cost/submit/get`，每次一个片段，正常计费档。已拿到任务号时用 `task get` 回查。
 - 即梦和 Vidu 如果在取得任务号前连接中断，需要运维根据原平台任务记录核对。工作台保留未知状态和原确认单，避免把恢复变成一次新的付费提交。
