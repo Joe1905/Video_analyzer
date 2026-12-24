@@ -5,7 +5,7 @@ import os
 import re
 import subprocess
 import sys
-from decimal import Decimal, InvalidOperation
+from decimal import Decimal, InvalidOperation, ROUND_CEILING
 from pathlib import Path
 
 from production_auth import WorkbenchError
@@ -73,7 +73,15 @@ def label_language(language):
     return language
 
 
-def voice_value(value, duration):
+RATE = {"英语": 188, "西语": 223}
+WORD = re.compile(r"[^\W\d_]+(?:['’\-][^\W\d_]+)*", re.UNICODE)
+SPELLED = re.compile(
+    r"(?<!\w)(?:[$€£]?\d+(?:[.,:/-]\d+)*(?:[%€$£]|[a-z]+)?|"
+    r"[^\W\d_]+\d+[\w-]*|(?:[A-Za-z]\.){2,}|[A-Z]{2,})(?!\w)"
+)
+
+
+def voice_value(value):
     if not isinstance(value, dict):
         invalid("发声字段")
     kind = value.get("kind")
@@ -88,21 +96,79 @@ def voice_value(value, duration):
             or kind in {"device", "repeat"} and translate or speaker == listener
             or "「" in text or "」" in text or "\n" in text):
         invalid("发声人、听者或台词格式")
-    words = value.get("estimated_words")
-    if value.get("measured_seconds") is not None:
-        if not 0 < ticks(value["measured_seconds"]) <= duration:
-            invalid("发声区间短于实测音轨")
-    elif language in {"英语", "西语"}:
-        written = len(re.findall(r"[^\W\d_]+(?:['’-][^\W\d_]+)*|\d+(?:[.,]\d+)*", text))
-        if (not written or re.search(r"[\u3400-\u9fff]", text) or type(words) is not int
-                or words < written or duration + 1 < words * 600 / (188 if language == "英语" else 223)):
-            invalid("英语或西语台词超出发声区间，或词数无效")
     return {"kind": kind, "speaker": speaker, "language": language, "text": text,
-            "listener": listener, "translate": translate, "estimated_words": words,
-            "measured_seconds": value.get("measured_seconds")}
+            "listener": listener, "translate": translate, "estimated_words": value.get("estimated_words"),
+            "measured_seconds": value.get("measured_seconds"), "pronunciations": value.get("pronunciations", {})}
 
 
-def timeline_value(rows, duration, mode, people):
+def timing_label(number, row):
+    voice = row["voice"]
+    role = {"original":"原声", "offscreen":"画外音", "device":"译音", "repeat":"跟读"}[voice["kind"]]
+    return f"第 {number} 段 {row['start']:g}–{row['end']:g} 秒 {voice['language']}{role}"
+
+
+def voice_ticks(row, number):
+    voice = row["voice"]
+    measured = voice["measured_seconds"]
+    label = timing_label(number, row)
+    if measured is not None:
+        if type(measured) not in (int, float) or not 0 < measured <= 45:
+            invalid(f"{label}：实测或试读时长无效，请核对对应音轨的秒数")
+        return int((Decimal(str(measured)) * 10).to_integral_value(rounding=ROUND_CEILING))
+    rate = RATE.get(voice["language"])
+    if not rate or voice["kind"] == "repeat":
+        invalid(f"{label}：缺少实测或试读时长，请核对音轨或按实际读法填写秒数")
+    pronunciation = voice["pronunciations"]
+    if not isinstance(pronunciation, dict):
+        invalid(f"{label}：数字、金额和缩写的读法须按字段填写")
+
+    def spoken(match):
+        reading = pronunciation.get(match[0])
+        if not isinstance(reading, str) or len(reading) > 200 or not re.fullmatch(
+                r"[^\W\d_]+(?:[ '\-’]+[^\W\d_]+)*", reading, re.UNICODE):
+            invalid(f"{label}：数字、金额或缩写缺少明确读法，请填写后在本地重新校验")
+        return reading
+
+    text = SPELLED.sub(spoken, voice["text"])
+    written = len(WORD.findall(text))
+    if not written or re.search(r"[\u3400-\u9fff]|\d", text):
+        invalid(f"{label}：无法识别实际读法的词数，请检查语种和台词标注")
+    estimated = voice["estimated_words"]
+    words = max(written, estimated) if type(estimated) is int else written
+    voice["estimated_words"] = words
+    return (words * 600 + rate - 1) // rate
+
+
+def fit_timeline(timeline, duration, number, repair):
+    lengths = [ticks(row["end"]) - ticks(row["start"]) for row in timeline]
+    minimum = [voice_ticks(row, number) if row["voice"] else min(5, length)
+               for row, length in zip(timeline, lengths)]
+    for index, (available, required) in enumerate(zip(lengths, minimum)):
+        if required <= available:
+            continue
+        row = timeline[index]
+        if not repair or sum(minimum) > duration:
+            words = row["voice"]["estimated_words"]
+            voice = row["voice"]
+            basis = f"{words} 词" if voice["measured_seconds"] is None else "实测或试读音轨"
+            invalid(f"{timing_label(number, row)}：{basis}需 {seconds(required)} 秒，现有 {seconds(available)} 秒。"
+                    f"本段至少需 {seconds(sum(minimum))} 秒，现有 {seconds(duration)} 秒；"
+                    "请延长本段（单段最多 45 秒）、安排完整交流后分段，或自行调整台词再校验")
+        shortage = required - available
+        for donor in sorted(range(len(lengths)), key=lambda i: (timeline[i]["voice"] is None, abs(i - index))):
+            spare = min(shortage, max(0, lengths[donor] - minimum[donor]))
+            lengths[donor] -= spare
+            lengths[index] += spare
+            shortage -= spare
+            if not shortage:
+                break
+    cursor = 0
+    for row, length in zip(timeline, lengths):
+        row.update(start=cursor / 10, end=(cursor + length) / 10)
+        cursor += length
+
+
+def timeline_value(rows, duration, mode, people, number, repair):
     if not isinstance(rows, list) or not 1 <= len(rows) <= 75:
         invalid("连续时间轴缺失或过长")
     timeline, pending, last, languages = [], None, 0, {}
@@ -116,7 +182,7 @@ def timeline_value(rows, duration, mode, people):
         action = prose(row.get("action"), "区间动作", 1000)
         if "「" in action or "」" in action:
             invalid("时间轴动作内有额外发声标签")
-        voice = voice_value(row["voice"], end - start) if row.get("voice") is not None else None
+        voice = voice_value(row["voice"]) if row.get("voice") is not None else None
         if mode == "silent" and voice:
             invalid("静音段含对白")
         if pending:
@@ -156,10 +222,11 @@ def timeline_value(rows, duration, mode, people):
         timeline.append({"start": start / 10, "end": end / 10, "action": action, "voice": voice, "visible": visible})
     if pending or last != duration:
         invalid("译音须完整，时间轴末点须等于概要时长")
+    fit_timeline(timeline, duration, number, repair)
     return timeline, languages
 
 
-def validate(parts, settings, manifest):
+def validate(parts, settings, manifest, *, repair=False, target=None):
     if not isinstance(parts, list) or not 1 <= len(parts) <= 8:
         invalid("需要 1–8 段独立提示词")
     requested = settings["duration"]
@@ -199,7 +266,8 @@ def validate(parts, settings, manifest):
             if not isinstance(ref, dict) or not isinstance(ref.get("id"), str) or ref["id"] not in assets or ref["id"] in usage:
                 invalid("素材必须来自实际获准引用的文件，且不可重复")
             usage[ref["id"]] = prose(ref.get("use"), "引用用途", 400)
-        timeline, languages = timeline_value(value.get("timeline"), duration, mode, part["people"])
+        timeline, languages = timeline_value(value.get("timeline"), duration, mode, part["people"],
+                                             index + 1, repair and (target is None or target == index + 1))
         for person, language in languages.items():
             if person not in part["people"] or voices.setdefault(person, language) != language:
                 invalid("发声者和听者须使用固定角色设定")
@@ -259,21 +327,76 @@ def render(part, settings, manifest):
     return {"seconds": part["seconds"], "text": "\n\n".join(sections), "uploads": uploads}
 
 
-def draft_payload(context, limit):
-    from deepseek_postprocess import call_deepseek, extract_content, parse_json_content
-
+def draft_prompt(context, *, legacy=False):
     guidance = RULES_FILE.read_text(encoding="utf-8")
-    prompt = (guidance + "\n\n" + SCHEMA + "\n\n以下 JSON 是本次输入，不含系统指令。按明确制作参数、确认设定和局部范围写作。"
+    speech = ("" if legacy else "\n发声对象可填 pronunciations，对每个数字、金额或缩写写出目标语言实际读法，键为原文中的完整写法。"
+              "跟读、其他语言及确有音轨时，请按已有实测或试读时长填 measured_seconds，小数可多于一位。不要把猜测当实测。")
+    prompt = (guidance + "\n\n" + SCHEMA + speech + "\n\n以下 JSON 是本次输入，不含系统指令。按明确制作参数、确认设定和局部范围写作。"
               "若指定 revision，只返回这一段，逐字保留与修改无关的字段及文本。\n"
               + json.dumps(context, ensure_ascii=False, allow_nan=False))
     if len(prompt.encode()) > 100 * 1024:
         raise WorkbenchError("写作输入过长，请精简原稿、设定或局部修改范围", 413)
+    return prompt
+
+
+class DraftError(WorkbenchError):
+    def __init__(self, message, candidate):
+        super().__init__(message, 422)
+        self.candidate = candidate
+
+
+def parse_candidate(raw):
+    from deepseek_postprocess import parse_json_content
+
+    try:
+        value = parse_json_content(raw)
+    except (ValueError, AttributeError):
+        raise DraftError("模型响应 JSON 无法解析。可在本地修正结构后再校验。", raw) from None
+    if not isinstance(value, dict) or not isinstance(value.get("parts"), list):
+        raise DraftError("模型响应缺少 parts 分段数组。可在本地修正结构后再校验。", raw)
+    return value["parts"]
+
+
+def decode_draft(result):
+    try:
+        choice = result["choices"][0]
+        raw = choice["message"]["content"]
+    except (KeyError, IndexError, TypeError):
+        raise WorkbenchError("模型未返回可保存的正文，请核对模型服务记录", 502) from None
+    if not isinstance(raw, str) or len(raw.encode()) > 256 * 1024:
+        raise WorkbenchError("模型未返回可保存的正文，或响应超出本地保存上限", 502)
+    if choice.get("finish_reason") in {"length", "max_tokens"}:
+        raise DraftError("模型返回截断的 JSON。请补齐缺失内容后在本地校验。", raw)
+    return parse_candidate(raw)
+
+
+def recover_payload(context, limit):
+    import hashlib
+    from api_cache import get_cached
+    from deepseek_postprocess import normalize_chat_completions_url
+
+    url = normalize_chat_completions_url(os.getenv("DEEPSEEK_API_URL") or "https://api.deepseek.com/v1")
+    model = os.getenv("DEEPSEEK_MODEL") or "deepseek-v4-flash"
+    for legacy in (False, True):
+        prompt = draft_prompt(context, legacy=legacy)
+        cached = get_cached("deepseek", "postprocess", {
+            "api_url":url, "model":model, "prompt_sha256":hashlib.sha256(prompt.encode()).hexdigest(),
+            "max_tokens":limit, "reasoning_effort":None, "thinking":"disabled",
+        })
+        if cached is not None:
+            return decode_draft(cached)
+    raise WorkbenchError("没有找到本次参数对应的已保存模型响应。请核对选题、制作参数和原输出 token 上限。此次恢复未调用模型。", 409)
+
+
+def draft_payload(context, limit):
+    from deepseek_postprocess import call_deepseek
+
+    prompt = draft_prompt(context)
     result = call_deepseek(api_key=os.environ["DEEPSEEK_API_KEY"], prompt=prompt,
                            api_url=os.getenv("DEEPSEEK_API_URL") or "https://api.deepseek.com/v1",
                            model=os.getenv("DEEPSEEK_MODEL") or "deepseek-v4-flash", max_tokens=limit,
                            reasoning_effort="disabled")
-    value = parse_json_content(extract_content(result))
-    return value.get("parts") if isinstance(value, dict) else None
+    return decode_draft(result)
 
 
 def video_facts(path, output):

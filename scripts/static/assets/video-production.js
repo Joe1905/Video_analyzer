@@ -84,6 +84,7 @@
     if (!response.ok) {
       const error = new Error(value.error || "请求失败");
       error.status = response.status;
+      error.happywanCandidate = value.happywan_candidate;
       throw error;
     }
     return value;
@@ -612,28 +613,67 @@
     $("happywan-vision").checked = false;
     drawHappywanAvailability();
   };
-  onForm("happywan-form", async () => {
+  function happywanInput() {
     if (dirty) throw new Error("请先保存已编辑的旧版分镜");
     const duration = $("happywan-duration").value;
     const lengths = $("happywan-lengths").value.trim();
-    await changeProject("happywan", {source_hash:project.source_hash, input_mode:$("happywan-mode").value,
+    return {source_hash:project.source_hash, input_mode:$("happywan-mode").value,
       topic:$("happywan-topic").value, use_source:$("happywan-source").checked, reference:$("happywan-video").value,
       ratio:$("happywan-ratio").value, duration:duration ? Number(duration) : null, refs:happywanRefs,
       segment_durations:lengths ? lengths.split(/[、,，\s]+/).map(Number) : [],
       camera:$("happywan-camera").value.trim() || "写实手机拍摄", sound_mode:$("happywan-sound").value,
       confirmed:$("happywan-settings").value, output_tokens:Number($("happywan-budget").value),
-      confirm:$("happywan-consent").checked, confirm_vision:$("happywan-vision").checked});
+      confirm:$("happywan-consent").checked, confirm_vision:$("happywan-vision").checked};
+  }
+  let happywanRetry;
+  async function submitHappywan(input, done) {
+    const workspace = app;
+    const key = project.id;
+    const body = {base:project.head, ...input};
+    try {
+      const detail = await api("/projects/" + key + "/happywan", body);
+      if (app !== workspace || project?.id !== key) return;
+      $("happywan-failure-dialog").close();
+      $("happywan-failure-content").value = "";
+      happywanRetry = null;
+      showProject(detail);
+      await done();
+    } catch (error) {
+      if (typeof error.happywanCandidate !== "string" || app !== workspace || project?.id !== key) throw error;
+      $("happywan-revision-dialog").close();
+      $("happywan-failure-note").textContent = error.message;
+      $("happywan-failure-content").value = error.happywanCandidate;
+      happywanRetry = {workspace, key, body, done};
+      if (!$("happywan-failure-dialog").open) openDialog("happywan-failure-dialog");
+    }
+  }
+  async function afterHappywan() {
     $("happywan-consent").checked = $("happywan-vision").checked = false;
     await refreshAssets();
     message("提示词已保存为新版本");
+  }
+  onForm("happywan-form", () => submitHappywan(happywanInput(), afterHappywan));
+  $("happywan-recover").onclick = () => run(() => submitHappywan({...happywanInput(), recover_only:true}, afterHappywan), $("happywan-recover"));
+  onForm("happywan-failure-form", async () => {
+    const pending = happywanRetry;
+    if (!pending || pending.workspace !== app || pending.key !== project?.id || pending.body.base !== project.head) return;
+    await submitHappywan({...pending.body, recover_only:true, candidate:$("happywan-failure-content").value}, pending.done);
   });
-  onForm("happywan-revision-form", async () => {
-    await changeProject("happywan", {source_hash:project.source_hash, segment:happywanTarget,
+  $("happywan-failure-dialog").addEventListener("close", () => {
+    $("happywan-failure-content").value = "";
+    happywanRetry = null;
+  });
+  function revisionInput() {
+    return {source_hash:project.source_hash, segment:happywanTarget,
       instruction:$("happywan-revision-note").value, output_tokens:Number($("happywan-revision-budget").value),
-      confirm:$("happywan-revision-consent").checked});
+      confirm:$("happywan-revision-consent").checked};
+  }
+  function afterRevision() {
     $("happywan-revision-dialog").close();
     message("所选分段已修订并保存");
-  });
+  }
+  onForm("happywan-revision-form", () => submitHappywan(revisionInput(), afterRevision));
+  $("happywan-revision-recover").onclick = () => run(() => submitHappywan({...revisionInput(), recover_only:true}, afterRevision), $("happywan-revision-recover"));
   async function refreshAssets() {
     const workspace = app;
     const next = await api("/assets");

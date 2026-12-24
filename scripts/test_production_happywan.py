@@ -78,7 +78,25 @@ def validate_contract():
     reject([part(cut="transition"), part()], duration=60, sound_mode="silent")
     reject([part(30, ending="接点", cut="transition"), part(30, opening="接点")], duration=60,
            segment_durations=[20, 40], sound_mode="silent")
-    print("PASS HappyWan section order, pairing, language direction, pacing, placement, actual references and joins")
+    tight = duplex()
+    tight["timeline"][0]["voice"].update(text="Uno dos tres cuatro cinco seis siete ocho", estimated_words=7)
+    tight["timeline"][1]["voice"].update(text="Pay $12 to the US team", estimated_words=1,
+        pronunciations={"$12":"twelve dollars", "US":"U S"})
+    repaired = happywan.validate([tight], settings, [], repair=True)[0]["timeline"]
+    assert repaired[0]["end"] == 2.2 and repaired[1]["end"] == 4.8 and repaired[-1]["end"] == 30
+    assert [row["voice"]["text"] for row in repaired[:2]] == [row["voice"]["text"] for row in tight["timeline"][:2]]
+    assert [row["voice"]["estimated_words"] for row in repaired[:2]] == [8, 8]
+    reject([tight])
+    audio = duplex()
+    audio["timeline"][0]["voice"].update(measured_seconds=1.001)
+    assert happywan.validate([audio], settings, [], repair=True)[0]["timeline"][0]["end"] == 1.1
+    tight["timeline"][1]["voice"]["pronunciations"] = {}
+    try:
+        happywan.validate([tight], settings, [], repair=True)
+        raise AssertionError("unknown spoken expansion accepted")
+    except auth.WorkbenchError as error:
+        assert "第 1 段" in str(error) and "英语译音" in str(error) and "缺少明确读法" in str(error)
+    print("PASS HappyWan timing, local retiming, numeric pronunciation, measurement rounding and ordered independent voices")
 
 
 def accept_analysis_adapter():
@@ -190,6 +208,28 @@ def accept_api(origin, alice, bob, video, blocked, calls):
     assert remade["versions"][1]["shots"] == [legacy] and remade["source"] == "原稿占位"
     restored = call(path + "/restore", {"base": 6, "number": 5})
     assert restored["versions"][0]["shots"] == [legacy]
+    recovery = call("/projects", {"title":"恢复验收", "source":"原稿保持"})
+    recovery_path = "/projects/" + recovery["id"] + "/happywan"
+    original = {"base":1, "source_hash":recovery["source_hash"], "confirm":True, "output_tokens":4096,
+                "input_mode":"topic", "topic":"缺失占位", "sound_mode":"paired"}
+    failed = call(recovery_path, original, 422)
+    assert json.loads(failed["happywan_candidate"]) == {"parts":[]}
+    before = len(calls)
+    recovery_only = original | {"recover_only":True, "confirm":False}
+    assert call(recovery_path, recovery_only, 422)["happywan_candidate"] == failed["happywan_candidate"]
+    call(recovery_path, recovery_only, 404, bob)
+    recovered = call(recovery_path, recovery_only | {"candidate":json.dumps({"parts":[duplex()]}, ensure_ascii=False)})
+    assert len(calls) == before and recovered["head"] == 2 and recovered["source"] == "原稿保持"
+    assert recovered["versions"][1]["shots"] == []
+
+    legacy_recovery = call("/projects", {"title":"缓存恢复验收"})
+    legacy_path = "/projects/" + legacy_recovery["id"] + "/happywan"
+    legacy_args = original | {"source_hash":legacy_recovery["source_hash"], "topic":"超时占位"}
+    call(legacy_path, legacy_args, 504)
+    before = len(calls)
+    with patch("api_cache.get_cached", side_effect=[None, {"choices":[{"message":{"content":pack({"parts":[duplex()]})}}]}]) as cache:
+        result = call(legacy_path, legacy_args | {"recover_only":True, "confirm":False})
+    assert cache.call_count == 2 and result["head"] == 2 and len(calls) == before
     print("PASS reference API, authorized analysis cache reuse, local revision, 404/409/422/504 and legacy restore")
 
 

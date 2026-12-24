@@ -73,6 +73,8 @@ CREATE TABLE IF NOT EXISTS plans(id TEXT PRIMARY KEY, tenant TEXT, owner TEXT, s
 CREATE TABLE IF NOT EXISTS rewrite_attempts(project TEXT, base INTEGER, shot TEXT, instruction TEXT, state TEXT,
                                             PRIMARY KEY(project, base, shot, instruction));
 CREATE TABLE IF NOT EXISTS happywan_analysis(asset TEXT PRIMARY KEY, blob TEXT, facts TEXT NOT NULL);
+CREATE TABLE IF NOT EXISTS happywan_failed(project TEXT, base INTEGER, fingerprint TEXT, candidate TEXT NOT NULL,
+    PRIMARY KEY(project, base, fingerprint));
 CREATE TABLE IF NOT EXISTS jobs(id TEXT PRIMARY KEY, tenant TEXT, owner TEXT, project TEXT, spec TEXT,
                                 fingerprint TEXT, items TEXT, created REAL);
 CREATE UNIQUE INDEX IF NOT EXISTS job_dedup ON jobs(tenant, owner, fingerprint);
@@ -442,13 +444,19 @@ class Workbench:
             cached = (conn.execute("SELECT facts FROM happywan_analysis WHERE asset=? AND blob=?",
                                    (reference["id"], reference["blob"])).fetchone() if reference else None)
         limit = body.get("output_tokens")
-        if not self.text_allowed(user, config):
+        recover = body.get("recover_only") is True
+        replacement = body.get("candidate")
+        if replacement is not None and (not recover or not isinstance(replacement, str) or len(replacement.encode()) > 256 * 1024):
+            raise WorkbenchError("本地修订内容格式无效或超出大小限制")
+        if not recover and not self.text_allowed(user, config):
             raise WorkbenchError("当前工作区未启用文本制作", 403)
-        if body.get("confirm") is not True or type(limit) is not int or not 1024 <= limit <= 12288:
+        if (not recover and body.get("confirm") is not True) or type(limit) is not int or not 1024 <= limit <= 12288:
             raise WorkbenchError("请确认一次文本请求与 1024 至 12288 个输出 token 的预算")
-        if not os.getenv("DEEPSEEK_API_KEY"):
+        if not recover and not os.getenv("DEEPSEEK_API_KEY"):
             raise WorkbenchError("文本服务尚未配置", 503)
         if reference and not cached:
+            if recover:
+                raise WorkbenchError("没有本次请求对应的参考视频分析，无法定位模型响应。此次恢复未调用模型。", 409)
             if not os.getenv("VISION_API_KEY"):
                 raise WorkbenchError("没有可复用的参考视频分析，且视频理解服务尚未开放", 503)
             if body.get("confirm_vision") is not True:
@@ -461,14 +469,15 @@ class Workbench:
             self.script_projects.add(key)
         try:
             return self.run_happywan(user, project, source_hash, target, note, previous, inputs, settings, manifest,
-                                    reference, cached, limit, original if target is None else "", old_shots if target is None else [])
+                                    reference, cached, limit, original if target is None else "", old_shots if target is None else [],
+                                    recover, replacement)
         finally:
             with self.script_lock:
                 self.script_projects.remove(key)
                 self.script_slots.release()
 
     def run_happywan(self, user, project, source_hash, target, note, previous, inputs, settings, manifest,
-                     reference, cached, limit, original, old_shots):
+                     reference, cached, limit, original, old_shots, recover=False, replacement=None):
         key, base = project["id"], project["head"]
         attempt = (key, base, "happywan", auth.digest(pack([source_hash, target, note, inputs, settings, manifest, reference])))
 
@@ -482,7 +491,7 @@ class Workbench:
             if not session:
                 raise WorkbenchError("工作区会话已结束，请重新登录", 401)
             config = self.config()
-            if not self.text_allowed({**user, "verified": bool(session["verified"])}, config):
+            if not recover and not self.text_allowed({**user, "verified": bool(session["verified"])}, config):
                 raise WorkbenchError("文本制作授权已结束", 403)
             for item in [*manifest, *([reference] if reference else [])]:
                 row = self.asset(conn, user, item["id"], "use", config)
@@ -492,8 +501,19 @@ class Workbench:
         with self.db() as conn:
             conn.execute("BEGIN IMMEDIATE")
             check(conn)
-            if not conn.execute("INSERT OR IGNORE INTO rewrite_attempts VALUES (?, ?, ?, ?, 'started')", attempt).rowcount:
-                raise WorkbenchError("同一输入已有调用记录，请核对版本或模型账单", 409)
+            recorded = conn.execute("SELECT 1 FROM rewrite_attempts WHERE project=? AND base=? AND shot=? AND instruction=?",
+                                    attempt).fetchone()
+            saved = conn.execute("SELECT candidate FROM happywan_failed WHERE project=? AND base=? AND fingerprint=?",
+                                 (key, base, attempt[-1])).fetchone()
+            if recover and not recorded:
+                raise WorkbenchError("没有这组参数的历史调用记录。请恢复原请求参数。此次恢复未调用模型。", 409)
+            if not recover:
+                if recorded:
+                    raise WorkbenchError("同一输入已有调用记录，请点「恢复上次响应」；工作台未再次请求模型。", 409)
+                conn.execute("INSERT INTO rewrite_attempts VALUES (?, ?, ?, ?, 'started')", attempt)
+        raw = replacement if replacement is not None else saved["candidate"] if saved else None
+        if replacement is not None and not saved:
+            raise WorkbenchError("请先恢复已保留的响应，再提交本地修订", 409)
         try:
             facts = json.loads(cached["facts"]) if cached else None
             if reference and facts is None:
@@ -519,12 +539,16 @@ class Workbench:
                 context["revision"] = {"part": target, "instruction": note, "current": current[target - 1],
                                        "previous_ending": current[target - 2]["ending"] if target > 1 else None,
                                        "next_opening": current[target]["opening"] if target < len(current) else None}
-            candidate = happywan.draft_payload(context, limit)
+            if raw is not None:
+                candidate = happywan.parse_candidate(raw)
+            else:
+                candidate = happywan.recover_payload(context, limit) if recover else happywan.draft_payload(context, limit)
+                raw = json.dumps({"parts":candidate}, ensure_ascii=False, indent=2)
             if target is not None:
                 if not isinstance(candidate, list) or len(candidate) != 1:
                     happywan.invalid("局部修订只能返回选中的一段")
                 candidate = [*current[:target - 1], *candidate, *current[target:]]
-            parts = happywan.validate(candidate, settings, manifest)
+            parts = happywan.validate(candidate, settings, manifest, repair=True, target=target)
             with self.db() as conn:
                 conn.execute("BEGIN IMMEDIATE")
                 check(conn)
@@ -533,9 +557,20 @@ class Workbench:
                 conn.execute("INSERT INTO revisions VALUES (?, ?, ?, ?, ?, ?)", (key, base + 1, pack(script), reason, time.time(), source_hash))
                 conn.execute("UPDATE projects SET head=?, updated=? WHERE id=?", (base + 1, time.time(), key))
                 conn.execute("UPDATE rewrite_attempts SET state='received' WHERE project=? AND base=? AND shot=? AND instruction=?", attempt)
+                conn.execute("DELETE FROM happywan_failed WHERE project=? AND base=? AND fingerprint=?", (key, base, attempt[-1]))
         except (TimeoutError, subprocess.TimeoutExpired) as exc:
             raise WorkbenchError("模型请求超时，可能已计费。同一输入已保留调用记录", 504) from exc
-        except WorkbenchError:
+        except WorkbenchError as exc:
+            if isinstance(exc, happywan.DraftError):
+                raw = exc.candidate
+            if exc.status == 422 and isinstance(raw, str) and len(raw.encode()) <= 256 * 1024:
+                with self.db() as conn:
+                    conn.execute("BEGIN IMMEDIATE")
+                    check(conn)
+                    conn.execute("INSERT OR REPLACE INTO happywan_failed VALUES (?, ?, ?, ?)",
+                                 (key, base, attempt[-1], raw))
+                    conn.execute("UPDATE rewrite_attempts SET state='invalid' WHERE project=? AND base=? AND shot=? AND instruction=?", attempt)
+                raise happywan.DraftError(str(exc), raw) from None
             raise
         except Exception as exc:
             from requests import Timeout
@@ -1529,7 +1564,10 @@ def handle(handler, parsed, workbench, serve_file, render, directory):
             raise WorkbenchError("请求方法无效", 405)
         respond(handler, 200, result)
     except WorkbenchError as exc:
-        respond(handler, exc.status, {"error": str(exc)})
+        payload = {"error":str(exc)}
+        if isinstance(exc, happywan.DraftError):
+            payload["happywan_candidate"] = exc.candidate
+        respond(handler, exc.status, payload)
     except platforms.PlatformError as exc:
         respond(handler, 400, {"error": str(exc)})
     except (FileNotFoundError, IsADirectoryError):
