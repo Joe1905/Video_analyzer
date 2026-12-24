@@ -18,6 +18,9 @@ from production_auth import API, PAGE, SESSION, STATE, WorkbenchError
 import production_auth as auth
 import production_happywan as happywan
 import production_vidu_studio as vidu_studio
+import production_libtv_browser as libtv_browser
+import observation_proxy
+from libtv_accounts import _operator
 import production_platforms as platforms
 from production_account_status import PlatformStatus
 
@@ -170,6 +173,7 @@ class Workbench:
         self.asset_lock = threading.RLock()
         self.thumbnail_lock = threading.Lock()
         self.worker_slots = threading.BoundedSemaphore(2)
+        self.libtv_browser = libtv_browser.LoginBrowser()
         self.script_slots = threading.BoundedSemaphore(2)
         self.script_lock = threading.Lock()
         self.script_projects = set()
@@ -865,6 +869,20 @@ class Workbench:
     def provider(self, account, action, *args, **kwargs):
         return platforms.call(self.root, self.pool, account, action, *args, **kwargs)
 
+    def libtv_login(self, user, slot, config):
+        account = self.account(user, f"real-libtv-{slot}", config)
+        owner, key = user["context"], uid()
+
+        def command(action):
+            return self.provider(account, action, job=key)
+
+        def session_active():
+            with self.db() as conn:
+                return conn.execute("SELECT 1 FROM sessions WHERE token=? AND expires>?", (owner, time.time())).fetchone() is not None
+
+        return self.libtv_browser.start(owner, key, lambda: command("login_begin"), lambda: command("login_state"),
+                                        lambda: command("login_cancel"), session_active)
+
     def bootstrap(self, user, config):
         accounts = self.accounts(user, config)
         return {"name": user["name"], "projects": self.projects(user), "platforms": platforms.CONTRACTS,
@@ -1325,6 +1343,33 @@ def handle(handler, parsed, workbench, serve_file, render, directory):
             return True
         user = auth.authenticate(workbench.db, handler)
         user["team_live"] = lan
+        if (window := re.fullmatch(r"/libtv-window/([a-f0-9]{32})/(.+)", path)):
+            if not lan or not _operator(handler):
+                raise WorkbenchError("独立登录窗口仅经授权 SSH 转发可用", 403)
+            browser = workbench.libtv_browser
+            scope = user["context"]
+            key, resource = window[1], window[2]
+            origin = handler.headers.get("Origin")
+            if method == "POST" or handler.headers.get("Upgrade", "").lower() == "websocket":
+                if origin != libtv_browser.ORIGIN:
+                    raise WorkbenchError("登录窗口来源无效", 403)
+            if method == "GET" and resource == "status":
+                respond(handler, 200, {"state":browser.status(scope, key)})
+                return True
+            record = browser.authorized(scope, key)
+            if not record:
+                raise WorkbenchError("该登录窗口已结束或不属于当前会话", 404)
+            if method == "POST" and resource == "cancel":
+                browser.cancel(scope, key)
+                respond(handler, 200, {"ok":True})
+                return True
+            if method == "GET" and resource == "view":
+                respond(handler, 200, libtv_browser.viewer(record), html=True)
+                return True
+            if method != "GET":
+                raise WorkbenchError("无法打开登录窗口", 405)
+            return observation_proxy.forward(handler, libtv_browser.VIEW_PORT, resource, parsed.query,
+                                             active=lambda: browser.authorized(scope, key) is not None)
         if method == "POST":
             auth.ensure_origin(handler, config.get("oauth"), lan=not user["verified"])
             if not user["verified"] and handler.headers.get("X-Workbench-Context") != user["context"]:
@@ -1384,8 +1429,11 @@ def handle(handler, parsed, workbench, serve_file, render, directory):
                 elif (route := re.fullmatch(r"/libtv-production/([12])/authorize", path)):
                     if not lan:
                         raise WorkbenchError("请从开发版内网工作台进入", 403)
-                    result = {"official_url":platforms.OFFICIAL_WEB["libtv"],
-                              "detail":"LibTV CLI 网页登录需要与 CLI 同一台服务器上的隔离浏览器。当前共享远程浏览器和未加密的入口不能接收登录信息。"}
+                    if _operator(handler):
+                        result = {"window":workbench.libtv_login(user, route[1], config)}
+                    else:
+                        result = {"secure_entry":libtv_browser.ORIGIN + PAGE + "#libtv-accounts",
+                                  "detail":"首次本人登录请从自己电脑的已授权 SSH 转发入口打开隔离浏览器。请在 LibTV 官网填写手机号或团队邮箱。另一台电脑需要在那台电脑建立转发，团队使用平时仍在当前内网入口。"}
                 elif project and project[2] in {"save", "rewrite", "restore"}:
                     result = workbench.revise(user, project[1], body, project[2])
                 elif project and project[2] in {"source", "source-preview", "source-apply"}:

@@ -910,12 +910,13 @@
   }
   async function beginLibtv(slot) {
     const result = await api("/libtv-production/" + slot + "/authorize", {});
-    if (result.url) {
-      location.assign(result.url);
-      return;
-    }
-    $("libtv-authorization-note").textContent = result.detail;
-    $("libtv-authorization-link").href = result.official_url;
+    $("libtv-authorization-note").textContent = result.detail || "这个窗口仅供当前授权会话使用。请本人在 LibTV 官网页面完成手机号或团队邮箱登录。";
+    const guide = $("libtv-authorization-forward");
+    guide.hidden = Boolean(result.window);
+    guide.textContent = result.window ? "" : "ssh -N -o ExitOnForwardFailure=yes -L 127.0.0.1:44003:127.0.0.1:4003 openclaw@192.168.1.254";
+    const link = $("libtv-authorization-link");
+    link.href = result.window || result.secure_entry;
+    link.textContent = result.window ? "打开独立登录窗口" : "打开本机安全入口";
     openDialog("libtv-authorization-dialog");
   }
   function drawRefs() {

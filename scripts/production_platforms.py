@@ -415,7 +415,7 @@ def call(root, pool, account, action, spec=None, refs=(), remote=(), job="", ref
         return query_host(root.parent / SOCKET_FILE, {"workbench":True, "platform":platform,
                           "profile":account["profile"], "action":action, "spec":spec, "refs":refs,
                           "remote":remote, "job":job, "canvas":account.get("project_id"),
-                          "watermark":account.get("watermark")})
+                          "watermark":account.get("watermark"), "team_id":account.get("team_id")})
     if platform == "libtv":
         if account["profile"] != "generation":
             return libtv_slot(pool, int(account["profile"]), refresh) if action == "status" else {"credits": None}

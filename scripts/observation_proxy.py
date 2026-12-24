@@ -20,12 +20,15 @@ def handle(handler, allowed_ports):
     if not match or int(match[1]) not in allowed_ports:
         handler.send_error(404, "Observation channel not found")
         return True
-    path = unquote(match[2])
+    return forward(handler, int(match[1]), match[2], parsed.query)
+
+
+def forward(handler, port, resource, query="", *, active=None):
+    path = unquote(resource)
     if path.startswith("/") or "\\" in path or any(p in {".", ".."} for p in path.split("/")):
         handler.send_error(400, "Invalid observation path")
         return True
-    port = int(match[1])
-    target = "/" + match[2] + ("?" + parsed.query if parsed.query else "")
+    target = "/" + resource + ("?" + query if query else "")
     upgrade = handler.headers.get("Upgrade", "").lower() == "websocket"
     if upgrade and path != "websockify":
         handler.send_error(404, "Unknown WebSocket endpoint")
@@ -58,8 +61,12 @@ def handle(handler, allowed_ports):
             handler.connection.settimeout(30)
             upstream.settimeout(30)
             while True:
-                readable, _, _ = select.select([handler.connection, upstream], [], [], 300)
+                if active and not active():
+                    break
+                readable, _, _ = select.select([handler.connection, upstream], [], [], 2 if active else 300)
                 if not readable:
+                    if active:
+                        continue
                     break
                 for source in readable:
                     data = source.recv(65536)
