@@ -193,6 +193,33 @@ def accept_api(origin, alice, bob, video, blocked, calls):
     print("PASS reference API, authorized analysis cache reuse, local revision, 404/409/422/504 and legacy restore")
 
 
+def accept_vidu_studio(store):
+    alice = {"tenant":"feishu-lan", "subject":"alice", "team_live":False, "verified":False}
+    bob = {**alice, "subject":"bob"}
+    project = store.create(alice, {"title":"Studio 隔离", "source":"保留原稿占位"})
+    first = fixture_asset(store, "alice", "第一张.png", "image")
+    second = fixture_asset(store, "alice", "第二张.png", "image")
+    private = fixture_asset(store, "bob", "非共享.png", "image")
+    params = {"project":project["id"], "revision":1, "source_hash":project["source_hash"], "model":"3.4",
+              "group":"片段 A", "prompt":"pn2 和 pn1 的隔离校验", "ratio":"9:16", "size":"720p",
+              "duration":5, "count":1, "schedule_mode":"nopeak", "refs":[second, first], "account":"mock-vidu"}
+    with patch.object(store, "provider", side_effect=AssertionError("offline preview contacted a provider")):
+        preview = store.studio_preview(alice, project["id"], params)
+    assert preview["ready"] and preview["job"]["images"][0]["asset"] == second
+    assert preview["job"]["prompt"].startswith("【素材绑定】\npn1,第二张=@图1\npn2,第一张=@图2")
+    assert store.project_details(alice, project["id"])["source"] == "保留原稿占位"
+    for user, refs in ((alice,[private]), (bob,[first])):
+        try:
+            store.studio_preview(user, project["id"], {**params, "refs":refs})
+            raise AssertionError("An unauthorized project or image was usable")
+        except WorkbenchError as error:
+            assert error.status == 404
+    result = store.plan(alice, {**params, "studio":params})
+    assert result["price"] == 0 and result["can_submit"] is True
+    assert result["spec"]["schedule_mode"] == "nopeak" and result["spec"]["shots"][0]["prompt"] == preview["job"]["prompt"]
+    print("PASS Vidu Studio ordered bindings, offline preview, source preservation, Q4 confirmation and asset permissions")
+
+
 def accept_browser(origin, video, evidence):
     from playwright.sync_api import expect, sync_playwright
 
@@ -277,6 +304,7 @@ def main():
 
     with TemporaryDirectory() as root:
         store = Workbench(Path(root))
+        accept_vidu_studio(store)
         alice = auth.issue_session(store.db, "feishu-lan", "alice", "测试操作员", verified=False)
         bob = auth.issue_session(store.db, "feishu-lan", "bob", "测试同事", verified=False)
         video = fixture_asset(store, "alice", "视频资料占位.mp4", "video")

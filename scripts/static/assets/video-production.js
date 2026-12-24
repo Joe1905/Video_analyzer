@@ -12,6 +12,7 @@
   let view = "library", activeShot = "", stageChoice = "";
   let batches = [], activeBatch;
   let happywanTarget, happywanVideo = "", happywanRefs = [];
+  let studioRefs = [], studioDraft, studioEpoch = 0;
   let platformDirectory = [], platformFocus = "libtv";
   const folderBatch = new Map();
   let requests = new AbortController();
@@ -227,6 +228,9 @@
     happywanTarget = undefined;
     $("source-form").reset();
     $("rewrite-form").reset();
+    $("vidu-studio-form").reset();
+    studioRefs = [];
+    invalidateStudio();
     $("asset-upload").reset();
     uploadFilesSelected = [];
     batches = [];
@@ -302,11 +306,15 @@
     } finally { if (operation === selection) loading = false; }
   }
   function showProject(detail) {
+    if (project?.id !== detail.id || project?.head !== detail.head || project?.source_hash !== detail.source_hash) invalidateStudio();
     if (project?.id !== detail.id) {
       activeShot = "";
       stageChoice = "";
       $("legacy-editor").open = false;
       $("happywan-form").reset();
+      $("vidu-studio-form").reset();
+      $("vidu-studio").open = false;
+      studioRefs = [];
       const saved = detail.versions[0].happywan;
       $("happywan-topic").value = saved?.input.topic ?? detail.brief;
       $("happywan-source").checked = saved?.input.use_source ?? Boolean(detail.custom_source || detail.versions[0].shots.length);
@@ -652,7 +660,7 @@
     drawUploadBatch();
   }
   function drawAssets() {
-    if (project) drawHappywanInputs();
+    if (project) { drawHappywanInputs(); drawStudio(); }
     const visible = assets.filter(asset => (asset.product_id || "") === assetFolder);
     $("asset-count").textContent = visible.length + " 项";
     $("asset-list").replaceChildren(...visible.map(asset => {
@@ -1242,17 +1250,92 @@
     const batch = currentBatch();
     if (batch) return uploadFiles(batch, batch.items.filter(item => item.state === "failed"));
   }, $("upload-retry"));
+  function invalidateStudio() {
+    ++studioEpoch;
+    studioDraft = undefined;
+    $("studio-download").disabled = $("studio-quote").disabled = true;
+    $("studio-status").textContent = "";
+    $("studio-preview").textContent = "";
+    $("studio-preview").hidden = true;
+  }
+  function drawStudio() {
+    const accounts = app.accounts.filter(item => item.platform === "vidu");
+    const selectedAccount = $("studio-account").value || accounts.find(item => item.mode === "live")?.id;
+    options($("studio-account"), accounts.map(item => [item.id, item.label + (item.mode === "live" ? " · 真实" : "")]), selectedAccount);
+    const images = assets.filter(item => item.kind === "image" && item.use);
+    const priorCount = studioRefs.length;
+    studioRefs = studioRefs.filter(id => images.some(item => item.id === id));
+    if (studioRefs.length !== priorCount) invalidateStudio();
+    $("studio-refs").replaceChildren(...images.map(image => {
+      const element = checkbox(image.name, image.id, studioRefs.includes(image.id));
+      element.querySelector("input").onchange = event => {
+        studioRefs = event.target.checked ? [...studioRefs, image.id] : studioRefs.filter(id => id !== image.id);
+        invalidateStudio();
+        $("studio-ref-order").textContent = studioRefs.map((id, index) => `pn${index + 1} ${images.find(item => item.id === id).name}`).join(" → ");
+      };
+      return element;
+    }));
+    $("studio-ref-order").textContent = studioRefs.map((id, index) => `pn${index + 1} ${images.find(item => item.id === id).name}`).join(" → ");
+  }
+  for (const [buttonId, field] of [["studio-use-source", "source"], ["studio-use-topic", "brief"]]) {
+    $(buttonId).onclick = () => run(() => {
+      if (!project[field]) throw new Error("当前项目未填写该内容");
+      $("studio-prompt").value = project[field];
+      invalidateStudio();
+    }, $(buttonId));
+  }
+  $("vidu-studio-form").addEventListener("input", event => {
+    if (event.target.id !== "studio-account") invalidateStudio();
+  });
+  onForm("vidu-studio-form", async () => {
+    if (dirty) throw new Error("请先保存脚本");
+    const key = project.id;
+    const epoch = studioEpoch;
+    const settings = {project:key, revision:project.head, source_hash:project.source_hash, model:"3.4",
+      group:$("studio-group").value, prompt:$("studio-prompt").value, refs:[...studioRefs],
+      ratio:$("studio-ratio").value, size:$("studio-size").value, duration:Number($("studio-duration").value),
+      count:Number($("studio-count").value), schedule_mode:$("studio-mode").value};
+    const preview = await api("/projects/" + key + "/vidu-studio", settings);
+    if (epoch !== studioEpoch || project?.id !== key || project.head !== settings.revision || project.source_hash !== settings.source_hash) return;
+    studioDraft = {settings, ...preview};
+    $("studio-status").textContent = preview.ready ? "已生成离线预演和作业单" : "草稿已预演，绑定图片后可查平台报价";
+    $("studio-preview").textContent = preview.job.prompt;
+    $("studio-preview").hidden = false;
+    $("studio-download").disabled = false;
+    $("studio-quote").disabled = !preview.ready;
+  });
+  $("studio-download").onclick = () => {
+    if (!studioDraft) return;
+    const link = document.createElement("a");
+    link.href = URL.createObjectURL(new Blob([JSON.stringify(studioDraft.job, null, 2)], {type:"application/json"}));
+    link.download = "vidu-studio-job.json";
+    link.click();
+    setTimeout(() => URL.revokeObjectURL(link.href), 1000);
+  };
+  $("studio-quote").onclick = () => run(async () => {
+    if (!studioDraft?.ready) return;
+    const {settings} = studioDraft;
+    const request = {...settings, account:$("studio-account").value,
+      studio:{group:settings.group, prompt:settings.prompt, source_hash:settings.source_hash}};
+    const value = await api("/plans", request);
+    if (project?.id === settings.project && studioDraft?.settings === settings) showPlan(value);
+  }, $("studio-quote"));
   onForm("generation-form", async () => {
     if (dirty) throw new Error("请先保存脚本");
-    plan = await api("/plans", {project:project.id, revision:project.head, account:$("account").value,
+    const value = await api("/plans", {project:project.id, revision:project.head, account:$("account").value,
       model:$("model").value, ratio:$("ratio").value, size:$("size").value,
       duration:Number($("duration").value), count:Number($("count").value),
       shots:selected("scope"), refs:selected("reference-list"), transient:$("transient").checked});
+    showPlan(value);
+  });
+  function showPlan(value) {
+    plan = value;
     const spec = plan.spec;
     const price = plan.price === null ? "报价未知" : "预计 " + plan.price + " 积分";
     $("plan-summary").replaceChildren(node("p", app.platforms[spec.platform].label + " · " + spec.account_label +
       " · " + (spec.mode === "mock" ? "受控模拟" : "真实平台") + " · " + price),
-    node("p", spec.model + " · " + spec.ratio + " · " + spec.size + " · " + spec.duration + " 秒"),
+    node("p", spec.model + " · " + spec.ratio + " · " + spec.size + " · " + spec.duration + " 秒" +
+      (spec.schedule_mode === "nopeak" ? " · 普通闲时" : "")),
     node("p", spec.title + " · 脚本版本 " + spec.revision + " · " + spec.shots.length + " 个镜头 · 共 " + plan.quantity + " 份"),
     node("p", "参考素材：" + (spec.refs.map(ref => ref.name).join("、") || "无")),
     node("p", plan.balance == null ? "" : "该账号可查询余额 " + plan.balance + " 积分", "muted"),
@@ -1269,7 +1352,7 @@
       : "我确认模拟范围、账号、素材和数量";
     $("confirm-submit").disabled = !plan.can_submit;
     openDialog("confirm-dialog");
-  });
+  }
   onForm("confirm-form", async () => {
     if (!plan?.can_submit) return;
     const job = await api("/jobs", {plan:plan.id, budget:Number($("budget").value), confirm:$("consent").checked});

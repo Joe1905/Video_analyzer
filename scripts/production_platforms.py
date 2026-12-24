@@ -22,9 +22,10 @@ CONTRACTS = {
               "refs": [], "limit": 0, "note": "首版使用纯文本任务。既有账号池只授权账号读取。"},
     "jimeng": {"label": "即梦", "models": ["Seedance_2.6_flash", "Seedance_2.5"], "durations": [5, 10, 15], "sizes": ["720p", "1080p"],
                "refs": ["image", "video"], "limit": 3, "note": "短剧 CLI。首次生成后用原 thread_id 和 run_id 续查。"},
-    "vidu": {"label": "Vidu", "models": ["viduq2-drama-std", "viduq3.1-drama-std", "happywan"],
+    "vidu": {"label": "Vidu", "models": ["viduq2-drama-std", "viduq3.1-drama-std", "happywan", "3.4"],
              "durations": [5, 10, 15], "sizes": ["480p", "720p", "1080p"], "refs": ["image"], "limit": 3,
-             "model_durations": {"happywan": list(range(2, 46))},
+             "model_durations": {"happywan": list(range(2, 46)), "3.4": list(range(1, 17))},
+             "model_ref_limits": {"3.4": 9},
              "note": "宿主机 CLI。Vidu 使用正常积分档，预览输出采用 H.264。"},
 }
 RATIOS = ["9:16", "16:9", "1:1"]
@@ -55,7 +56,10 @@ def parameters(platform, spec):
             or type(spec.get("count")) is not int
             or not 1 <= spec["count"] <= 3):
         raise PlatformError("模型、分辨率、时长、比例或数量超出首版支持范围")
-    return {key: spec[key] for key in ("model", "ratio", "size", "duration", "count")}
+    mode = spec.get("schedule_mode", "normal")
+    if mode != "normal" and not (mode == "nopeak" and platform == "vidu" and spec["model"] == "3.4"):
+        raise PlatformError("只有 Vidu Q4 支持工作台的普通闲时模式")
+    return {key: spec[key] for key in ("model", "ratio", "size", "duration", "count")} | {"schedule_mode":mode}
 
 
 def cli_args(platform, action, spec, refs=(), remote=(), output=None):
@@ -77,11 +81,14 @@ def cli_args(platform, action, spec, refs=(), remote=(), output=None):
             return ["quota", "credit", "--format", "json"]
         if action == "poll":
             return ["task", "get", remote[0], "--details", "--output", str(output), "--format", "json"]
+        mode = spec.get("schedule_mode", "normal")
         args = ["task", "cost" if action == "quote" else "submit", "--type",
-                "character2video" if refs or spec["model"] == "happywan" else "text2video",
+                "character2video" if refs or spec["model"] in {"happywan", "3.4"} else "text2video",
                 "--model-version", spec["model"], "--aspect-ratio", spec["ratio"],
                 "--duration", str(spec["duration"]), "--resolution", spec["size"],
-                "--sample-count", "1", "--schedule-mode", "normal", "--codec", "h264", "--format", "json"]
+                "--sample-count", "1", "--schedule-mode", mode, "--codec", "h264", "--format", "json"]
+        if mode == "nopeak":
+            args.extend(("--nopeak-accelerated", "false"))
         if action == "submit":
             args.append("--prompt=" + spec["prompt"])
     if action == "submit":
@@ -109,6 +116,8 @@ def unpack(platform, action, payload):
     if action == "quote":
         if platform == "jimeng" and data.get("priceStatus") != "available":
             return {"credits": None, "detail": "即梦只返回参考价或未返回有效报价"}
+        if platform == "vidu" and (payload.get("ok") is False or data.get("can_submit") is False):
+            return {"credits": None, "detail": "Vidu 当前账号或所选额度档不可提交，请核对官方状态"}
         for key in ("estimatedCredits", "total", "cost_credits", "credit_cost", "cost", "required_credits"):
             value = quote_value(data.get(key))
             if value is not None and not data.get("unknownCount") and data.get("priceStatus") != "unknown":
@@ -196,7 +205,8 @@ def host_request(message, home, data_dir):
             raise PlatformError("host_live_disabled")
         spec = parameters(platform, message.get("spec")) if action in {"quote", "submit"} else {}
         refs = message.get("refs", [])
-        if not isinstance(refs, list) or len(refs) > CONTRACTS[platform]["limit"]:
+        contract = CONTRACTS[platform]
+        if not isinstance(refs, list) or len(refs) > contract.get("model_ref_limits", {}).get(spec.get("model"), contract["limit"]):
             raise PlatformError("invalid_refs")
         files = []
         for ref in refs:

@@ -19,6 +19,7 @@ from urllib.parse import parse_qs, urlencode, urlsplit
 from production_auth import API, PAGE, SESSION, STATE, WorkbenchError
 import production_auth as auth
 import production_happywan as happywan
+import production_vidu_studio as vidu_studio
 import production_platforms as platforms
 from production_account_status import PlatformStatus
 from libtv_accounts import LibTVAccounts, PoolError, READ_SCOPE
@@ -945,9 +946,10 @@ class Workbench:
         file = Path(path)
         return file if file.is_absolute() and platforms.result_file(file) else None
 
-    def refs(self, conn, user, ids, platform, config):
+    def refs(self, conn, user, ids, platform, config, model=None):
         contract = platforms.CONTRACTS[platform]
-        if not isinstance(ids, list) or len(ids) > contract["limit"] or any(not platforms.valid_id(key) for key in ids):
+        limit = contract.get("model_ref_limits", {}).get(model, contract["limit"])
+        if not isinstance(ids, list) or len(ids) > limit or any(not platforms.valid_id(key) for key in ids):
             raise WorkbenchError("参考素材超过平台支持范围")
         if len(ids) != len(set(ids)):
             raise WorkbenchError("参考素材重复")
@@ -959,28 +961,48 @@ class Workbench:
             refs.append({field: row[field] for field in ("id", "name", "kind", "blob")})
         return refs
 
+    def studio_preview(self, user, key, body):
+        spec = platforms.parameters("vidu", {**body, "model":vidu_studio.MODEL})
+        config = self.config()
+        with self.db() as conn:
+            project = self.project(conn, user, key)
+            if body.get("revision") != project["head"] or body.get("source_hash") != auth.digest(project["source"]):
+                raise WorkbenchError("项目版本已更新，请刷新后重新预演", 409)
+            refs = self.refs(conn, user, body.get("refs", []), "vidu", config, spec["model"])
+            result = vidu_studio.job_draft(project, body, spec, refs)
+        return {"job":result["job"], "ready":result["ready"]}
+
     def plan(self, user, body):
         config = self.config()
         account = self.account(user, body.get("account"), config)
         platform = account["platform"]
         spec = platforms.parameters(platform, body)
+        studio = body.get("studio")
         with self.db() as conn:
             project = self.project(conn, user, body.get("project"))
             if body.get("revision") != project["head"]:
                 raise WorkbenchError("请先加载并保存最新脚本", 409)
-            row = conn.execute("SELECT script FROM revisions WHERE project=? AND number=?",
-                               (project["id"], project["head"])).fetchone()
-            script = json.loads(row["script"])
-            parts = self.render_happywan(project["id"], script) if isinstance(script, dict) and script.get("format") == happywan.FORMAT else []
-            choices = parts if isinstance(script, dict) else script
-            selected = body.get("shots")
-            if (not isinstance(selected, list) or not selected or not all(platforms.valid_id(key) for key in selected)
-                    or len(set(selected)) != len(selected) or set(selected) - {shot["id"] for shot in choices}):
-                raise WorkbenchError("请选择至少一个有效片段")
-            shots = [shot for shot in choices if shot["id"] in selected]
             source_hash = auth.digest(project["source"])
-            refs = self.refs(conn, user, body.get("refs", []), platform, config)
-            if parts:
+            refs = self.refs(conn, user, body.get("refs", []), platform, config, spec["model"])
+            if studio is not None:
+                if (platform != "vidu" or spec["model"] != vidu_studio.MODEL or not isinstance(studio, dict)
+                        or studio.get("source_hash") != source_hash):
+                    raise WorkbenchError("请重新核对 Vidu Q4 作业单和项目版本", 409)
+                result = vidu_studio.job_draft(project, studio, spec, refs)
+                if not result["ready"]:
+                    raise WorkbenchError("请为 Vidu Q4 作业绑定至少一张已入库图片", 409)
+                shots = [result["shot"]]
+            else:
+                row = conn.execute("SELECT script FROM revisions WHERE project=? AND number=?",
+                                   (project["id"], project["head"])).fetchone()
+                script = json.loads(row["script"])
+                choices = self.render_happywan(project["id"], script) if isinstance(script, dict) else script
+                selected = body.get("shots")
+                if (not isinstance(selected, list) or not selected or not all(platforms.valid_id(key) for key in selected)
+                        or len(set(selected)) != len(selected) or set(selected) - {shot["id"] for shot in choices}):
+                    raise WorkbenchError("请选择至少一个有效片段")
+                shots = [shot for shot in choices if shot["id"] in selected]
+            if studio is None and isinstance(script, dict):
                 uploads = {ref["id"]: ref["blob"] for ref in script["manifest"]}
                 for part in shots:
                     required = [item["id"] for item in part["uploads"]]
@@ -1058,7 +1080,7 @@ class Workbench:
             project = self.project(conn, user, spec["project"])
             if project["head"] != spec["revision"] or spec.get("source_hash") != auth.digest(project["source"]):
                 raise WorkbenchError("脚本版本已更改，请重新报价", 409)
-            if spec["refs"] != self.refs(conn, user, [ref["id"] for ref in spec["refs"]], spec["platform"], config):
+            if spec["refs"] != self.refs(conn, user, [ref["id"] for ref in spec["refs"]], spec["platform"], config, spec["model"]):
                 raise WorkbenchError("参考素材已变更，请重新报价", 409)
             quantity = len(spec["shots"]) * spec["count"]
             balance = spec.get("balance_at_quote")
@@ -1066,9 +1088,12 @@ class Workbench:
                     or spec["unit_price"] is None or spec["unit_price"] * quantity > budget
                     or balance is not None and spec["unit_price"] * quantity > balance):
                 raise WorkbenchError("当前未启用真实生成，或没有可核对且在预算内的平台报价", 409)
-            fingerprint = auth.digest(pack({field: spec[field] for field in (
+            fingerprint_data = {field: spec[field] for field in (
                 "project", "revision", "shots", "refs", "platform", "binding", "mode",
-                "model", "ratio", "size", "duration", "count", "transient")}))
+                "model", "ratio", "size", "duration", "count", "transient")}
+            if spec.get("schedule_mode", "normal") != "normal":
+                fingerprint_data["schedule_mode"] = spec["schedule_mode"]
+            fingerprint = auth.digest(pack(fingerprint_data))
             existing = conn.execute("SELECT * FROM jobs WHERE tenant=? AND owner=? AND fingerprint=?",
                                     (*self.principal(user), fingerprint)).fetchone()
             if existing:
@@ -1207,7 +1232,7 @@ class Workbench:
             with self.asset_lock:
                 try:
                     with self.db() as conn:
-                        refs = self.refs(conn, user, [ref["id"] for ref in spec["refs"]], spec["platform"], config)
+                        refs = self.refs(conn, user, [ref["id"] for ref in spec["refs"]], spec["platform"], config, spec["model"])
                 except WorkbenchError:
                     result.update(state="failed", message="参考素材权限已变更，请重新选择")
                     return
@@ -1399,7 +1424,7 @@ def handle(handler, parsed, workbench, serve_file, render, directory):
             if not user["verified"] and handler.headers.get("X-Workbench-Context") != user["context"]:
                 raise WorkbenchError("工作区已切换，请重新载入页面", 409)
         asset = re.fullmatch(r"/assets/([a-f0-9]{32})(?:/(thumbnail|preview|original|download|replace|visibility|product|delete))?", path)
-        project = re.fullmatch(r"/projects/([a-f0-9]{32})(?:/(save|rewrite|restore|jobs|assets|source|source-preview|source-apply|happywan))?", path)
+        project = re.fullmatch(r"/projects/([a-f0-9]{32})(?:/(save|rewrite|restore|jobs|assets|source|source-preview|source-apply|happywan|vidu-studio))?", path)
         job = re.fullmatch(r"/jobs/([a-f0-9]{32})(?:/(advance|media/([a-f0-9]{32})))?", path)
         observation = re.fullmatch(r"/platform-status/([a-z]+-[0-9]+)/refresh", path)
         if method in {"GET", "HEAD"}:
@@ -1464,6 +1489,8 @@ def handle(handler, parsed, workbench, serve_file, render, directory):
                     result = workbench.source(user, project[1], body, project[2])
                 elif project and project[2] == "happywan":
                     result = workbench.draft_happywan(user, project[1], body)
+                elif project and project[2] == "vidu-studio":
+                    result = workbench.studio_preview(user, project[1], body)
                 elif project and project[2] == "assets":
                     result = workbench.project_asset(user, project[1], body)
                 elif asset and asset[2] in {"visibility", "product", "delete"}:

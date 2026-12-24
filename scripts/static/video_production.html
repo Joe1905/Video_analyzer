@@ -147,6 +147,30 @@
         <div class="section-heading"><h2>生成任务</h2><button id="reload-jobs">刷新任务列表</button></div>
         <div id="jobs" class="job-list"></div>
       </section>
+      <details id="vidu-studio" class="generation-panel">
+        <summary>Vidu AI Studio 3.0</summary>
+        <p class="muted">Vidu Q4 · 按顺序绑定参考图，生成可下载的作业单。离线预演不访问 Vidu。</p>
+        <form id="vidu-studio-form">
+          <div class="actions">
+            <button id="studio-use-source" type="button">使用原稿</button>
+            <button id="studio-use-topic" type="button">使用选题</button>
+          </div>
+          <label>作业分组<input id="studio-group" maxlength="80" value="第 1 组" required></label>
+          <label>本组提示词<textarea id="studio-prompt" maxlength="8000" rows="5" required></textarea></label>
+          <fieldset><legend>图片绑定</legend><div id="studio-refs" class="choices"></div><p id="studio-ref-order" class="muted"></p></fieldset>
+          <div class="field-grid">
+            <label>比例<select id="studio-ratio"><option>9:16</option><option>16:9</option><option>1:1</option></select></label>
+            <label>分辨率<select id="studio-size"><option>720p</option><option>1080p</option></select></label>
+            <label>时长（秒）<input id="studio-duration" type="number" min="1" max="16" value="5" required></label>
+            <label>份数<input id="studio-count" type="number" min="1" max="3" value="1" required></label>
+            <label>额度档<select id="studio-mode"><option value="nopeak">普通闲时</option><option value="normal">正常积分</option></select></label>
+          </div>
+          <div class="actions"><button type="submit" class="primary">离线预演</button><button id="studio-download" type="button" disabled>下载作业单</button></div>
+          <p id="studio-status" class="muted" role="status"></p>
+          <pre id="studio-preview" hidden></pre>
+          <div class="actions"><label>制作账号<select id="studio-account"></select></label><button id="studio-quote" type="button" disabled>查看 Vidu 报价与确认单</button></div>
+        </form>
+      </details>
         </div>
       </section>
       <section id="platform-view" role="tabpanel" aria-labelledby="tab-platforms" class="workspace-view" hidden>

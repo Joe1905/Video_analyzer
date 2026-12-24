@@ -189,6 +189,9 @@ pre { white-space: pre-wrap; overflow-wrap: anywhere; font: inherit; background:
 .generation-panel, .jobs-panel { border: 1px solid var(--rule); border-radius: var(--radius); background: var(--paper); padding: 13px; min-width: 0; }
 .generation-panel > summary { margin-bottom: 7px; font-size: 16px; }
 #generation-form, .job-list { display: grid; gap: 9px; margin-top: 9px; }
+#vidu-studio { grid-column: 1 / -1; }
+#vidu-studio-form { display: grid; gap: 9px; }
+#studio-preview { max-height: 360px; overflow: auto; white-space: pre-wrap; overflow-wrap: anywhere; }
 fieldset { border: 1px solid var(--rule); border-radius: 7px; padding: 5px 8px 8px; min-width: 0; }
 .choices { display: flex; flex-wrap: wrap; gap: 4px 12px; }
 .choices label { overflow-wrap: anywhere; }
