@@ -254,7 +254,8 @@
       const result = await response.json();
       if (!response.ok) throw new Error(result.error || "人员选择失败");
       localStorage.setItem(selectionKey, String(Date.now()));
-      location.replace("/video-production" + (location.hash === "#libtv-accounts" ? location.hash : ""));
+      history.replaceState(null, "", "/video-production" + (location.hash === "#libtv-accounts" ? location.hash : ""));
+      location.reload();
     } catch (error) {
       requests = new AbortController();
       switching = false;
