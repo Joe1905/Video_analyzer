@@ -157,9 +157,9 @@ def run_browser():
         return
     known = ("libtv.com", "liblib.tv", "liblib.art", "liblib.cloud", "liblibai.cloud", "geetest.com")
     with sync_playwright() as playwright:
-        browser = playwright.chromium.launch(headless=False, args=["--no-sandbox", "--kiosk", "--disable-dev-shm-usage"])
+        browser = playwright.chromium.launch(headless=False, args=["--no-sandbox", "--window-size=1280,850", "--disable-dev-shm-usage"])
         try:
-            context = browser.new_context(locale="zh-CN", viewport={"width":1280,"height":850}, accept_downloads=False)
+            context = browser.new_context(locale="zh-CN", no_viewport=True, accept_downloads=False)
 
             def request_allowed(route):
                 target = urlsplit(route.request.url)
@@ -171,10 +171,13 @@ def run_browser():
                     route.abort()
 
             context.route("**/*", request_allowed)
-            context.add_init_script("document.addEventListener('DOMContentLoaded', () => { const css=document.createElement('style'); css.textContent='section[class*=wechatPanel]{display:none!important}'; document.head.append(css); });")
+            context.add_init_script("document.addEventListener('DOMContentLoaded', () => { const css=document.createElement('style'); css.textContent='section[class*=wechatPanel] img{visibility:hidden!important}'; document.head.append(css); });")
             page = context.new_page()
             page.goto(address, wait_until="domcontentloaded", timeout=25000)
             page.get_by_role("button", name="注册/登录", exact=True).click(timeout=12000)
+            phone = page.locator('button[title="手机号登录"],button[aria-label="手机号登录"]').or_(
+                page.get_by_role("button", name="手机号登录", exact=True))
+            phone.first.click(timeout=8000)
             page.wait_for_timeout(TIMEOUT * 1000)
         finally:
             browser.close()
