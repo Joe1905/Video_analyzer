@@ -761,7 +761,7 @@ def request_json(handler, length):
 
 
 def handle(handler, parsed, workbench, serve_file, render, directory):
-    if parsed.path == PAGE and handler.command == "GET":
+    if parsed.path == PAGE and handler.command in {"GET", "HEAD"}:
         respond(handler, 200, render(), html=True)
         return True
     if not parsed.path.startswith(API + "/"):

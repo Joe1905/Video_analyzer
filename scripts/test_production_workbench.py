@@ -210,7 +210,7 @@ def accept_browser(token, second_token, evidence=None):
         peer_asset.get_by_role("button", name="引用到当前项目").click()
         peer_asset.get_by_role("button", name="从项目移除").wait_for()
         asset.get_by_label("浏览器测试图.png 共享范围").select_option("preview")
-        asset.get_by_text("可查阅共享", exact=True).wait_for()
+        asset.locator(".status-pill").filter(has_text="可查阅共享").wait_for()
         shared_page.get_by_role("button", name="刷新", exact=True).click()
         peer_asset.get_by_text("可查阅共享", exact=True).wait_for()
         assert not peer_asset.get_by_role("link", name="下载", exact=True).count()
@@ -257,6 +257,94 @@ def accept_browser(token, second_token, evidence=None):
         print("PASS mobile layout and browser JavaScript")
 
 
+def accept_lan_directory(store):
+    from playwright.sync_api import sync_playwright
+
+    stamp = uuid.uuid4().hex[:12]
+    title = "内网选人验收 " + stamp
+    name = "内网素材验收-" + stamp + ".png"
+    actor_tenant = "feishu-lan"
+    selected_tokens = set()
+    with sync_playwright() as playwright:
+        browser = playwright.chromium.launch(headless=True, args=["--no-sandbox"])
+        context = browser.new_context()
+        page = context.new_page()
+        try:
+            people = page.request.get(ORIGIN + auth.API + "/directory").json()
+            first = people[0]["name"]
+            second = next(person["name"] for person in people if person["name"] != first)
+            page.goto(ORIGIN + auth.PAGE, wait_until="networkidle")
+
+            def select(container, label):
+                with page.expect_response(lambda response: response.url.endswith(auth.API + "/select")) as selected:
+                    page.locator(container).get_by_role("button", name=label, exact=True).first.click()
+                assert selected.value.status == 200
+                page.locator("#identity").get_by_text(label, exact=True).wait_for()
+                selected_tokens.update(auth.digest(item["value"]) for item in context.cookies(ORIGIN + auth.API)
+                                       if item["name"] == auth.LAN_SESSION)
+
+            select("#signin-people", first)
+            boot_a = page.request.get(ORIGIN + auth.API + "/bootstrap").json()
+            assert boot_a["selection"] and not boot_a["manage"] and not boot_a["live"] and not boot_a["text_live"]
+            assert all(item["mode"] == "mock" for item in boot_a["accounts"])
+            page.get_by_role("button", name="新建", exact=True).click()
+            page.locator("#title").fill(title)
+            page.get_by_role("button", name="建立草稿").click()
+            page.locator("#project-title").get_by_text(title).wait_for()
+            detail = next(item for item in page.request.get(ORIGIN + auth.API + "/bootstrap").json()["projects"]
+                          if item["title"] == title)
+            image = io.BytesIO()
+            Image.new("RGB", (720, 500), color="#795f50").save(image, "PNG")
+            page.locator("#asset-file").set_input_files({"name": name, "mimeType": "image/png",
+                                                        "buffer": image.getvalue()})
+            page.get_by_role("button", name="上传到工作台").click()
+            asset = page.locator("#asset-list .asset").filter(has_text=name)
+            asset.locator(".status-pill").filter(has_text="仅自己可见").wait_for()
+            asset_id = next(item["id"] for item in page.request.get(ORIGIN + auth.API + "/assets").json()
+                            if item["name"] == name)
+
+            def switch(label):
+                page.get_by_role("button", name="切换人员").click()
+                page.locator("#people-dialog[open]").wait_for()
+                select("#switch-people", label)
+                page.wait_for_load_state("networkidle")
+
+            switch(second)
+            assert not page.get_by_role("button", name=title, exact=True).count()
+            assert not asset.count()
+            assert page.request.get(ORIGIN + auth.API + "/projects/" + detail["id"]).status == 404
+            assert page.request.get(ORIGIN + auth.API + "/assets/" + asset_id + "/preview").status == 404
+            assert page.request.post(ORIGIN + auth.API + "/projects", data={"title": title}, headers={
+                "Origin": ORIGIN, "X-Workbench-Context": boot_a["context"]
+            }).status == 409
+
+            switch(first)
+            page.get_by_role("button", name=title, exact=True).wait_for()
+            asset.get_by_label(name + " 共享范围").select_option("shared")
+            asset.locator(".status-pill").filter(has_text="完全共享").wait_for()
+            switch(second)
+            asset.locator(".status-pill").filter(has_text="完全共享").wait_for()
+            assert asset.get_by_role("link", name="下载", exact=True).is_visible()
+            assert not asset.get_by_role("button", name="删除", exact=True).count()
+            asset.get_by_role("button", name="预览", exact=True).click()
+            page.wait_for_function("document.querySelector('#image-preview').naturalWidth === 720")
+            page.locator("#media-dialog [data-close]").click()
+            print("PASS ordinary LAN browser actual directory selection, A/B switch, stale requests and asset scopes")
+        finally:
+            context.close()
+            browser.close()
+            with store.db() as conn:
+                assets = conn.execute("SELECT * FROM assets WHERE tenant=? AND name=?", (actor_tenant, name)).fetchall()
+                conn.execute("DELETE FROM assets WHERE tenant=? AND name=?", (actor_tenant, name))
+                for table, column in (("revisions", "project"), ("project_assets", "project")):
+                    conn.execute(f"DELETE FROM {table} WHERE {column} IN (SELECT id FROM projects WHERE tenant=? AND title=?)",
+                                 (actor_tenant, title))
+                conn.execute("DELETE FROM projects WHERE tenant=? AND title=?", (actor_tenant, title))
+                conn.executemany("DELETE FROM sessions WHERE token=?", [(token,) for token in selected_tokens])
+            for row in assets:
+                store.remove_blob(row)
+
+
 def main():
     assert os.getenv("WEB_PORT") == "4003", "This acceptance only runs on 4003"
     assert platforms.result_file(Path(FIXTURE)), "Existing synthetic test video missing"
@@ -284,6 +372,7 @@ def main():
         accept_local_contracts(store)
         accept_api(store, alice, bob, outsider)
         accept_browser(token, second_token, evidence)
+        accept_lan_directory(store)
         if evidence:
             print("EVIDENCE", evidence)
     finally:
