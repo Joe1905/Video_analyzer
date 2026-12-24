@@ -184,13 +184,16 @@ def _require_read_tokens(tokens):
 
 
 class LibTVAccounts:
-    def __init__(self, directory: Path, *, http_client_factory=None, page=PAGE, scopes=(READ_SCOPE,)):
+    def __init__(self, directory: Path, *, http_client_factory=None, page=PAGE, scopes=(READ_SCOPE,),
+                 origin=OPERATOR_ORIGIN, expected_subject=None):
         self.directory = directory
         self.path = directory / "accounts.json"
         self.lock = threading.RLock()
         self.slot_locks = {slot: threading.Lock() for slot in SLOTS}
         self.pending = {}
         self.scopes = tuple(scopes)
+        self.origin = origin
+        self.expected_subject = expected_subject
         self.callback = f"{page}/oauth/{issuer_hash(ISSUER)}/callback"
         self.steps = OAuthSteps()
         self.context = StepContext(
@@ -201,7 +204,7 @@ class LibTVAccounts:
                 issuer=ISSUER,
                 resource=MCP_URL,
                 scopes=list(self.scopes),
-                redirect_uri=OPERATOR_ORIGIN + page + "/oauth/{issuer_hash}/callback",
+                redirect_uri=origin + page + "/oauth/{issuer_hash}/callback",
                 token_timeout=12,
             ),
         )
@@ -286,6 +289,8 @@ class LibTVAccounts:
             ):
                 raise PoolError("LibTV 官方 OAuth 元数据已变更，暂不能发起授权", HTTPStatus.BAD_GATEWAY)
             existing = Tokens.model_validate(account["tokens"]).client if account and account["tokens"] else None
+            if self.origin != OPERATOR_ORIGIN:
+                existing = None  # Older production clients may have registered a different loopback URI.
             if existing and existing.client_secret_expires_at and existing.client_secret_expires_at <= time.time():
                 existing = None
             context = replace(self.context, reusable_client=existing)
@@ -324,7 +329,7 @@ class LibTVAccounts:
             _, pending = current
             try:
                 tokens = await self.steps.finish_authorization(
-                    self.context, pending, OPERATOR_ORIGIN + self.callback + "?" + callback_query
+                    self.context, pending, self.origin + self.callback + "?" + callback_query
                 )
             except AuthorizationFailedError as exc:
                 if exc.reason not in TOKEN_REFUSALS:
@@ -353,6 +358,10 @@ class LibTVAccounts:
                             stage="token", kind="scope_mismatch")
 
     def _bind(self, slot, subject, identity, tokens):
+        expected = self.expected_subject(slot) if self.expected_subject else None
+        if expected and subject != expected:
+            raise PoolError("请在 LibTV 登录此账号位现有的官方账号", HTTPStatus.CONFLICT,
+                            stage="identity", kind="binding_conflict")
         with self.lock:
             accounts = self._read()
             previous = accounts.get(str(slot))
@@ -437,6 +446,11 @@ class LibTVAccounts:
             if self._status(account) != "connected":
                 raise PoolError("请先连接并刷新该账号", HTTPStatus.CONFLICT)
             return account["grant_id"]
+
+    def subject_for_slot(self, slot):
+        with self.lock:
+            account = self._read().get(str(slot))
+            return account["subject"] if account else None
 
     def tokens_for_binding(self, grant_id):
         """Resolve a job's captured grant without falling back to another grant or slot."""

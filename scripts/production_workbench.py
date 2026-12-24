@@ -18,7 +18,7 @@ from production_auth import API, PAGE, SESSION, STATE, WorkbenchError
 import production_auth as auth
 import production_platforms as platforms
 from production_account_status import PlatformStatus
-from libtv_accounts import LibTVAccounts, PoolError, READ_SCOPE, _operator
+from libtv_accounts import LibTVAccounts, PoolError, READ_SCOPE
 
 
 TEMPLATE_VERSION = "N1-v1.0-20261224"
@@ -48,12 +48,13 @@ ASSET_PRODUCTS = {N1_PRODUCT: "NeuroBuddie N1"}
 ASSET_TYPES = {"jpg": "image", "jpeg": "image", "png": "image", "mp4": "video"}
 MAX_UPLOAD = 50 * 1024 * 1024
 LIBTV_PRODUCTION = API + "/libtv-production"
-LIBTV_FLOW_COOKIE = "video_production_libtv_flow"
+LIBTV_NATIVE_ORIGIN = "http://127.0.0.1:44013"
 LIBTV_SCOPES = (READ_SCOPE, "libtv:project:read", "libtv:task:write")
 TABLES = """
 CREATE TABLE IF NOT EXISTS sessions(token TEXT PRIMARY KEY, tenant TEXT, subject TEXT, name TEXT, expires REAL,
                                     verified INTEGER DEFAULT 0);
 CREATE TABLE IF NOT EXISTS oauth_states(token TEXT PRIMARY KEY, verifier TEXT, expires REAL);
+CREATE TABLE IF NOT EXISTS libtv_handoffs(token TEXT PRIMARY KEY, slot INTEGER, expires REAL, started INTEGER DEFAULT 0);
 CREATE TABLE IF NOT EXISTS projects(id TEXT PRIMARY KEY, tenant TEXT, owner TEXT, title TEXT, brief TEXT,
                                     source TEXT, head INTEGER, updated REAL);
 CREATE INDEX IF NOT EXISTS project_owner ON projects(tenant, owner, updated);
@@ -161,7 +162,9 @@ class Workbench:
     def __init__(self, data_dir, pool=None):
         self.root = data_dir / "production-workbench"
         self.pool = pool
-        self.libtv_production = LibTVAccounts(self.root / "libtv-production", page=LIBTV_PRODUCTION, scopes=LIBTV_SCOPES)
+        self.libtv_production = LibTVAccounts(self.root / "libtv-production", page=LIBTV_PRODUCTION, scopes=LIBTV_SCOPES,
+                                             origin=LIBTV_NATIVE_ORIGIN,
+                                             expected_subject=pool.subject_for_slot if pool else None)
         self.initialize_lock = threading.Lock()
         self.asset_lock = threading.RLock()
         self.thumbnail_lock = threading.Lock()
@@ -655,6 +658,45 @@ class Workbench:
             return {"state": "mock", "detail": "受控模拟，不调用平台"}
         return self.provider(account, "status", refresh=True)
 
+    def libtv_handoff(self, slot):
+        code = auth.secrets.token_urlsafe(32)
+        with self.db() as conn:
+            conn.execute("DELETE FROM libtv_handoffs WHERE expires<=?", (time.time(),))
+            conn.execute("INSERT INTO libtv_handoffs(token,slot,expires) VALUES (?,?,?)",
+                         (auth.digest(code), slot, time.time() + 600))
+        return {"connection_code": code, "helper": LIBTV_PRODUCTION + "/helper",
+                "official_url": platforms.OFFICIAL_WEB["libtv"]}
+
+    def libtv_native(self, action, body):
+        code = body.get("connection_code")
+        if not isinstance(code, str) or not re.fullmatch(r"[A-Za-z0-9_-]{43}", code):
+            raise WorkbenchError("连接码无效，请回到工作台重新发起授权", 400)
+        token = auth.digest(code)
+        if action == "complete":
+            query = body.get("callback")
+            if not isinstance(query, str) or not 1 <= len(query) <= 6144:
+                raise WorkbenchError("LibTV 回调参数不完整", 400)
+        with self.db() as conn:
+            if action == "start":
+                cursor = conn.execute("UPDATE libtv_handoffs SET started=1 WHERE token=? AND expires>? RETURNING slot",
+                                      (token, time.time()))
+            else:
+                cursor = conn.execute("DELETE FROM libtv_handoffs WHERE token=? AND expires>? AND started=1 RETURNING slot",
+                                      (token, time.time()))
+            rows = cursor.fetchall()
+        if not rows:
+            raise WorkbenchError("连接码已使用或过期，请回到工作台重新发起授权", 409)
+        try:
+            if action == "start":
+                url = asyncio.run(self.libtv_production.begin(rows[0]["slot"], token))
+                return {"url": url, "callback_path": self.libtv_production.callback}
+            asyncio.run(self.libtv_production.complete(token, query))
+            return {"ok": True}
+        except PoolError:
+            raise
+        except Exception as exc:
+            raise WorkbenchError("LibTV 官方授权未完成，请核对授权页面或重新发起", 502) from exc
+
     def provider(self, account, action, *args, **kwargs):
         if account["platform"] == "libtv" and account.get("slot"):
             if action == "quote" and account["binding"] is None:
@@ -1039,10 +1081,6 @@ def request_json(handler, length):
     return value
 
 
-def libtv_flow_cookie(value, age, callback):
-    return f"{LIBTV_FLOW_COOKIE}={value}; Path={callback}; Max-Age={age}; HttpOnly; SameSite=Lax"
-
-
 def handle(handler, parsed, workbench, serve_file, render, directory):
     if parsed.path == PAGE and handler.command in {"GET", "HEAD"}:
         respond(handler, 200, render(), html=True)
@@ -1060,18 +1098,10 @@ def handle(handler, parsed, workbench, serve_file, render, directory):
         if method == "GET" and path == "/auth":
             respond(handler, 200, {"oauth": bool(oauth), "selection": lan})
             return True
-        production = workbench.libtv_production
-        if method == "GET" and parsed.path == production.callback:
-            browser = auth.cookie_value(handler, LIBTV_FLOW_COOKIE) if lan else ""
-            if not browser:
-                raise WorkbenchError("请在发起授权的浏览器中完成 LibTV 授权", 403)
-            try:
-                asyncio.run(production.complete(browser, parsed.query))
-                callback_status = "connected"
-            except Exception:
-                callback_status = "unavailable"
-            respond(handler, 303, location=PAGE + "?libtv=" + callback_status,
-                    cookies=(libtv_flow_cookie("", 0, production.callback),))
+        if method == "POST" and (native := re.fullmatch(r"/libtv-production/native/(start|complete)", path)):
+            if not lan or handler.headers.get("Origin") or handler.headers.get_all("X-Workbench-LibTV-Native") != ["1"]:
+                raise WorkbenchError("请使用本机授权助手连接内网工作台", 403)
+            respond(handler, 200, workbench.libtv_native(native[1], request_json(handler, request_length(handler))))
             return True
         if lan and method == "GET" and path == "/directory":
             respond(handler, 200, [{key: entry[key] for key in ("id", "name", "avatarUrl")}
@@ -1127,6 +1157,10 @@ def handle(handler, parsed, workbench, serve_file, render, directory):
                 raise WorkbenchError("找不到该内容", 404)
             if path == "/bootstrap":
                 result = workbench.bootstrap(user, config)
+            elif path == "/libtv-production/helper" and lan:
+                file = Path(__file__).with_name("libtv_team_authorize.py")
+                serve_file(handler, file, "text/plain", file.name, file.stat().st_size, download=True, cache_control="private, no-store")
+                return True
             elif path == "/platform-status":
                 result = workbench.platform_status.snapshot(config)
             elif path == "/assets":
@@ -1161,19 +1195,10 @@ def handle(handler, parsed, workbench, serve_file, render, directory):
                     if not lan:
                         raise WorkbenchError("请从开发版内网工作台进入", 403)
                     if route[2] == "authorize":
-                        if not _operator(handler):
-                            respond(handler, 200, {"official_url": platforms.OFFICIAL_WEB["libtv"],
-                                "detail": "LibTV 拒绝内网 HTTP OAuth 回调。可先在 LibTV 官方页面核价，并由本人确认。"})
-                            return True
-                        browser = auth.secrets.token_urlsafe(32)
-                        try:
-                            url = asyncio.run(production.begin(int(route[1]), browser, restart=True))
-                        except Exception as exc:
-                            raise WorkbenchError("LibTV 官方授权入口暂不可用，请稍后重试", 502) from exc
-                        respond(handler, 200, {"url": url}, cookies=(libtv_flow_cookie(browser, 600, production.callback),))
-                        return True
-                    asyncio.run(production.refresh(int(route[1])))
-                    result = {"accounts": production.public_accounts()}
+                        result = workbench.libtv_handoff(int(route[1]))
+                    else:
+                        asyncio.run(workbench.libtv_production.refresh(int(route[1])))
+                        result = {"accounts": workbench.libtv_production.public_accounts()}
                 elif project and project[2] in {"save", "rewrite", "restore"}:
                     result = workbench.revise(user, project[1], body, project[2])
                 elif project and project[2] in {"source", "source-preview", "source-apply"}:

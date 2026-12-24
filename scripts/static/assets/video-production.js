@@ -678,6 +678,8 @@
     $("platform-accounts").replaceChildren(...current.accounts.map(account => {
       const row = node("article", undefined, "platform-account");
       row.dataset.account = account.id;
+      const slot = current.id === "libtv"
+        ? app.libtv_production.find(item => String(item.slot) === account.id.slice("libtv-".length)) : null;
       const head = node("div", undefined, "platform-account-name");
       const state = node("span", accountStates[account.state], "account-state");
       state.dataset.state = account.state;
@@ -688,6 +690,7 @@
       capability.append(node("strong", account.capability), node("small", ready ? "可制作 · 按确认单执行"
         : current.id === "libtv" ? "只读账号 · " + account.reason
         : account.reason));
+      if (slot) capability.append(node("small", "制作授权 · " + (accountStates[slot.status] || slot.status)));
       const points = node("div", undefined, "account-balance");
       const old = account.balance !== null && (account.stale || account.balance_at < account.checked_at || account.state !== "connected");
       points.append(node("small", old ? "上次余额" : "积分余额"), node("strong", account.balance === null
@@ -698,6 +701,14 @@
       if (account.attempted_at && account.state === "disconnected") time.append(node("small", "最近尝试 " + timeLabel(account.attempted_at)));
       const refresh = button("刷新状态", async () => {
         const result = await api("/platform-status/" + account.id + "/refresh", {});
+        if (slot && slot.status !== "unconnected") {
+          const native = await api("/libtv-production/" + slot.slot + "/refresh", {});
+          if (switching) return;
+          app.libtv_production = native.accounts;
+          const fresh = await api("/bootstrap");
+          if (switching) return;
+          app.accounts = fresh.accounts;
+        }
         if (switching) return;
         await loadPlatformStatus();
         if (view === "platforms" && platformFocus === account.platform) {
@@ -710,10 +721,7 @@
       refresh.className = "compact-button";
       const controls = node("div", undefined, "actions");
       controls.append(refresh);
-      if (current.id === "libtv") {
-        const slot = app.libtv_production.find(item => String(item.slot) === account.id.slice("libtv-".length));
-        if (slot) controls.append(button(slot.status === "unconnected" ? "制作授权" : "续授权", () => beginLibtv(slot)));
-      }
+      if (slot) controls.append(button(slot.status === "unconnected" ? "制作授权" : "续授权", () => beginLibtv(slot)));
       row.append(head, capability, points, time, controls);
       return row;
     }));
@@ -723,14 +731,14 @@
   }
   async function beginLibtv(account) {
     const result = await api("/libtv-production/" + account.slot + "/authorize", {});
-    if (result.url) {
-      location.assign(result.url);
-      return;
-    }
-    $("libtv-authorization-note").textContent = result.detail;
+    $("libtv-authorization-note").textContent = "LibTV 要求在授权者本机完成官方浏览器回调。下载并运行助手，粘贴连接码，再在自动打开的官方页面同意授权。完成一次后，团队成员直接使用账号。";
+    $("libtv-authorization-code").value = result.connection_code;
+    $("libtv-authorization-helper").href = result.helper;
     $("libtv-authorization-link").href = result.official_url;
     openDialog("libtv-authorization-dialog");
   }
+  $("libtv-authorization-code").onclick = event => event.target.select();
+  $("libtv-authorization-dialog").onclose = () => { $("libtv-authorization-code").value = ""; };
   function drawRefs() {
     const contract = app?.platforms[$("platform").value];
     if (!contract) return;

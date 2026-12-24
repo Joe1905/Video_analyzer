@@ -9,7 +9,7 @@ import uuid
 from pathlib import Path
 from tempfile import TemporaryDirectory
 from types import SimpleNamespace
-from unittest.mock import patch
+from unittest.mock import AsyncMock, patch
 from urllib.parse import parse_qs, urlencode, urlsplit
 
 import requests
@@ -181,6 +181,32 @@ def accept_operator_jobs():
             assert store.advance(operator, confirmed["id"])["items"][0]["state"] == "failed"
             assert sum(call.args[1] == "submit" for call in provider.call_args_list) == 2
     print("PASS shared account pool, explicit budget, batch idempotency and old jobs never submitted")
+
+
+def accept_libtv_native():
+    with TemporaryDirectory() as directory:
+        workspace = Workbench(Path(directory))
+        code = workspace.libtv_handoff(2)["connection_code"]
+        callback = "state=fixture-state&code=fixture-code"
+        with patch.object(workspace.libtv_production, "begin", AsyncMock(return_value="https://mcp.liblib.tv/authorize")) as start, \
+             patch.object(workspace.libtv_production, "complete", AsyncMock()) as complete:
+            payload = {"connection_code":code, "callback":callback}
+            try:
+                workspace.libtv_native("complete", payload)
+                raise AssertionError("Completion before start unexpectedly succeeded")
+            except WorkbenchError as error:
+                assert error.status == 409
+            result = workspace.libtv_native("start", {"connection_code":code})
+            assert result["url"] == "https://mcp.liblib.tv/authorize"
+            start.assert_awaited_once_with(2, auth.digest(code))
+            assert workspace.libtv_native("complete", payload) == {"ok":True}
+            complete.assert_awaited_once_with(auth.digest(code), callback)
+            try:
+                workspace.libtv_native("complete", payload)
+                raise AssertionError("Callback replay unexpectedly succeeded")
+            except WorkbenchError as error:
+                assert error.status == 409
+    print("PASS LibTV unauthenticated handoff rejected, account fixed and callback consumed once")
 
 
 def accept_source_draft():
@@ -914,6 +940,7 @@ def main():
         accept_asset_migration()
         accept_local_contracts(store)
         accept_operator_jobs()
+        accept_libtv_native()
         accept_source_draft()
         accept_platform_totals()
         accept_api(store, alice, bob, outsider)
