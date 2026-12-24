@@ -19,7 +19,7 @@ class PlatformError(Exception):
 CONTRACTS = {
     "libtv": {"label": "LibTV", "models": ["Seedance 2.5"], "durations": [5, 10], "sizes": ["720p"],
               "refs": [], "limit": 0, "note": "首版使用纯文本任务。既有账号池只授权账号读取。"},
-    "jimeng": {"label": "即梦", "models": ["Seedance_2.5"], "durations": [5, 10, 15], "sizes": ["720p", "1080p"],
+    "jimeng": {"label": "即梦", "models": ["Seedance_2.6_flash", "Seedance_2.5"], "durations": [5, 10, 15], "sizes": ["720p", "1080p"],
                "refs": ["image", "video"], "limit": 3, "note": "短剧 CLI。首次生成后用原 thread_id 和 run_id 续查。"},
     "vidu": {"label": "Vidu", "models": ["viduq2-drama-std", "viduq3.1-drama-std"],
              "durations": [5, 10, 15], "sizes": ["480p", "720p", "1080p"], "refs": ["image"], "limit": 3,
@@ -103,6 +103,8 @@ def unpack(platform, action, payload):
             return {"state": status if status in {"connected", "expired", "not_logged_in"} else "unknown"}
         return {"state": "connected" if payload.get("ok") is True else "unknown"}
     if action == "quote":
+        if platform == "jimeng" and data.get("priceStatus") != "available":
+            return {"credits": None, "detail": "即梦只返回参考价或未返回有效报价"}
         for key in ("estimatedCredits", "total", "cost_credits", "credit_cost", "cost", "required_credits"):
             value = quote_value(data.get(key))
             if value is not None and not data.get("unknownCount") and data.get("priceStatus") != "unknown":
@@ -111,7 +113,7 @@ def unpack(platform, action, payload):
     if action == "submit":
         # Preserve task identifiers only. Raw CLI output can contain private links and identity data.
         if platform == "jimeng":
-            items = data.get("items") or data.get("tasks") or data.get("results")
+            items = data.get("items") or data.get("tasks") or data.get("results") or data.get("runs")
             if isinstance(items, list) and len(items) == 1 and isinstance(items[0], dict):
                 data = items[0]
             ids = [remote_id(data.get("thread_id") or data.get("threadId")),
@@ -171,7 +173,7 @@ def host_request(message, home, data_dir):
             account_home = home / VIDU_PROFILE_HOMES[profile]
         else:
             raise PlatformError("invalid_account")
-        if action == "observe":
+        if action in {"observe", "status"}:
             return observe_cli(platform, profile, executable, account_home)
         # A separate host switch protects commands with external side effects.
         if action == "submit" and not (home / ".local/state/production-workbench/live-enabled").is_file():
@@ -196,6 +198,8 @@ def host_request(message, home, data_dir):
             prompt = message.get("spec", {}).get("prompt")
             if not isinstance(prompt, str) or not 1 <= len(prompt) <= 10000 or "\x00" in prompt:
                 raise PlatformError("invalid_prompt")
+            if not valid_id(message.get("job")) or spec["count"] != 1:
+                raise PlatformError("invalid_task")
             spec["prompt"] = prompt
         output = None
         remote = message.get("remote", [])
@@ -209,6 +213,13 @@ def host_request(message, home, data_dir):
             if result_file(output):
                 return {"state": "succeeded"}
         args = cli_args(platform, action, spec, files, remote, output)
+        if action == "submit":
+            claims = data_dir / SOCKET_FILE.parent / "workbench-submit-claims"
+            claims.mkdir(mode=0o700, parents=True, exist_ok=True)
+            try:
+                (claims / message["job"]).touch(mode=0o600, exist_ok=False)
+            except FileExistsError:
+                raise PlatformError("already_attempted") from None
         result = subprocess.run([str(executable), *args], cwd=account_home, env=cli_environment(account_home),
                                 stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
                                 timeout=35 if action == "poll" else 20, check=False)
@@ -253,17 +264,19 @@ def libtv_slot(pool, slot, refresh):
     return {"state": account["status"], "scope": "libtv:account:read", "checked": account["refreshed_at"]}
 
 
-def libtv_action(account, action, spec, remote, job, root):
+def libtv_action(account, action, spec, remote, job, root, *, tokens=None):
     """Separate operator-provisioned generation grant. The read-only pool is never used here."""
     from libtv_accounts import BearerAuth, Client, MCP_URL, Tokens, httpx2, streamable_http_client
 
     async def invoke():
-        path = root / "grants" / (account["binding"] + ".json")
-        if path.is_symlink() or (os.name == "posix" and path.stat().st_mode & 0o077):
-            return {"state": "scope_limited", "detail": "生成授权文件权限无效"}
-        with path.open(encoding="utf-8") as stream:
-            grant = Tokens.model_validate(json.load(stream))
-        if grant.expired or not set(grant.scopes) - {"libtv:account:read"}:
+        grant = tokens
+        if grant is None:
+            path = root / "grants" / (account["binding"] + ".json")
+            if path.is_symlink() or (os.name == "posix" and path.stat().st_mode & 0o077):
+                return {"state": "scope_limited", "detail": "生成授权文件权限无效"}
+            with path.open(encoding="utf-8") as stream:
+                grant = Tokens.model_validate(json.load(stream))
+        if grant.expired or "libtv:task:write" not in grant.scopes:
             return {"state": "expired" if grant.expired else "scope_limited"}
         project = remote_id(account.get("project_id"))
         async with asyncio.timeout(30):
@@ -272,11 +285,15 @@ def libtv_action(account, action, spec, remote, job, root):
                     tools = {tool.name: tool.input_schema for tool in (await client.list_tools()).tools}
                     find = lambda name: tools.get(name, {}).get("properties", {})
                     if action == "status":
-                        return {"state": "connected" if project and {"generation_submit", "task_status"} <= tools.keys()
-                                else "scope_limited"}
+                        ready = {"generation_submit", "task_status"} <= tools.keys()
+                        return {"state": "connected" if ready else "scope_limited", "can_quote": "request" in find("generation_quote"),
+                                "detail": "官方 MCP 未提供免费报价" if not find("generation_quote") else
+                                "制作项目尚待绑定" if not project else "使用制作授权"}
                     if action in {"quote", "submit"}:
                         if action == "quote" and "request" not in find("generation_quote"):
-                            return {"credits": None}
+                            return {"credits": None, "detail": "官方 LibTV MCP 未提供免费报价，未知积分时无法提交"}
+                        if not project:
+                            return {"credits": None, "detail": "该制作授权尚未绑定 LibTV 项目"}
                         model = account.get("model")
                         if not project or not isinstance(model, str) or not model:
                             raise PlatformError("missing_model_contract")

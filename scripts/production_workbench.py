@@ -1,5 +1,6 @@
 """NeuroBuddie N1 projects, revisions, shared assets and budgeted platform jobs."""
 
+import asyncio
 import json
 import os
 import re
@@ -17,6 +18,7 @@ from production_auth import API, PAGE, SESSION, STATE, WorkbenchError
 import production_auth as auth
 import production_platforms as platforms
 from production_account_status import PlatformStatus
+from libtv_accounts import LibTVAccounts, PoolError, READ_SCOPE, _operator
 
 
 TEMPLATE_VERSION = "N1-v1.0-20261224"
@@ -45,6 +47,9 @@ N1_PRODUCT = "neurobuddie-n1"
 ASSET_PRODUCTS = {N1_PRODUCT: "NeuroBuddie N1"}
 ASSET_TYPES = {"jpg": "image", "jpeg": "image", "png": "image", "mp4": "video"}
 MAX_UPLOAD = 50 * 1024 * 1024
+LIBTV_PRODUCTION = API + "/libtv-production"
+LIBTV_FLOW_COOKIE = "video_production_libtv_flow"
+LIBTV_SCOPES = (READ_SCOPE, "libtv:project:read", "libtv:task:write")
 TABLES = """
 CREATE TABLE IF NOT EXISTS sessions(token TEXT PRIMARY KEY, tenant TEXT, subject TEXT, name TEXT, expires REAL,
                                     verified INTEGER DEFAULT 0);
@@ -64,6 +69,8 @@ CREATE TABLE IF NOT EXISTS platform_account_status(id TEXT PRIMARY KEY, state TE
                                                   balance_at REAL, attempted_at REAL NOT NULL);
 CREATE TABLE IF NOT EXISTS project_assets(project TEXT, asset TEXT, created REAL, PRIMARY KEY(project, asset));
 CREATE TABLE IF NOT EXISTS plans(id TEXT PRIMARY KEY, tenant TEXT, owner TEXT, spec TEXT, expires REAL);
+CREATE TABLE IF NOT EXISTS rewrite_attempts(project TEXT, base INTEGER, shot TEXT, instruction TEXT, state TEXT,
+                                            PRIMARY KEY(project, base, shot, instruction));
 CREATE TABLE IF NOT EXISTS jobs(id TEXT PRIMARY KEY, tenant TEXT, owner TEXT, project TEXT, spec TEXT,
                                 fingerprint TEXT, items TEXT, created REAL);
 CREATE UNIQUE INDEX IF NOT EXISTS job_dedup ON jobs(tenant, owner, fingerprint);
@@ -92,6 +99,41 @@ def check_id(value):
     if not platforms.valid_id(value):
         raise WorkbenchError("找不到该内容", 404)
     return value
+
+
+SOURCE_MARKER = re.compile(r"(?im)^[ \t#>*-]*(?:(?:镜头|分镜|场景|shot|scene)[ \t]*[0-9一二三四五六七八九十]+\b|[0-9]+[.)、][ \t]+)")
+SOURCE_TIME = re.compile(r"[0-9:]+(?:\.[0-9]+)?\s*(?:–|—|-|至|~)\s*[0-9:]+(?:\.[0-9]+)?\s*(?:秒|s)?")
+
+
+def source_shots(source, salt):
+    if len(re.sub(r"\W", "", source)) < 20:
+        raise WorkbenchError("原稿内容太短，请先补录至少 20 个文字或数字后再拆分镜", 409)
+    marks = [match.start() for match in SOURCE_MARKER.finditer(source)]
+    if len(marks) >= 2:
+        positions = sorted({0, *marks, len(source)})
+        chunks = [source[start:end] for start, end in zip(positions, positions[1:])]
+    else:
+        chunks = re.split(r"\n\s*\n+", source)
+        if len(chunks) == 1:
+            chunks = re.split(r"(?<=[。！？!?；;])\s*|\n+", source)
+    chunks = [part.strip() for part in chunks if part.strip()]
+    if len(chunks) > 20 or any(len(part) > 2600 for part in chunks):
+        # Keep all source text while respecting the editor's field and shot limits.
+        combined = "\n\n".join(chunks)
+        chunks = [combined[start:start + 2600] for start in range(0, len(combined), 2600)]
+    shots = []
+    for index, part in enumerate(chunks, start=1):
+        first = part.splitlines()[0]
+        timing = SOURCE_TIME.search(first)
+        dialogue = [match for match in re.findall(r"(?im)^\s*(?:对白|台词|旁白|字幕|dialogue|voiceover)\s*[：:]\s*(.+)$", part)]
+        shots.append({"id": auth.digest(f"{salt}:{index}")[:32],
+                      "timing": timing.group(0).strip() if timing else f"镜头 {index} · 时长待定",
+                      "visual": part, "dialogue": "\n".join(dialogue), "prompt": part})
+    return script_value(shots)
+
+
+def template_shot(shot):
+    return any(shot["visual"] == part[1] and shot["dialogue"] == part[2] for part in DEFAULT_SHOTS)
 
 
 def asset_product(value):
@@ -123,6 +165,7 @@ class Workbench:
     def __init__(self, data_dir, pool=None):
         self.root = data_dir / "production-workbench"
         self.pool = pool
+        self.libtv_production = LibTVAccounts(self.root / "libtv-production", page=LIBTV_PRODUCTION, scopes=LIBTV_SCOPES)
         self.initialize_lock = threading.Lock()
         self.asset_lock = threading.RLock()
         self.thumbnail_lock = threading.Lock()
@@ -142,10 +185,14 @@ class Workbench:
                     init.executescript(TABLES)
                     if "verified" not in {row[1] for row in init.execute("PRAGMA table_info(sessions)")}:
                         init.execute("ALTER TABLE sessions ADD COLUMN verified INTEGER DEFAULT 0")
+                    if "operator_until" not in {row[1] for row in init.execute("PRAGMA table_info(sessions)")}:
+                        init.execute("ALTER TABLE sessions ADD COLUMN operator_until REAL")
                     init.execute("BEGIN IMMEDIATE")
                     if "product_id" not in {row[1] for row in init.execute("PRAGMA table_info(assets)")}:
                         init.execute("ALTER TABLE assets ADD COLUMN product_id TEXT")
                         init.execute("UPDATE assets SET product_id=? WHERE basic=1", (N1_PRODUCT,))
+                    if "source_hash" not in {row[1] for row in init.execute("PRAGMA table_info(revisions)")}:
+                        init.execute("ALTER TABLE revisions ADD COLUMN source_hash TEXT")
                 (self.root / "workbench.sqlite").chmod(0o600)
                 self.initialized = True
         conn = sqlite3.connect(self.root / "workbench.sqlite", timeout=10)
@@ -179,6 +226,10 @@ class Workbench:
         matches = config.get("asset_managers", {}).get(user["tenant"], [])
         return user.get("verified") is True and isinstance(matches, list) and user["subject"] in matches
 
+    @staticmethod
+    def paid(user):
+        return user.get("operator") is True or user.get("verified") is True
+
     def project(self, conn, user, key):
         row = conn.execute("SELECT * FROM projects WHERE id=? AND tenant=? AND owner=?",
                            (check_id(key), *self.principal(user))).fetchone()
@@ -208,7 +259,9 @@ class Workbench:
         for version in versions:
             version["shots"] = json.loads(version.pop("script"))
             version.pop("project")
+        source_hash = auth.digest(project["source"])
         return {"id": key, "title": project["title"], "brief": project["brief"], "source": project["source"],
+                "source_hash": source_hash, "custom_source": project["source"] != SOURCE_FILE.read_text(encoding="utf-8"),
                 "head": project["head"], "versions": versions, "rules": RULES, "assets": refs}
 
     def project_asset(self, user, key, body):
@@ -238,7 +291,7 @@ class Workbench:
         with self.db() as conn:
             conn.execute("INSERT INTO projects VALUES (?, ?, ?, ?, ?, ?, 1, ?)",
                          (key, *self.principal(user), title, brief, source, time.time()))
-            conn.execute("INSERT INTO revisions VALUES (?, 1, ?, ?, ?)",
+            conn.execute("INSERT INTO revisions(project, number, script, reason, created) VALUES (?, 1, ?, ?, ?)",
                          (key, pack(shots), "由 N1 模板建立草稿", time.time()))
         return self.project_details(user, key)
 
@@ -247,9 +300,10 @@ class Workbench:
             project = self.project(conn, user, key)
             if type(body.get("base")) is not int or body["base"] != project["head"]:
                 raise WorkbenchError("项目已有新版本，请先重新加载", 409)
-            old = conn.execute("SELECT script FROM revisions WHERE project=? AND number=?",
+            old = conn.execute("SELECT script, source_hash FROM revisions WHERE project=? AND number=?",
                                (key, project["head"])).fetchone()
             shots = json.loads(old["script"])
+            source_hash = old["source_hash"]
             if action == "restore":
                 if type(body.get("number")) is not int:
                     raise WorkbenchError("版本编号无效")
@@ -258,6 +312,7 @@ class Workbench:
                 if not selected:
                     raise WorkbenchError("找不到该版本", 404)
                 shots = json.loads(selected["script"])
+                source_hash = selected["source_hash"]
                 reason = f"恢复版本 {selected['number']}"
             elif action == "save":
                 shots = script_value(body.get("shots"))
@@ -267,38 +322,83 @@ class Workbench:
                 target = next((shot for shot in shots if shot["id"] == body.get("shot")), None)
                 if target is None:
                     raise WorkbenchError("找不到该镜头", 404)
-                shots[shots.index(target)] = self.rewrite(project, shots, target, note, verified=user["verified"])
-                reason = "重制镜头：" + note
+                if body.get("mode", "local") == "local":
+                    edited = {**target, "prompt": clean(target["prompt"] + "\n重制要求：" + note, 3000, "提示词")}
+                    reason = "记录重制要求：" + note
+                elif body["mode"] == "deepseek":
+                    edited = self.rewrite(user, project, target, note, body)
+                    reason = "DeepSeek 重制镜头：" + note
+                else:
+                    raise WorkbenchError("文本重制模式无效")
+                shots[shots.index(target)] = edited
         with self.db() as conn:
             conn.execute("BEGIN IMMEDIATE")
             live = self.project(conn, user, key)
             if live["head"] != body["base"]:
                 raise WorkbenchError("项目已有新版本，请先重新加载", 409)
             number = live["head"] + 1
-            conn.execute("INSERT INTO revisions VALUES (?, ?, ?, ?, ?)", (key, number, pack(shots), reason, time.time()))
+            conn.execute("INSERT INTO revisions VALUES (?, ?, ?, ?, ?, ?)",
+                         (key, number, pack(shots), reason, time.time(), source_hash))
             conn.execute("UPDATE projects SET head=?, updated=? WHERE id=?", (number, time.time(), key))
         return self.project_details(user, key)
 
-    def rewrite(self, project, shots, target, note, *, verified):
+    def source(self, user, key, body, action):
+        with self.db() as conn:
+            if action != "source-preview":
+                conn.execute("BEGIN IMMEDIATE")
+            project = self.project(conn, user, key)
+            current_hash = auth.digest(project["source"])
+            if body.get("source_hash") != current_hash or body.get("base") != project["head"]:
+                raise WorkbenchError("原稿或分镜已在其他页面更新，请刷新后重试", 409)
+            if action == "source":
+                value = clean(body.get("source"), 16000, "原稿", False)
+                conn.execute("UPDATE projects SET source=?, updated=? WHERE id=?", (value, time.time(), key))
+            else:
+                shots = source_shots(project["source"], f"{key}:{project['head']}:{current_hash}")
+                if action == "source-preview":
+                    return {"base": project["head"], "source_hash": current_hash, "shots": shots}
+                if body.get("confirm") is not True:
+                    raise WorkbenchError("请先预览拆镜并确认应用")
+                number = project["head"] + 1
+                conn.execute("INSERT INTO revisions VALUES (?, ?, ?, ?, ?, ?)",
+                             (key, number, pack(shots), "由原稿预览拆分镜", time.time(), current_hash))
+                conn.execute("UPDATE projects SET head=?, updated=? WHERE id=?", (number, time.time(), key))
+        return self.project_details(user, key)
+
+    def rewrite(self, user, project, target, note, body):
         config = self.config()
-        if config.get("text_live") is not True or not verified:
-            return {**target, "prompt": clean(target["prompt"] + "\n重制要求：" + note, 3000, "提示词")}
+        if config.get("text_live") is not True or not self.paid(user):
+            raise WorkbenchError("请从受保护的操作员入口启用真实改写", 403)
+        limit = body.get("output_tokens")
+        if body.get("confirm") is not True or type(limit) is not int or not 512 <= limit <= 1600:
+            raise WorkbenchError("请确认一次计费改写及 512 至 1600 个输出 token 的预算")
         api_key = os.getenv("DEEPSEEK_API_KEY")
         if not api_key:
             raise WorkbenchError("文本服务尚未配置", 503)
         from deepseek_postprocess import call_deepseek, extract_content, parse_json_content
 
-        prompt = pack({"instruction": "只重写指定镜头，返回 timing、visual、dialogue、prompt 四个字符串字段。",
-                       "rules": RULES, "source": project["source"], "brief": project["brief"], "shots": shots,
-                       "target": target, "revision_request": note})
+        prompt = pack({"instruction": "只重写指定镜头，保留语言、产品事实与时间衔接。返回 timing、visual、dialogue、prompt 四个字符串字段。不要以重制要求作为输出。",
+                       "rules": RULES, "brief": project["brief"], "target": target, "revision_request": note})
+        if len(prompt.encode()) > 16384:
+            raise WorkbenchError("镜头、简述及重制要求合计超过 16 KiB 输入上限")
+        attempt = (project["id"], project["head"], target["id"], auth.digest(note))
+        with self.db() as conn:
+            conn.execute("BEGIN IMMEDIATE")
+            if self.project(conn, user, project["id"])["head"] != project["head"]:
+                raise WorkbenchError("项目已有新版本，请先重新加载", 409)
+            if not conn.execute("INSERT OR IGNORE INTO rewrite_attempts VALUES (?, ?, ?, ?, 'started')", attempt).rowcount:
+                raise WorkbenchError("该版本的同一镜头和要求已有改写记录，可核对版本或文本服务账单", 409)
         try:
             result = call_deepseek(api_key=api_key, prompt=prompt, api_url=os.getenv("DEEPSEEK_API_URL") or
                                    "https://api.deepseek.com/v1", model=os.getenv("DEEPSEEK_MODEL") or
-                                   "deepseek-v4-flash", max_tokens=1600, reasoning_effort="disabled")
+                                   "deepseek-v4-flash", max_tokens=limit, reasoning_effort="disabled")
             candidate = parse_json_content(extract_content(result))
-            return script_value([{**candidate, "id": target["id"]}])[0]
+            edited = script_value([{**candidate, "id": target["id"]}])[0]
         except Exception as exc:
-            raise WorkbenchError("文本重制失败。可重试当前镜头或手动编辑", 502) from exc
+            raise WorkbenchError("未收到可保存的改写结果，可能已计费。请核对文本服务，或手动编辑", 502) from exc
+        with self.db() as conn:
+            conn.execute("UPDATE rewrite_attempts SET state='received' WHERE project=? AND base=? AND shot=? AND instruction=?", attempt)
+        return edited
 
     def asset(self, conn, user, key, operation, config):
         row = conn.execute("SELECT * FROM assets WHERE id=? AND tenant=?",
@@ -515,9 +615,25 @@ class Workbench:
         for platform in platforms.CONTRACTS:
             key = "mock-" + platform
             accounts[key] = {"id": key, "binding": key, "platform": platform, "mode": "mock", "label": "模拟账号"}
-        if not user.get("verified"):
-            return accounts
-        for record in config.get("accounts", []):
+        if user.get("operator") and config.get("live") is True:
+            for provider, homes in (("jimeng", platforms.PROFILE_HOMES), ("vidu", platforms.VIDU_PROFILE_HOMES)):
+                for profile in homes:
+                    key = f"real-{provider}-{profile}"
+                    accounts[key] = {"id": key, "binding": auth.digest(key)[:32], "platform": provider, "mode": "live",
+                                     "profile": profile, "label": f"账号 {int(profile):02d}"}
+            for slot in self.libtv_production.public_accounts():
+                if slot["status"] != "connected":
+                    continue
+                number = slot["slot"]
+                key = f"real-libtv-{number}"
+                try:
+                    binding = self.libtv_production.pin(number)
+                except PoolError:
+                    continue
+                settings = config.get("libtv_production", {}).get(str(number), {})
+                accounts[key] = {**settings, "id": key, "binding": binding, "platform": "libtv", "mode": "live",
+                                 "profile": "generation", "slot": number, "label": slot["identity"]}
+        for record in config.get("accounts", []) if user.get("verified") else ():
             if (not isinstance(record, dict) or record.get("tenant") != user["tenant"]
                     or user["subject"] not in record.get("owners", [])):
                 continue
@@ -542,15 +658,28 @@ class Workbench:
         account = self.account(user, key, config)
         if account["mode"] == "mock":
             return {"state": "mock", "detail": "受控模拟，不调用平台"}
-        return platforms.call(self.root, self.pool, account, "status", refresh=True)
+        return self.provider(account, "status", refresh=True)
+
+    def provider(self, account, action, *args, **kwargs):
+        if account["platform"] == "libtv" and account.get("slot"):
+            try:
+                asyncio.run(self.libtv_production.refresh(account["slot"]))
+                tokens = self.libtv_production.tokens_for_binding(account["binding"])
+            except Exception:
+                return {"state": "expired", "detail": "请重新核验当前 LibTV 制作授权"}
+            return platforms.libtv_action(account, action, kwargs.get("spec") or (args[0] if args else None),
+                                          kwargs.get("remote", ()), kwargs.get("job", ""), self.root, tokens=tokens)
+        return platforms.call(self.root, self.pool, account, action, *args, **kwargs)
 
     def bootstrap(self, user, config):
         accounts = self.accounts(user, config)
         return {"name": user["name"], "projects": self.projects(user), "platforms": platforms.CONTRACTS,
                 "ratios": platforms.RATIOS, "visibility": VISIBILITY, "manage": self.can_manage(user, config),
                 "asset_products": ASSET_PRODUCTS, "default_asset_product": N1_PRODUCT,
-                "live": bool(user["verified"]) and config.get("live") is True,
-                "text_live": bool(user["verified"]) and config.get("text_live") is True,
+                "live": self.paid(user) and config.get("live") is True,
+                "text_live": self.paid(user) and config.get("text_live") is True,
+                "operator": user.get("operator") is True,
+                "libtv_production": self.libtv_production.public_accounts() if user.get("operator") else [],
                 "context": user["context"], "selection": not user["verified"],
                 "fixture": self.fixture(config) is not None,
                 "accounts": [{key: item.get(key) for key in ("id", "label", "mode", "platform")}
@@ -588,7 +717,7 @@ class Workbench:
             project = self.project(conn, user, body.get("project"))
             if body.get("revision") != project["head"]:
                 raise WorkbenchError("请先加载并保存最新脚本", 409)
-            row = conn.execute("SELECT script FROM revisions WHERE project=? AND number=?",
+            row = conn.execute("SELECT script, source_hash FROM revisions WHERE project=? AND number=?",
                                (project["id"], project["head"])).fetchone()
             shots = json.loads(row["script"])
             selected = body.get("shots")
@@ -596,28 +725,44 @@ class Workbench:
                     or len(set(selected)) != len(selected) or set(selected) - {shot["id"] for shot in shots}):
                 raise WorkbenchError("请选择至少一个有效镜头")
             shots = [shot for shot in shots if shot["id"] in selected]
+            source_hash = auth.digest(project["source"])
+            custom_source = project["source"] != SOURCE_FILE.read_text(encoding="utf-8")
+            if (row["source_hash"] and row["source_hash"] != source_hash
+                    or custom_source and any(template_shot(shot) for shot in shots)):
+                raise WorkbenchError("所选分镜仍为模板镜头或原稿已更新，请先从原稿拆分镜或编辑镜头画面和对白", 409)
             refs = self.refs(conn, user, body.get("refs", []), platform, config)
         if len(shots) * spec["count"] > 6:
             raise WorkbenchError("每次最多提交 6 个独立片段")
         if any(len(self.prompt(shot)) > 10000 for shot in shots):
             raise WorkbenchError("单镜头生成提示超长")
         mode = account["mode"]
-        quote = None
+        quote, balance, quote_reason = None, None, "当前授权仅支持账号读取"
         if mode == "live" and not (platform == "libtv" and account["profile"] != "generation"):
-            value = platforms.call(self.root, self.pool, account, "quote", spec, refs)
+            if config.get("live") is not True:
+                raise WorkbenchError("真实生成尚未开启", 409)
+            value = self.provider(account, "quote", spec, refs)
             quote = platforms.quote_value(value.get("credits"))
+            quote_reason = value.get("detail") or "平台未返回可核对的免费报价"
+            if platform != "libtv":
+                state = self.provider(account, "status")
+                balance = platforms.quote_value(state.get("balance"))
+                if state.get("state") != "connected":
+                    raise WorkbenchError("该真实账号授权不可用，请刷新账号状态", 409)
         spec.update(project=project["id"], revision=project["head"], title=project["title"], shots=shots,
                     refs=refs, platform=platform, account=account["id"], account_label=account.get("label"),
-                    binding=account["binding"], mode=mode, unit_price=quote,
+                    binding=account["binding"], mode=mode, unit_price=quote, balance_at_quote=balance, source_hash=source_hash,
                     transient=mode == "mock" and body.get("transient") is True)
         key = uid()
         with self.db() as conn:
             conn.execute("DELETE FROM plans WHERE expires<=?", (time.time(),))
             conn.execute("INSERT INTO plans VALUES (?, ?, ?, ?, ?)",
                          (key, *self.principal(user), pack(spec), time.time() + 600))
-        return {"id": key, "spec": self.public_spec(spec), "quantity": len(shots) * spec["count"],
-                "price": 0 if mode == "mock" else None if quote is None else quote * len(shots) * spec["count"],
-                "can_submit": mode == "mock" or config.get("live") is True and quote is not None}
+        quantity = len(shots) * spec["count"]
+        price = 0 if mode == "mock" else None if quote is None else quote * quantity
+        enough = price is not None and (balance is None or balance >= price)
+        return {"id": key, "spec": self.public_spec(spec), "quantity": quantity, "price": price, "balance": balance,
+                "reason": quote_reason if price is None else "该账号可查询的积分余额不足" if not enough else None,
+                "can_submit": mode == "mock" or config.get("live") is True and enough}
 
     @staticmethod
     def public_spec(spec):
@@ -648,13 +793,15 @@ class Workbench:
             spec = json.loads(plan["spec"])
             account = self.account(user, spec["account"], config, spec["binding"])
             project = self.project(conn, user, spec["project"])
-            if project["head"] != spec["revision"]:
+            if project["head"] != spec["revision"] or spec.get("source_hash") != auth.digest(project["source"]):
                 raise WorkbenchError("脚本版本已更改，请重新报价", 409)
             if spec["refs"] != self.refs(conn, user, [ref["id"] for ref in spec["refs"]], spec["platform"], config):
                 raise WorkbenchError("参考素材已变更，请重新报价", 409)
             quantity = len(spec["shots"]) * spec["count"]
+            balance = spec.get("balance_at_quote")
             if spec["mode"] == "live" and (config.get("live") is not True or account["mode"] != "live"
-                    or spec["unit_price"] is None or spec["unit_price"] * quantity > budget):
+                    or spec["unit_price"] is None or spec["unit_price"] * quantity > budget
+                    or balance is not None and spec["unit_price"] * quantity > balance):
                 raise WorkbenchError("当前未启用真实生成，或没有可核对且在预算内的平台报价", 409)
             fingerprint = auth.digest(pack({field: spec[field] for field in (
                 "project", "revision", "shots", "refs", "platform", "binding", "mode",
@@ -664,14 +811,41 @@ class Workbench:
             if existing:
                 return self.job_view(existing)
             spec["budget"] = budget
-            items = [{"id": uid(), "shot": shot["id"], "sample": index + 1, "state": "queued", "message": "",
-                      "remote": []} for shot in spec["shots"] for index in range(spec["count"])]
-            conn.execute("INSERT INTO jobs VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
-                         (key, *self.principal(user), spec["project"], pack(spec), fingerprint, pack(items), time.time()))
-            row = conn.execute("SELECT * FROM jobs WHERE id=?", (key,)).fetchone()
-        if spec["mode"] == "live":
-            self.advance(user, key)
+            real = spec["mode"] == "live"
+            now = time.time()
+            state = "confirmed" if real else "queued"
+            items = [{"id": uid(), "shot": shot["id"], "sample": index + 1, "state": state, "message": "",
+                      "remote": [], "started": now} for shot in spec["shots"] for index in range(spec["count"])]
+            if real and not self.worker_slots.acquire(blocking=False):
+                raise WorkbenchError("制作通道正忙，请在本次报价有效期内重新确认", 429)
+            try:
+                conn.execute("INSERT INTO jobs VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
+                             (key, *self.principal(user), spec["project"], pack(spec), fingerprint, pack(items), now))
+                row = conn.execute("SELECT * FROM jobs WHERE id=?", (key,)).fetchone()
+                conn.commit()
+                if real:
+                    threading.Thread(target=self.run_confirmed, args=(user, key, spec, account, items),
+                                     daemon=True, name="production-submit").start()
+            except Exception:
+                if real:
+                    self.worker_slots.release()
+                raise
         return self.job_view(row)
+
+    def run_confirmed(self, user, key, spec, account, confirmed):
+        try:
+            for approved in confirmed:
+                with self.db() as conn:
+                    conn.execute("BEGIN IMMEDIATE")
+                    items = json.loads(self.job(conn, user, key)["items"])
+                    item = next(entry for entry in items if entry["id"] == approved["id"])
+                    if item["state"] != "confirmed":
+                        continue
+                    item.update(state="submitting", started=time.time(), claim=uid())
+                    conn.execute("UPDATE jobs SET items=? WHERE id=?", (pack(items), key))
+                self.run_item(user, key, spec, account, item, "submit")
+        finally:
+            self.worker_slots.release()
 
     def job(self, conn, user, key):
         row = conn.execute("SELECT * FROM jobs WHERE id=? AND tenant=? AND owner=?",
@@ -716,23 +890,23 @@ class Workbench:
                 account = self.account(user, spec["account"], config, spec["binding"])
                 now = time.time()
                 for item in items:
+                    if item["state"] == "queued" or (item["state"] == "confirmed" and now - item["started"] > 480):
+                        item.update(state="failed", message="提交未开始，请核对原任务记录后决定后续操作")
                     if item["state"] in {"submitting", "checking"} and now - item.get("started", now) > 100:
                         item.update(state="query_error" if item["remote"] else "unknown",
                                     message="上次请求中断，原任务不会自动重提")
                         item.pop("claim", None)
-                if any(item["state"] in {"submitting", "checking"} for item in items):
-                    return self.job_view(row)
-                candidates = [item for item in items if item["state"] == "queued"] or [
+                busy = any(item["state"] in {"submitting", "checking"} for item in items)
+                candidates = [
                     item for item in items if item["state"] in {"running", "query_error", "unknown"}
-                    and (item["remote"] or spec["platform"] == "libtv")]
-                if candidates and self.worker_slots.acquire(blocking=False):
+                    and (item["remote"] or spec["platform"] == "libtv" and item["state"] == "unknown")]
+                if candidates and not busy and self.worker_slots.acquire(blocking=False):
                     item = candidates[0]
-                    action = "submit" if item["state"] == "queued" else "poll"
                     claim = uid()
-                    item.update(state="submitting" if action == "submit" else "checking", started=now, claim=claim)
+                    item.update(state="checking", started=now, claim=claim)
                     conn.execute("UPDATE jobs SET items=? WHERE id=?", (pack(items), key))
                     conn.commit()
-                    worker = threading.Thread(target=self.run_item, args=(user, key, spec, account, item, action),
+                    worker = threading.Thread(target=self.run_item, args=(user, key, spec, account, item, "poll"),
                                               daemon=True, name="production-platform")
                     worker.start()
                 else:
@@ -757,7 +931,8 @@ class Workbench:
                         current.pop("claim", None)
                         conn.execute("UPDATE jobs SET items=? WHERE id=?", (pack(items), key))
             finally:
-                self.worker_slots.release()
+                if action == "poll":
+                    self.worker_slots.release()
 
     def execute_item(self, user, spec, account, item, action, result):
         config = self.config()
@@ -776,14 +951,20 @@ class Workbench:
                 if spec["refs"] != refs or config.get("live") is not True:
                     result.update(state="failed", message="参考素材或真实生成开关已变更")
                     return
-                quote = platforms.call(self.root, self.pool, account, "quote", payload, refs)
+                quote = self.provider(account, "quote", payload, refs)
                 current = platforms.quote_value(quote.get("credits"))
                 if current is None or current > spec["unit_price"]:
                     result.update(state="failed", message="实时价格超出确认范围或无法核对")
                     return
-                response = platforms.call(self.root, self.pool, account, action, payload, refs, job=item["id"])
+                if spec["platform"] != "libtv":
+                    state = self.provider(account, "status")
+                    balance = platforms.quote_value(state.get("balance"))
+                    if state.get("state") != "connected" or balance is not None and balance < current:
+                        result.update(state="failed", message="账号授权失效或可查询积分不足")
+                        return
+                response = self.provider(account, action, payload, refs, job=item["id"])
         else:
-            response = platforms.call(self.root, self.pool, account, action, remote=item["remote"], job=item["id"])
+            response = self.provider(account, action, remote=item["remote"], job=item["id"])
         if response.get("remote"):
             result["remote"] = response["remote"]
         if action == "submit":
@@ -857,6 +1038,10 @@ def request_json(handler, length):
     return value
 
 
+def libtv_flow_cookie(value, age, callback):
+    return f"{LIBTV_FLOW_COOKIE}={value}; Path={callback}; Max-Age={age}; HttpOnly; SameSite=Lax"
+
+
 def handle(handler, parsed, workbench, serve_file, render, directory):
     if parsed.path == PAGE and handler.command in {"GET", "HEAD"}:
         respond(handler, 200, render(), html=True)
@@ -871,8 +1056,22 @@ def handle(handler, parsed, workbench, serve_file, render, directory):
         query = parse_qs(parsed.query, keep_blank_values=True, max_num_fields=12)
         params = {key: values[0] for key, values in query.items()}
         lan = os.getenv("WEB_PORT") == "4003" and auth.is_lan(handler)
+        operator_entry = lan and _operator(handler)
         if method == "GET" and path == "/auth":
-            respond(handler, 200, {"oauth": bool(oauth), "selection": lan})
+            respond(handler, 200, {"oauth": bool(oauth), "selection": lan, "operator_entry": operator_entry})
+            return True
+        production = workbench.libtv_production
+        if method == "GET" and parsed.path == production.callback:
+            browser = auth.cookie_value(handler, LIBTV_FLOW_COOKIE) if operator_entry else ""
+            if not browser:
+                raise WorkbenchError("请在发起授权的操作员浏览器中完成 LibTV 授权", 403)
+            try:
+                asyncio.run(production.complete(browser, parsed.query))
+                callback_status = "connected"
+            except Exception:
+                callback_status = "unavailable"
+            respond(handler, 303, location=PAGE + "?libtv=" + callback_status,
+                    cookies=(libtv_flow_cookie("", 0, production.callback),))
             return True
         if lan and method == "GET" and path == "/directory":
             respond(handler, 200, [{key: entry[key] for key in ("id", "name", "avatarUrl")}
@@ -906,7 +1105,7 @@ def handle(handler, parsed, workbench, serve_file, render, directory):
             if not user["verified"] and handler.headers.get("X-Workbench-Context") != user["context"]:
                 raise WorkbenchError("工作区已切换，请重新载入页面", 409)
         asset = re.fullmatch(r"/assets/([a-f0-9]{32})(?:/(thumbnail|preview|original|download|replace|visibility|product|delete))?", path)
-        project = re.fullmatch(r"/projects/([a-f0-9]{32})(?:/(save|rewrite|restore|jobs|assets))?", path)
+        project = re.fullmatch(r"/projects/([a-f0-9]{32})(?:/(save|rewrite|restore|jobs|assets|source|source-preview|source-apply))?", path)
         job = re.fullmatch(r"/jobs/([a-f0-9]{32})(?:/(advance|media/([a-f0-9]{32})))?", path)
         observation = re.fullmatch(r"/platform-status/([a-z]+-[0-9]+)/refresh", path)
         if method in {"GET", "HEAD"}:
@@ -927,6 +1126,7 @@ def handle(handler, parsed, workbench, serve_file, render, directory):
                 raise WorkbenchError("找不到该内容", 404)
             if path == "/bootstrap":
                 result = workbench.bootstrap(user, config)
+                result["operator_entry"] = operator_entry
             elif path == "/platform-status":
                 result = workbench.platform_status.snapshot(config)
             elif path == "/assets":
@@ -957,8 +1157,28 @@ def handle(handler, parsed, workbench, serve_file, render, directory):
                     return True
                 if path == "/projects":
                     result = workbench.create(user, body)
+                elif path == "/operator":
+                    if not operator_entry:
+                        raise WorkbenchError("普通内网选人仅决定工作区", 403)
+                    auth.enable_operator(workbench.db, handler, user)
+                    result = {"ok": True}
+                elif (route := re.fullmatch(r"/libtv-production/([12])/(authorize|refresh)", path)):
+                    if not operator_entry or not user["operator"]:
+                        raise WorkbenchError("请先通过受保护入口启用本次操作会话", 403)
+                    if route[2] == "authorize":
+                        browser = auth.secrets.token_urlsafe(32)
+                        try:
+                            url = asyncio.run(production.begin(int(route[1]), browser, restart=True))
+                        except Exception as exc:
+                            raise WorkbenchError("LibTV 官方授权入口暂不可用，请稍后重试", 502) from exc
+                        respond(handler, 200, {"url": url}, cookies=(libtv_flow_cookie(browser, 600, production.callback),))
+                        return True
+                    asyncio.run(production.refresh(int(route[1])))
+                    result = {"accounts": production.public_accounts()}
                 elif project and project[2] in {"save", "rewrite", "restore"}:
                     result = workbench.revise(user, project[1], body, project[2])
+                elif project and project[2] in {"source", "source-preview", "source-apply"}:
+                    result = workbench.source(user, project[1], body, project[2])
                 elif project and project[2] == "assets":
                     result = workbench.project_asset(user, project[1], body)
                 elif asset and asset[2] in {"visibility", "product", "delete"}:
@@ -982,6 +1202,8 @@ def handle(handler, parsed, workbench, serve_file, render, directory):
         respond(handler, exc.status, {"error": str(exc)})
     except platforms.PlatformError as exc:
         respond(handler, 400, {"error": str(exc)})
+    except PoolError as exc:
+        respond(handler, exc.status, {"error": str(exc)})
     except (FileNotFoundError, IsADirectoryError):
         respond(handler, 404, {"error": "文件暂不可用"})
     except (ValueError, TypeError, KeyError, AttributeError):

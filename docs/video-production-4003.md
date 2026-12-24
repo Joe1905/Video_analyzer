@@ -10,7 +10,7 @@
 docker-compose -p short-video-analyzer-dev -f docker-compose.yml -f docker-compose.proxy-dev.yml exec -T web python scripts/test_production_workbench.py
 ```
 
-模拟操作走固定测试视频。即梦和 Vidu 使用已有 `jimeng-preflight-4003` 的受保护宿主机套接字，更新其 Python 实现后需由宿主机用户运行 `systemctl --user restart jimeng-preflight-4003`。既有预检 HTTP 路由仍仅供本机运维使用。真实生成开关默认关闭，文本功能默认只在选中镜头中写入重制要求。
+模拟操作走固定测试视频。即梦和 Vidu 使用 `jimeng-preflight-4003` 的受保护宿主机套接字，更新其 Python 实现后需由宿主机用户运行 `systemctl --user restart jimeng-preflight-4003`。既有预检 HTTP 路由仍仅供本机运维。全量验收脚本要求计费开关关闭，可使用其中的 `accept_operator_jobs()` 和 `accept_local_contracts()` 单独执行隔离测试。
 
 需要截图时，在 `exec -T web` 后使用 `env WORKBENCH_EVIDENCE=1 python scripts/test_production_workbench.py`。截图保存到命令打印的 `/workspace/output/workbench-evidence-*`。
 
@@ -28,7 +28,13 @@ docker-compose -p short-video-analyzer-dev -f docker-compose.yml -f docker-compo
 | `mock_fixture` | 容器内经管理员核实的非敏感 MP4 绝对路径。 |
 | `platform_status_pending` | 按平台登记尚未授权的只读观察编号，例如 `{"jimeng": [3]}`。待授权条目不计入真实已配置账号数，也不调用上游。 |
 | `text_live` | 管理员允许后，使用项目已有 DeepSeek 文本服务做局部重制。 |
-| `live` | 管理员允许真实付费生成的总开关。即梦和 Vidu 还要求宿主机 `~/.local/state/production-workbench/live-enabled`，本轮不设置。 |
+| `live` | 管理员允许真实付费生成的总开关。即梦和 Vidu 还要求宿主机 `~/.local/state/production-workbench/live-enabled`。 |
+
+## 操作员入口
+
+在已建立开发版 SSH 转发的电脑打开 `http://127.0.0.1:44003/video-production`。其他已获开发服务器 SSH 权限的电脑可用自己的登录方式运行 `ssh -N -o ExitOnForwardFailure=yes -L 127.0.0.1:44003:127.0.0.1:4003 openclaw@192.168.1.254`。选择当前工作区，在顶部点「启用真实制作」并确认。授权作用于当前浏览器工作区会话，有效期一小时。切人或退出会结束该会话。该授权只开放制作和制作账号授权控制，素材管理仍按现有飞书身份和管理员清单校验。
+
+现有草稿在「分镜」中查看和编辑原稿，点击「从原稿拆分镜」可免费预览。确认「应用为新分镜版本」后可逐镜编辑，并在「版本记录」恢复旧版本。原稿太短时先补录再拆镜。带自定义原稿的未改模板镜头、以及原稿已更新的旧拆镜版本须先处理才能提交生成。
 
 4003 的内网 HTTP 入口复用邻聊和云盘的飞书目录。服务端按选中的飞书标识读写工作区。需要本人身份核验的操作依赖独立的飞书 OAuth 会话，按飞书核验的 `tenant_key` / `open_id` 处理。 [飞书网站身份验证](https://open.feishu.cn/document/ukTMukTMukTM/uETOwYjLxkDM24SM5AjN)
 
@@ -44,11 +50,11 @@ docker-compose -p short-video-analyzer-dev -f docker-compose.yml -f docker-compo
 
 可查阅素材提供站内缩略图和降分辨率预览，生成和引用要求完全共享或本人所有。调整权限后，服务端会重新校验缩略图、预览、原件和提交前的引用。
 
-4003 的内网选人模式支持手工编辑、单镜头重制要求记录、版本对照和恢复。「重制此镜头」把要求写入选中镜头的提示词，其他镜头、画面和对白保留原文。已核验身份且开启 `text_live` 时，可用 DeepSeek 重写选中镜头的时间、画面、对白和提示词。
+「重制此镜头」可以把要求写入当前镜头提示词。操作员启用真实制作后可另选「使用 DeepSeek 真实改写」，核对一次计费请求和输出 token 上限，再确认改写。DeepSeek 更新选中镜头的时间、画面、对白和提示词，其他镜头保留。费用以实际用量为准，超时或结果不明时会保留本次请求记录，阻止同版本同镜头同要求重发。
 
 ## 平台边界
 
-- **LibTV** 的配置 `profile` 为 `1` 或 `2` 时仅核查既有账号池和刷新授权。生成需要单独提供 `profile: "generation"`、授权范围适当且权限为 `0600` 的 MCP 凭据 `grants/<binding>.json`、批准的 `project_id`、模型 `model`、将 `duration`、`ratio` 和 `size` 映射到模型契约的 `model_params`，以及批准的 `media_domains`。提交附带持久幂等键，拿到任务号后按原任务号回查。当前只读连接可见的 MCP 工具没有报价接口，工作台会显示报价未知并阻止付费提交。
+- **LibTV** 两个账号位继续单独执行只读刷新。操作员在「平台与账号 → LibTV → LibTV 制作授权」发起官方浏览器授权，申请账号读取、项目读取和任务写入权限。制作授权单独存储。若正式 MCP 提供免费报价，运维还需在 `libtv_production` 对应授权位配置获准的 `project_id`、模型 `model`、参数映射 `model_params` 以及成片 `media_domains`。当前只读授权所见 MCP 工具没有报价，费用未知时阻止真实提交。
 - **即梦** 的 `profile` 为 `1` 或 `2`，分别使用已有的独立授权目录。报价缺失或高于确认价格时停止。正常提交保存 `thread_id` / `run_id`；续查调用 `query-result`。
 - **Vidu** 的 `profile` 为 `1`，使用宿主机 `~/.local/bin/vidu-cli`。当前适配 v0.2.48 的 `task cost/submit/get`，每次一个片段，正常计费档。已拿到任务号时用 `task get` 回查。
 - 即梦和 Vidu 如果在取得任务号前连接中断，需要运维根据原平台任务记录核对。工作台保留未知状态和原确认单，避免把恢复变成一次新的付费提交。

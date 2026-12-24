@@ -184,22 +184,24 @@ def _require_read_tokens(tokens):
 
 
 class LibTVAccounts:
-    def __init__(self, directory: Path, *, http_client_factory=None):
+    def __init__(self, directory: Path, *, http_client_factory=None, page=PAGE, scopes=(READ_SCOPE,)):
         self.directory = directory
         self.path = directory / "accounts.json"
         self.lock = threading.RLock()
         self.slot_locks = {slot: threading.Lock() for slot in SLOTS}
         self.pending = {}
+        self.scopes = tuple(scopes)
+        self.callback = f"{page}/oauth/{issuer_hash(ISSUER)}/callback"
         self.steps = OAuthSteps()
         self.context = StepContext(
             server_url=MCP_URL,
-            client_name="Video Analyzer 4003 - LibTV Accounts",
+            client_name="Video Analyzer 4003 - " + ("LibTV Accounts" if page == PAGE else "LibTV Production"),
             http_client_factory=http_client_factory,
             settings=ServerSettings(
                 issuer=ISSUER,
                 resource=MCP_URL,
-                scopes=[READ_SCOPE],
-                redirect_uri=OPERATOR_ORIGIN + PAGE + "/oauth/{issuer_hash}/callback",
+                scopes=list(self.scopes),
+                redirect_uri=OPERATOR_ORIGIN + page + "/oauth/{issuer_hash}/callback",
                 token_timeout=12,
             ),
         )
@@ -229,7 +231,7 @@ class LibTVAccounts:
     def _status(account):
         if account is None:
             return "unconnected"
-        if account["status"] == "expired" or Tokens.model_validate(account["tokens"]).expired:
+        if not account["tokens"] or account["status"] == "expired" or Tokens.model_validate(account["tokens"]).expired:
             return "expired"
         return account["status"]
 
@@ -287,8 +289,8 @@ class LibTVAccounts:
             if existing and existing.client_secret_expires_at and existing.client_secret_expires_at <= time.time():
                 existing = None
             context = replace(self.context, reusable_client=existing)
-            client = await self.steps.get_client(context, discovery, [READ_SCOPE])
-            pending = await self.steps.start_authorization(context, discovery, client, [READ_SCOPE])
+            client = await self.steps.get_client(context, discovery, list(self.scopes))
+            pending = await self.steps.start_authorization(context, discovery, client, list(self.scopes))
             with self.lock:
                 self.pending[slot] = (browser, pending)
             return pending.url
@@ -322,7 +324,7 @@ class LibTVAccounts:
             _, pending = current
             try:
                 tokens = await self.steps.finish_authorization(
-                    self.context, pending, OPERATOR_ORIGIN + CALLBACK + "?" + callback_query
+                    self.context, pending, OPERATOR_ORIGIN + self.callback + "?" + callback_query
                 )
             except AuthorizationFailedError as exc:
                 if exc.reason not in TOKEN_REFUSALS:
@@ -330,7 +332,7 @@ class LibTVAccounts:
                 raise _upstream_failure("token", exc) from None
             except (OAuthError, httpx2.HTTPError) as exc:
                 raise _upstream_failure("token", exc) from None
-            _require_read_tokens(tokens)
+            self._require_tokens(tokens)
             try:
                 subject, identity = await self._identity(tokens)
             except IdentityRejected as exc:
@@ -343,6 +345,13 @@ class LibTVAccounts:
                     HTTPStatus.INTERNAL_SERVER_ERROR, stage="store", kind="storage_error",
                 ) from None
 
+    def _require_tokens(self, tokens):
+        if self.scopes == (READ_SCOPE,):
+            _require_read_tokens(tokens)
+        elif set(tokens.scopes) != set(self.scopes):
+            raise PoolError("LibTV 未授予所需制作权限，请检查授权页", HTTPStatus.BAD_GATEWAY,
+                            stage="token", kind="scope_mismatch")
+
     def _bind(self, slot, subject, identity, tokens):
         with self.lock:
             accounts = self._read()
@@ -354,7 +363,7 @@ class LibTVAccounts:
             self._save(slot, {
                 "subject": subject,
                 "identity": identity,
-                "grant_id": secrets.token_urlsafe(24),
+                "grant_id": secrets.token_hex(16) if self.scopes != (READ_SCOPE,) else secrets.token_urlsafe(24),
                 "status": "connected",
                 "refreshed_at": datetime.now(timezone.utc).isoformat(),
                 "tokens": tokens.model_dump(mode="json", exclude={"extra"}),
@@ -400,7 +409,7 @@ class LibTVAccounts:
             try:
                 if tokens.expires_soon and tokens.refresh_token:
                     tokens = await self.steps.refresh(self.context, tokens)
-                    _require_read_tokens(tokens)
+                    self._require_tokens(tokens)
                     # Save a rotated token before the read-only identity call, which may time out.
                     account.update(status="unknown", tokens=tokens.model_dump(mode="json", exclude={"extra"}))
                     self._save(slot, account)

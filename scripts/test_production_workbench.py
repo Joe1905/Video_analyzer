@@ -4,6 +4,7 @@ import io
 import json
 import os
 import sqlite3
+import time
 import uuid
 from pathlib import Path
 from tempfile import TemporaryDirectory
@@ -16,7 +17,7 @@ from PIL import Image
 
 import production_auth as auth
 import production_platforms as platforms
-from production_workbench import N1_PRODUCT, Workbench
+from production_workbench import N1_PRODUCT, Workbench, WorkbenchError, pack
 from production_account_status import PlatformStatus
 
 
@@ -71,15 +72,32 @@ def accept_local_contracts(store):
     assert auth.oauth_settings(config)
     assert auth.oauth_settings({**config, "redirect_uri": callback.replace("https:", "http:")}) is None
     assert "Secure" in auth.cookie(auth.SESSION, "fixture", 1)
-    source = {"source": "N1 取餐", "brief": "测试文本重写"}
-    original = {"id": uuid.uuid4().hex, "timing": "0–3 秒", "visual": "两个窗口", "dialogue": "", "prompt": "收据"}
     rewrite = {"timing": "0–3 秒", "visual": "顾客核对收据", "dialogue": "", "prompt": "从顾客视线切到二号窗口"}
     completion = {"choices": [{"message": {"content": json.dumps(rewrite, ensure_ascii=False)}}]}
-    with patch.dict(os.environ, {"DEEPSEEK_API_KEY": "synthetic"}), patch.object(
-            store, "config", return_value={"text_live": True}), patch(
+    with TemporaryDirectory() as directory, patch.dict(os.environ, {"DEEPSEEK_API_KEY": "synthetic"}), patch(
             call_deepseek.__module__ + ".call_deepseek", return_value=completion) as text_call:
-        result = store.rewrite(source, [original], original, "改变画面", verified=True)
-    assert result == {"id": original["id"], **rewrite}
+        workspace = Workbench(Path(directory))
+        operator = {"tenant": "fixture", "subject": "fixture", "verified": False, "operator": True}
+        original = workspace.create(operator, {"title": "验收", "brief": "测试文本重写"})
+        first, *others = original["versions"][0]["shots"]
+        body = {"base": 1, "shot": first["id"], "instruction": "改变画面", "mode": "deepseek",
+                "confirm": True, "output_tokens": 800}
+        with patch.object(workspace, "config", return_value={"text_live": True}):
+            for user, request in (({**operator, "operator": False}, body), (operator, {**body, "confirm": False})):
+                try:
+                    workspace.revise(user, original["id"], request, "rewrite")
+                    raise AssertionError("unauthorized rewrite succeeded")
+                except WorkbenchError as error:
+                    assert error.status in {400, 403}
+            detail = workspace.revise(operator, original["id"], body, "rewrite")
+            assert detail["versions"][0]["shots"] == [{"id": first["id"], **rewrite}, *others]
+            assert detail["versions"][1]["shots"] == [first, *others]
+            try:
+                workspace.revise(operator, original["id"], body, "rewrite")
+                raise AssertionError("duplicate rewrite succeeded")
+            except WorkbenchError as error:
+                assert error.status == 409
+    assert text_call.call_args.kwargs["max_tokens"] == 800
     assert text_call.call_count == 1 and "改变画面" in text_call.call_args.kwargs["prompt"]
     wrapped = SimpleNamespace(structured_content={"data": {"task_id": "task-example"}}, is_error=False)
     assert platforms.libtv_result(wrapped, "submit") == {"remote": ["task-example"]}
@@ -97,6 +115,96 @@ def accept_local_contracts(store):
                 "error": "host_live_disabled"
             }
     print("PASS secure OAuth settings, controlled text-rewrite response and host spend guard")
+
+
+def accept_operator_jobs():
+    with TemporaryDirectory() as directory:
+        store = Workbench(Path(directory))
+        operator = {"tenant":"fixture", "subject":"fixture", "verified":False, "operator":True}
+        ordinary = {**operator, "operator":False}
+        config = {"live":True, "text_live":True}
+        project = store.create(operator, {"title":"模拟真实协议验收"})
+        shot = project["versions"][0]["shots"][0]["id"]
+        def fake_provider(account, action, *args, **kwargs):
+            return {"status":{"state":"connected", "balance":100}, "quote":{"credits":35},
+                    "submit":{"remote":["synthetic-thread", "synthetic-run"]}, "poll":{"state":"succeeded"}}[action]
+
+        spec = {"project":project["id"], "revision":1, "account":"real-jimeng-1", "model":"Seedance_2.6_flash",
+                "ratio":"9:16", "size":"720p", "duration":5, "count":2, "shots":[shot], "refs":[]}
+        with patch.object(store, "provider", side_effect=fake_provider) as provider, patch.object(store, "config", return_value=config):
+            assert not store.can_manage(operator, {"asset_managers":{"fixture":["fixture"]}})
+            assert all(account["mode"] == "mock" for account in store.accounts(ordinary, config).values())
+            plan = store.plan(operator, spec)
+            assert plan["price"] == 70 and plan["can_submit"]
+            for user, budget in ((ordinary, 70), (operator, 69)):
+                try:
+                    store.confirm(user, {"plan":plan["id"], "confirm":True, "budget":budget})
+                    raise AssertionError("invalid confirmation succeeded")
+                except WorkbenchError as error:
+                    assert error.status in {403, 409}
+            assert not any(call.args[1] == "submit" for call in provider.call_args_list)
+            body = {"plan":plan["id"], "confirm":True, "budget":70}
+            confirmed = store.confirm(operator, body)
+            assert store.confirm(operator, body)["id"] == confirmed["id"]
+            for _ in range(50):
+                job = store.jobs(operator, project["id"])[0]
+                if all(item["state"] == "running" for item in job["items"]):
+                    break
+                time.sleep(0.01)
+            assert all(item["state"] == "running" for item in job["items"])
+            assert sum(call.args[1] == "submit" for call in provider.call_args_list) == 2
+            for index in range(10):
+                store.advance(operator, confirmed["id"])
+                time.sleep(0.02)
+            assert all(item["state"] == "succeeded" for item in store.jobs(operator, project["id"])[0]["items"])
+            with store.db() as conn:
+                row = store.job(conn, operator, confirmed["id"])
+                entries = json.loads(row["items"])
+                entries[0].update(state="queued", remote=[])
+                conn.execute("UPDATE jobs SET items=? WHERE id=?", (pack(entries), row["id"]))
+            assert store.advance(operator, confirmed["id"])["items"][0]["state"] == "failed"
+            assert sum(call.args[1] == "submit" for call in provider.call_args_list) == 2
+    print("PASS separate operator rights, explicit budget, batch idempotency and old jobs never submitted")
+
+
+def accept_source_draft():
+    with TemporaryDirectory() as directory:
+        store = Workbench(Path(directory))
+        user = {"tenant":"fixture", "subject":"fixture", "verified":False}
+        original = store.create(user, {"title":"拆镜验收", "source":"短"})
+        key = original["id"]
+        context = {"base":1, "source_hash":original["source_hash"]}
+        try:
+            store.source(user, key, context, "source-preview")
+            raise AssertionError("incomplete source accepted")
+        except WorkbenchError as error:
+            assert error.status == 409
+        shot = original["versions"][0]["shots"][0]["id"]
+        plan = {"project":key, "revision":1, "account":"mock-jimeng", "model":"Seedance_2.5",
+                "ratio":"9:16", "size":"720p", "duration":5, "count":1, "shots":[shot]}
+        try:
+            store.plan(user, plan)
+            raise AssertionError("untouched template accepted")
+        except WorkbenchError as error:
+            assert error.status == 409
+        text = "镜头1：走向吧台并抬头查看指示牌。\n字幕：这里是哪里？\n\n镜头2：从侧面拍下关门和整理桌面的动作。"
+        saved = store.source(user, key, {**context, "source":text}, "source")
+        context["source_hash"] = saved["source_hash"]
+        preview = store.source(user, key, context, "source-preview")
+        assert len(preview["shots"]) == 2 and preview["shots"][0]["dialogue"] == "这里是哪里？"
+        assert saved["head"] == 1 and store.project_details(user, key)["source"] == text
+        applied = store.source(user, key, {**context, "confirm":True}, "source-apply")
+        assert applied["head"] == 2 and applied["versions"][0]["shots"] == preview["shots"]
+        assert applied["versions"][1]["shots"] == original["versions"][0]["shots"]
+        assert store.plan(user, {**plan, "revision":2, "shots":[preview["shots"][0]["id"]]})["can_submit"]
+        changed = store.source(user, key, {"base":2, "source_hash":saved["source_hash"], "source":text + "\n补充镜头说明"}, "source")
+        assert changed["head"] == 2
+        try:
+            store.plan(user, {**plan, "revision":2, "shots":[preview["shots"][0]["id"]]})
+            raise AssertionError("old split accepted after source changed")
+        except WorkbenchError as error:
+            assert error.status == 409
+    print("PASS source edit, free split preview, reversible version and unprocessed-template guard")
 
 
 def accept_platform_totals():
@@ -146,7 +254,7 @@ def project(session, title):
 def accept_api(store, alice, bob, outsider):
     call(requests.Session(), "/bootstrap", 401)
     call(requests.Session(), "/platform-status", 401)
-    assert call(requests.Session(), "/auth").json() == {"oauth": False, "selection": True}
+    assert call(requests.Session(), "/auth").json() == {"oauth": False, "selection": True, "operator_entry": False}
     first, other = project(alice, "验收 · N1 取餐"), project(bob, "验收 · N1 柜台")
     route = "/projects/" + first["id"]
     call(bob, route, 404)
@@ -790,6 +898,8 @@ def main():
     try:
         accept_asset_migration()
         accept_local_contracts(store)
+        accept_operator_jobs()
+        accept_source_draft()
         accept_platform_totals()
         accept_api(store, alice, bob, outsider)
         accept_browser(token, second_token, evidence)

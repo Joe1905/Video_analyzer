@@ -12,7 +12,7 @@
   <div class="studio-brand"><span class="studio-mark" data-icon="film"></span><h1>视频制作工作台</h1></div>
   <div class="studio-account">
     <details class="vp-nav"><summary><span data-icon="menu"></span>应用</summary><nav class="app-nav" aria-label="主导航"></nav></details>
-    <div class="identity"><span id="identity"></span><button class="bar-action" id="switch-person" hidden>切换人员</button><button class="bar-action" id="logout" hidden>退出</button></div>
+    <div class="identity"><span id="identity"></span><button class="bar-action" id="operator-enable" hidden>启用真实制作</button><button class="bar-action" id="switch-person" hidden>切换人员</button><button class="bar-action" id="logout" hidden>退出</button></div>
   </div>
 </header>
 <main>
@@ -62,6 +62,10 @@
             <div><p id="revision-label" class="breadcrumb"></p><h2 id="project-title"></h2></div>
             <div class="actions"><button id="history-button"><span data-icon="history"></span>版本记录</button><button id="save" class="primary">保存脚本</button></div>
           </div>
+          <div class="source-bar">
+            <div><strong id="source-state"></strong><p id="source-description" class="muted"></p></div>
+            <div class="actions"><button id="edit-source" type="button">查看或编辑原稿</button><button id="split-source" type="button" class="primary">从原稿拆分镜</button></div>
+          </div>
           <div class="editor-layout">
             <div class="shot-canvas">
               <section class="stage" aria-label="镜头预览">
@@ -78,7 +82,7 @@
             <aside class="inspector" aria-label="当前镜头编辑">
               <div class="section-heading"><h3 id="shot-heading"></h3><button id="rewrite-shot" class="compact-button">重制此镜头</button></div>
               <div id="shot-edit" class="shot-fields"></div>
-              <details class="source"><summary>模板、原稿和重制要求</summary><p id="brief"></p><ul id="rules"></ul><pre id="source"></pre></details>
+              <details class="source"><summary>项目简述和 N1 模板规则</summary><p id="brief"></p><ul id="rules"></ul></details>
               <button type="button" id="delete-shot" class="text-danger">删除镜头</button>
             </aside>
           </div>
@@ -90,6 +94,7 @@
       <details id="generation" class="generation-panel" open>
         <summary>生成片段</summary>
         <div class="section-heading"><p class="muted">选择已保存的镜头后核对账号、数量与预算。</p><span id="live-state" class="status-pill"></span></div>
+        <p id="generation-source-note" class="muted" hidden></p>
         <form id="generation-form">
           <div class="field-grid">
             <label>平台<select id="platform"></select></label><label>账号<select id="account"></select></label>
@@ -115,6 +120,10 @@
       <section id="platform-view" role="tabpanel" aria-labelledby="tab-platforms" class="workspace-view" hidden>
         <div class="section-heading view-heading"><div><p class="breadcrumb">只读接入状态</p><h2>平台与账号</h2></div></div>
         <p id="platform-status-message" class="muted" role="status"></p>
+        <section id="libtv-production" class="platform-details" hidden>
+          <h3>LibTV 制作授权</h3><p class="muted">在 LibTV 官方页面单独授权。只有平台提供免费且可核对的报价时才能确认制作。</p>
+          <div id="libtv-production-accounts" class="platform-accounts"></div>
+        </section>
         <div id="platform-summary" class="platform-summary" role="group" aria-label="平台接入概要"></div>
         <section id="platform-details" class="platform-details" hidden>
           <div class="section-heading"><div><h3 id="platform-name"></h3><p id="platform-detail-note" class="muted"></p></div><span class="muted">北京时间</span></div>
@@ -150,12 +159,36 @@
     <button type="submit" class="primary">建立草稿</button>
   </form>
 </dialog>
+<dialog id="source-dialog">
+  <form id="source-form">
+    <div class="section-heading"><h2>项目原稿</h2><button type="button" data-close>关闭</button></div>
+    <p class="muted">原稿独立于分镜。先保存原稿，再预览拆分结果。</p>
+    <label>原稿正文<textarea id="source-text" rows="12" maxlength="16000"></textarea></label>
+    <button class="primary" type="submit">保存原稿</button>
+  </form>
+</dialog>
+<dialog id="split-dialog">
+  <form id="split-form">
+    <div class="section-heading"><h2>核对原稿拆镜</h2><button type="button" data-close>关闭</button></div>
+    <p class="muted" id="split-description"></p>
+    <div id="split-preview" class="split-preview"></div>
+    <button class="primary" type="submit">应用为新分镜版本</button>
+  </form>
+</dialog>
 <dialog id="rewrite-dialog">
   <form id="rewrite-form">
     <div class="section-heading"><h2>局部重制</h2><button type="button" data-close>关闭</button></div>
     <p id="rewrite-mode" class="muted"></p>
     <label>本镜头重制要求<textarea id="rewrite-note" required maxlength="2000"></textarea></label>
-    <button class="primary" type="submit">重制并保存版本</button>
+    <div id="rewrite-real-options" hidden>
+      <label class="check"><input type="checkbox" id="rewrite-real"> 使用 DeepSeek 真实改写</label>
+      <div id="rewrite-pricing" hidden>
+        <p class="muted">发送一次请求，范围为本镜头、项目简述和重制要求。请求文本上限 16 KiB，实际费用由 DeepSeek 按用量计费，金额未知。</p>
+        <label>输出 token 上限<input type="number" id="rewrite-budget" min="512" max="1600" value="1600"></label>
+        <label class="check"><input type="checkbox" id="rewrite-consent"> 我确认范围、一次计费请求和 token 上限</label>
+      </div>
+    </div>
+    <button class="primary" type="submit" id="rewrite-submit">记录重制要求</button>
   </form>
 </dialog>
 <dialog id="history-dialog">
@@ -168,7 +201,7 @@
     <div class="section-heading"><h2>确认生成</h2><button type="button" data-close>关闭</button></div>
     <div id="plan-summary"></div><details><summary>查看将使用的镜头提示词</summary><pre id="plan-prompts"></pre></details>
     <label>本次积分预算<input type="number" id="budget" min="0" max="1000000" step="any" required></label>
-    <label class="check"><input id="consent" type="checkbox" required> 我确认平台、账号、数量、素材、镜头范围和积分预算</label>
+    <label class="check"><input id="consent" type="checkbox" required> <span id="consent-label">我确认平台、账号、数量、素材、镜头范围和积分预算</span></label>
     <button type="submit" class="primary" id="confirm-submit">确认提交</button>
   </form>
 </dialog>

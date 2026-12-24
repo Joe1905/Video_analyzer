@@ -3,7 +3,7 @@
   const base = "/api/video-production";
   const $ = id => document.getElementById(id);
   const fields = {timing:"时间", visual:"画面与动作", dialogue:"对白与字幕", prompt:"生成提示词"};
-  const statuses = {queued:"排队", running:"进行中", checking:"正在回查", submitting:"正在提交", succeeded:"已完成",
+  const statuses = {queued:"排队", confirmed:"已确认，等待提交", running:"进行中", checking:"正在回查", submitting:"正在提交", succeeded:"已完成",
     query_error:"可续查", failed:"失败", unknown:"待核对原提交", connected:"授权有效", expired:"授权过期",
     not_logged_in:"未登录", unconnected:"未连接", scope_limited:"权限受限", unavailable:"服务不可用", mock:"模拟账号"};
   let app, project, shots = [], assets = [], jobs = [], plan, shotId, dirty = false, loading = false;
@@ -11,6 +11,7 @@
   let assetFolder = "", uploadTarget = "", uploadFilesSelected = [];
   let view = "library", activeShot = "", stageChoice = "";
   let batches = [], activeBatch;
+  let sourcePreview;
   let platformDirectory = [], platformFocus = "libtv";
   const folderBatch = new Map();
   let requests = new AbortController();
@@ -131,7 +132,7 @@
       const current = control.dataset.view === next;
       control.setAttribute("aria-selected", String(current));
       control.tabIndex = current ? 0 : -1;
-      $(panes[control.dataset.view]).hidden = !current;
+        $(panes[control.dataset.view]).hidden = !current;
     }
     if (view === "story") drawStage();
     else clearStage();
@@ -163,7 +164,8 @@
       $("signin").hidden = false;
       $("signin-link").hidden = !auth.oauth;
       if (auth.selection) {
-        $("signin-note").textContent = "选择飞书人员进入对应工作区。内网选人模式使用模拟平台账号。";
+        $("signin-note").textContent = auth.operator_entry ? "选择工作区后，可单独启用本次真实制作会话。"
+          : "选择飞书人员进入对应工作区。普通选人可使用模拟账号。";
         await loadPeople("signin-people");
       } else {
         $("signin-note").textContent = auth.oauth ? "使用飞书账号进入工作台。" : "当前地址未开放内网人员选择。";
@@ -175,8 +177,11 @@
     $("identity").textContent = app.name;
     $("switch-person").hidden = !app.selection;
     $("logout").hidden = false;
-    $("live-state").textContent = app.live ? "真实生成可用，需账号授权" : "当前仅模拟生成";
-    $("rewrite-mode").textContent = app.text_live ? "调用文本服务，仅更新选中镜头。" : "本地模式会把重制要求写入该镜头提示词，不调用文本模型。";
+    $("live-state").textContent = app.live ? "真实制作与模拟可选" : "当前仅模拟生成";
+    $("operator-enable").hidden = !app.operator_entry || app.operator;
+    $("rewrite-mode").textContent = app.text_live ? "选择记录要求或对当前镜头发起一次 DeepSeek 改写。"
+      : "把重制要求写入本镜头提示词。";
+    $("rewrite-real-options").hidden = !app.text_live;
     options($("asset-visibility"), Object.entries(app.visibility));
     chooseAssetFolder(app.default_asset_product);
     options($("platform"), Object.entries(app.platforms).map(([key, value]) => [key, value.label]));
@@ -185,8 +190,21 @@
     drawProjects();
     await Promise.all([refreshAssets(), loadPlatformStatus()]);
     if (app.projects.length) await loadProject(app.projects[0].id);
-    showView("library");
+    const libtv = new URLSearchParams(location.search).get("libtv");
+    if (libtv) {
+      showView("platforms");
+      message(libtv === "connected" ? "已保存 LibTV 制作授权，可检查授权和报价能力。"
+        : "LibTV 制作授权未完成，请核对官方授权页面后重试。", libtv !== "connected");
+      history.replaceState(null, "", location.pathname);
+    } else {
+      showView("library");
+    }
   }
+  $("operator-enable").onclick = () => run(async () => {
+    if (!window.confirm("为当前工作区单独开启一小时真实制作操作权限？每次调用仍需要确认。")) return;
+    await api("/operator", {});
+    location.reload();
+  }, $("operator-enable"));
   async function loadPeople(container) {
     const people = await api("/directory");
     $(container).replaceChildren(...people.map(person => {
@@ -295,7 +313,16 @@
     $("revision-label").textContent = "版本 " + project.head;
     $("brief").textContent = project.brief ? "项目简述：" + project.brief : "项目简述未填写";
     $("rules").replaceChildren(...project.rules.map(rule => node("li", rule)));
-    $("source").textContent = project.source;
+    const splitHash = detail.versions[0].source_hash;
+    const split = splitHash && splitHash === detail.source_hash;
+    const changed = splitHash && !split;
+    $("source-state").textContent = split ? "当前分镜从原稿拆出" : changed ? "原稿已更新" : detail.custom_source ? "原稿与当前分镜独立" : "N1 模板分镜";
+    $("source-description").textContent = split ? "可逐镜修改画面、对白和生成提示词。" : changed
+      ? "当前分镜基于旧原稿，请重新拆分镜。" : detail.custom_source
+      ? "当前版本可能仍含模板镜头。可从原稿拆分镜，也可手动编辑。" : "使用 N1 示例内容，可编辑或换成自己的原稿。";
+    $("generation-source-note").hidden = !changed && (!detail.custom_source || split);
+    $("generation-source-note").textContent = changed ? "原稿有更新，请返回分镜重新拆镜。"
+      : "此版本尚未应用原稿拆镜。请先核对所选镜头的画面和对白。";
     drawProjects();
     drawShots();
     drawScope();
@@ -588,6 +615,9 @@
     $("account-note").textContent = mock
       ? (app.fixture ? "模拟使用测试视频，预计 0 积分" : "模拟已启用，播放样片待配置")
       : "可核查当前授权。真实生成仍需确认单。";
+    if (provider === "libtv" && app.operator && !app.accounts.some(item => item.platform === provider && item.mode === "live")) {
+      $("account-note").textContent = "请在平台与账号中连接独立的 LibTV 制作授权。";
+    }
     $("transient-label").hidden = !mock;
   }
   $("view-platform-status").onclick = () => {
@@ -644,7 +674,9 @@
       return pick;
     }));
     $("platform-details").hidden = !current;
+    $("libtv-production").hidden = !app.operator || current?.id !== "libtv";
     if (!current) return;
+    if (!$("libtv-production").hidden) drawLibtvProduction();
     $("platform-name").textContent = current.label + " · " + current.method;
     $("platform-detail-note").textContent = "刷新只读取授权状态与可查询积分，不扣费。";
     $("platform-accounts").replaceChildren(...current.accounts.map(account => {
@@ -655,7 +687,11 @@
       state.dataset.state = account.state;
       head.append(node("strong", account.label), state);
       const capability = node("div", undefined, "account-capability");
-      capability.append(node("strong", account.capability), node("small", "生成关闭 · " + account.reason));
+      const ready = app.live && account.state === "connected" && app.accounts.some(item => item.id === "real-" + account.id)
+        && current.id !== "libtv";
+      capability.append(node("strong", account.capability), node("small", ready ? "可制作 · 按确认单执行"
+        : current.id === "libtv" ? "只读账号 · " + account.reason
+        : "当前会话不可制作 · " + (account.state === "connected" ? "使用受保护的操作入口" : account.reason)));
       const points = node("div", undefined, "account-balance");
       const old = account.balance !== null && (account.stale || account.balance_at < account.checked_at || account.state !== "connected");
       points.append(node("small", old ? "上次余额" : "积分余额"), node("strong", account.balance === null
@@ -682,6 +718,23 @@
     if (!current.accounts.length) $("platform-accounts").append(node("p", "暂无真实账号配置", "muted"));
     $("platform-simulation").replaceChildren(node("strong", current.simulation.label),
       node("span", "受控模拟，不计入真实账号", "muted"));
+  }
+  function drawLibtvProduction() {
+    $("libtv-production-accounts").replaceChildren(...app.libtv_production.map(account => {
+      const row = node("article", undefined, "platform-account");
+      const state = accountStates[account.status] || account.status;
+      row.append(node("strong", account.identity || "制作授权位 " + account.slot), node("span", state),
+        button(account.status === "unconnected" ? "在 LibTV 授权" : "在 LibTV 重新授权", async () => {
+          const result = await api("/libtv-production/" + account.slot + "/authorize", {});
+          location.assign(result.url);
+        }));
+      if (account.status !== "unconnected") row.append(button("核验授权", async () => {
+        const result = await api("/libtv-production/" + account.slot + "/refresh", {});
+        app.libtv_production = result.accounts;
+        drawLibtvProduction();
+      }));
+      return row;
+    }));
   }
   function drawRefs() {
     const contract = app?.platforms[$("platform").value];
@@ -775,9 +828,48 @@
   $("rewrite-shot").onclick = () => run(() => {
     if (dirty) throw new Error("请先保存当前脚本，再重制此镜头");
     shotId = activeShot;
-    $("rewrite-note").value = "";
+    $("rewrite-form").reset();
+    rewriteModeChanged();
     openDialog("rewrite-dialog");
   }, $("rewrite-shot"));
+  function openSource() {
+    if (dirty) throw new Error("请先保存已编辑的分镜");
+    $("source-text").value = project.source;
+    openDialog("source-dialog");
+  }
+  $("edit-source").onclick = () => run(openSource, $("edit-source"));
+  onForm("source-form", async () => {
+    await changeProject("source", {source:$("source-text").value, source_hash:project.source_hash});
+    $("source-dialog").close();
+    message("已保存原稿，可从原稿拆分镜");
+  });
+  $("split-source").onclick = () => run(async () => {
+    if (dirty) throw new Error("请先保存已编辑的分镜");
+    const id = project.id;
+    try {
+      const result = await api("/projects/" + id + "/source-preview", {base:project.head, source_hash:project.source_hash});
+      if (id !== project?.id) return;
+      sourcePreview = {...result, project:id};
+      $("split-description").textContent = "拆出 " + result.shots.length + " 个镜头。请核对原文和对白，应用后可在版本记录恢复现有分镜。";
+      $("split-preview").replaceChildren(...result.shots.map(shot => {
+        const row = node("article");
+        row.append(node("strong", shot.timing), node("pre", shot.visual));
+        if (shot.dialogue) row.append(node("p", "对白或字幕 · " + shot.dialogue));
+        return row;
+      }));
+      openDialog("split-dialog");
+    } catch (error) {
+      if (id === project?.id && error.message.startsWith("原稿内容太短")) openSource();
+      throw error;
+    }
+  }, $("split-source"));
+  onForm("split-form", async () => {
+    if (!sourcePreview || sourcePreview.project !== project?.id) return;
+    await changeProject("source-apply", {base:sourcePreview.base, source_hash:sourcePreview.source_hash, confirm:true});
+    $("split-dialog").close();
+    sourcePreview = undefined;
+    message("已应用原稿分镜，可逐镜编辑和核对");
+  });
   $("delete-shot").onclick = () => {
     if (shots.length <= 1) return;
     const index = shots.findIndex(shot => shot.id === activeShot);
@@ -803,7 +895,7 @@
   $("account-status").onclick = () => run(async () => {
     const result = await api("/account-status", {account:$("account").value});
     $("account-note").textContent = [statuses[result.state] || result.state || "检查失败",
-      result.scope, result.detail || result.error].filter(Boolean).join(" · ");
+      result.balance == null ? "" : result.balance + " 积分", result.scope, result.detail || result.error].filter(Boolean).join(" · ");
   }, $("account-status"));
   $("reload-jobs").onclick = () => run(async () => {
     const current = project.id;
@@ -823,8 +915,18 @@
     $("create-dialog").close();
     showView("story", true);
   });
+  function rewriteModeChanged() {
+    const real = app?.text_live && $("rewrite-real").checked;
+    $("rewrite-pricing").hidden = !real;
+    $("rewrite-consent").required = Boolean(real);
+    $("rewrite-budget").required = Boolean(real);
+    $("rewrite-submit").textContent = real ? "确认一次 DeepSeek 改写" : "记录重制要求";
+  }
+  $("rewrite-real").onchange = rewriteModeChanged;
   onForm("rewrite-form", async () => {
-    await changeProject("rewrite", {shot:shotId, instruction:$("rewrite-note").value});
+    const real = app.text_live && $("rewrite-real").checked;
+    await changeProject("rewrite", {shot:shotId, instruction:$("rewrite-note").value,
+      mode:real ? "deepseek" : "local", output_tokens:Number($("rewrite-budget").value), confirm:$("rewrite-consent").checked});
     $("rewrite-dialog").close();
   });
   function selectUploadFiles(files) {
@@ -986,10 +1088,14 @@
     node("p", spec.model + " · " + spec.ratio + " · " + spec.size + " · " + spec.duration + " 秒"),
     node("p", spec.title + " · 脚本版本 " + spec.revision + " · " + spec.shots.length + " 个镜头 · 共 " + plan.quantity + " 份"),
     node("p", "参考素材：" + (spec.refs.map(ref => ref.name).join("、") || "无")),
-    node("p", plan.can_submit ? "" : "当前没有可确认的真实生成报价，或真实生成未开启。", "muted"));
+    node("p", plan.balance == null ? "" : "该账号可查询余额 " + plan.balance + " 积分", "muted"),
+    node("p", plan.reason || "", "muted"));
     $("plan-prompts").textContent = spec.shots.map(shot => [shot.timing, shot.prompt, shot.visual, shot.dialogue].join("\n")).join("\n\n");
     $("budget").value = plan.price === null ? "" : String(plan.price);
     $("consent").checked = false;
+    $("consent-label").textContent = spec.mode === "live"
+      ? "我确认提交到第三方，按本次账号、镜头、素材、数量和预算计费"
+      : "我确认模拟范围、账号、素材和数量";
     $("confirm-submit").disabled = !plan.can_submit;
     openDialog("confirm-dialog");
   });
@@ -1003,7 +1109,7 @@
   });
   setInterval(async () => {
     if (loading || polling || switching || !project || document.hidden) return;
-    const pending = jobs.filter(job => job.items.some(item => ["queued", "running", "submitting", "checking"].includes(item.state)));
+    const pending = jobs.filter(job => job.items.some(item => ["queued", "confirmed", "running", "submitting", "checking"].includes(item.state)));
     if (!pending.length) return;
     polling = true;
     try { for (const job of pending) await advance(job.id); }
