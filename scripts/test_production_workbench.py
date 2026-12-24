@@ -686,6 +686,8 @@ def accept_browser(store, token, second_token, evidence=None):
         product_tab = page.locator("#asset-folders").get_by_role("button", name="NeuroBuddie", exact=True)
         private_tab = page.locator("#asset-folders").get_by_role("button", name="个人素材")
         assert product_tab.get_attribute("aria-pressed") == "true"
+        foundation = page.locator("#asset-list .asset").filter(has_text="N1-test.png")
+        foundation.get_by_text("NeuroBuddie 基础素材", exact=True).wait_for()
         name = "浏览器测试图-产品素材长文件名-画面与参考说明-网格截断测试.png"
         retry_name = "浏览器待重试图.png"
         video_name = "浏览器测试视频.mp4"
