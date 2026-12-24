@@ -218,6 +218,65 @@ def accept_libtv_cli_status():
     print("PASS LibTV CLI isolated accounts, empty-slot status, team selection and unknown fee guard")
 
 
+def accept_personal_workbench():
+    with TemporaryDirectory() as directory:
+        store = Workbench(Path(directory))
+        owner = {"tenant":"fixture", "subject":"owner", "verified":False, "team_live":True, "private_libtv":True}
+        ordinary = {**owner, "private_libtv":False}
+        other = {**owner, "subject":"other"}
+        principal = auth.digest(pack(store.principal(owner)))
+        config = {"live":True}
+        project = seed_legacy(store, store.create(owner, {"title":"LibTV 隔离样例"}))
+        ref = {"id":"a"*32, "blob":"b"*32, "kind":"image", "name":"fixture.png"}
+        spec = {"project":project["id"], "revision":1, "model":"Seedance 2.5", "ratio":"9:16", "size":"720p",
+                "duration":5, "count":1, "shots":[project["versions"][0]["shots"][0]["id"]], "refs":[ref["id"]]}
+        submitted = []
+
+        def provider(account, action, *args, **kwargs):
+            if action == "personal_access":
+                return {"state":"personal_connected"} if account["personal_owner"] == principal else {}
+            if action == "quote":
+                return {"state":"personal_connected", "credits":None}
+            if action == "submit":
+                assert args[0]["unknown_charge"] and args[0]["budget"] is None
+                submitted.append(account["profile"])
+                return {"state":"running", "remote":[kwargs["job"]]}
+            return {"state":"succeeded"}
+
+        snapshot = [{"id":"libtv", "accounts":[{"id":f"libtv-cli-{slot}", "label":f"账号 0{slot}",
+                                                "state":"personal_connected"} for slot in (1, 2)]}]
+        with patch.object(store.platform_status, "snapshot", return_value=snapshot), \
+                patch.object(store, "config", return_value=config), \
+                patch.object(store, "provider", side_effect=provider), \
+                patch.object(store, "refs", return_value=[ref]):
+            assert not any(key.startswith("real-libtv") for key in store.accounts(ordinary, config))
+            assert not any(key.startswith("real-libtv") for key in store.accounts(other, config))
+            for slot in (1, 2):
+                plan = store.plan(owner, {**spec, "account":f"real-libtv-{slot}"})
+                assert plan["can_submit"] and plan["price"] is None and plan["unknown_charge"]
+                assert not plan["official_url"]
+                approval = {"plan":plan["id"],"confirm":True,"budget":None}
+                for actor, body in ((owner, approval), (ordinary, {**approval,"unknown_charge":True})):
+                    try:
+                        store.confirm(actor, body)
+                        raise AssertionError("ineligible LibTV confirmation")
+                    except WorkbenchError as exc:
+                        assert exc.status in {400, 403}
+                approval["unknown_charge"] = True
+                job = store.confirm(owner, approval)
+                assert store.confirm(owner, approval)["id"] == job["id"]
+                for _ in range(120):
+                    store.advance(owner, job["id"])
+                    current = next(item for item in store.jobs(owner, project["id"]) if item["id"] == job["id"])
+                    if current["items"][0]["state"] == "succeeded":
+                        break
+                    time.sleep(0.02)
+                assert current["items"][0]["state"] == "succeeded"
+                assert not store.jobs(ordinary, project["id"])
+        assert submitted == ["1","2"]
+    print("PASS personal workbench: both slots, independent confirmations, unknown price and LAN privacy")
+
+
 def accept_libtv_retained_login():
     import production_libtv_cli as libtv_cli
 
@@ -284,6 +343,75 @@ def accept_libtv_retained_login():
         assert (libtv["connected"], libtv["total"]) == (1, 2)
         assert libtv["accounts"][0]["generation"] is False
     print("PASS LibTV team binding, personal login without team, no unverifiable charges, and 1/2 status sync")
+
+
+def accept_libtv_personal_task():
+    import production_libtv_cli as libtv_cli
+
+    with TemporaryDirectory() as directory:
+        home = Path(directory)
+        marker = home / ".local/state/production-workbench/live-enabled"
+        marker.parent.mkdir(parents=True)
+        marker.touch()
+        blobs = home / "production-workbench/blobs"
+        blobs.mkdir(parents=True)
+        blob = "c" * 32
+        (blobs / (blob + ".png")).write_bytes(b"isolated reference")
+        trace = []
+        owners = {"1":"a" * 64, "2":"b" * 64}
+        for profile, owner in owners.items():
+            executable, slot, _ = libtv_cli.environment(home, profile)
+            executable.parent.mkdir(parents=True, exist_ok=True)
+            executable.touch()
+            pending = slot / libtv_cli.PENDING
+            pending.mkdir(mode=0o700)
+            (pending / "credentials.json").touch(mode=0o600)
+            (pending / "owner.json").write_text(json.dumps({"owner":owner}), encoding="utf-8")
+
+        def cli(executable, pending, env, args, timeout):
+            assert Path(env["LIBTV_CONFIG_DIR"]) == pending
+            trace.append((pending.parent.name, args))
+            if args[:2] == ["project", "create"]:
+                assert args[-2:] == ["--team-id", "0"]
+                output = {"uuid":"canvas-" + pending.parent.name}
+            elif args[0] == "upload":
+                assert args[-1] == str(blobs / (blob + ".png"))
+                output = {"nodeKey":"reference-id"}
+            elif args[:2] == ["node", "create"]:
+                assert "--prompt=fixture prompt" in args and "modeType=mixed2video" in args
+                assert "model=star-video2.5" in args and args[-2:] == ["--left","reference-id"]
+                output = {"data":{"nodeKey":"video-id"}}
+            elif args[0] == "node":
+                assert args == ["node", "video-id", "--project", "canvas-" + pending.parent.name, "--run"]
+                assert timeout is None
+                output = {"status":2}
+            else:
+                assert args[:3] == ["download", "-n", "video-id"]
+                target = Path(args[-1]) / "result.mp4"
+                target.write_bytes(b"\0\0\0\x20ftyp" + b"fixture only")
+                return SimpleNamespace(returncode=0, stdout=str(target).encode() + b"\n", stderr=b"")
+            return SimpleNamespace(returncode=0, stdout=json.dumps(output).encode(), stderr=b"")
+
+        spec = {"model":"Seedance 2.5", "ratio":"9:16", "size":"720p", "duration":5, "count":1,
+                "unknown_charge":True, "unit_price":None, "prompt":"fixture prompt"}
+        with patch.object(libtv_cli, "invoke", side_effect=cli):
+            for profile, owner in owners.items():
+                request = {"personal":True,"owner":owner,"profile":profile,"job":profile * 32,"action":"submit",
+                           "spec":spec,"refs":[{"name":"test.png","blob":blob,"kind":"image"}]}
+                assert libtv_cli.run({**request,"owner":"f" * 64}, home, home)["error"] == "personal_account_denied"
+                assert libtv_cli.run({**request,"spec":{**spec,"unknown_charge":False}}, home, home)["state"] == "failed"
+                assert libtv_cli.run(request, home, home)["state"] == "running"
+                assert libtv_cli.run(request, home, home)["state"] == "running"
+                for _ in range(120):
+                    result = libtv_cli.run({**request,"action":"poll"}, home, home)
+                    if result["state"] == "succeeded":
+                        break
+                    time.sleep(0.02)
+                assert result["state"] == "succeeded", result
+                assert libtv_cli.run({**request,"action":"poll","profile":"2" if profile == "1" else "1"},
+                                     home, home)["error"] == "personal_account_denied"
+        assert [slot for slot, args in trace if "--run" in args] == ["slot-1","slot-2"]
+    print("PASS LibTV personal CLI: 01/02 ownership, unknown-fee guard, reference upload, dedup, original query and media")
 
 
 def accept_source_draft():
@@ -1058,7 +1186,9 @@ def main():
         accept_local_contracts(store)
         accept_operator_jobs()
         accept_libtv_cli_status()
+        accept_personal_workbench()
         accept_libtv_retained_login()
+        accept_libtv_personal_task()
         accept_source_draft()
         accept_platform_totals()
         accept_api(store, alice, bob, outsider)

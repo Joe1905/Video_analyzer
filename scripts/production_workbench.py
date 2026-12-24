@@ -834,9 +834,17 @@ class Workbench:
                 number = int(slot["id"].rsplit("-", 1)[-1])
                 key = f"real-libtv-{number}"
                 settings = config.get("libtv_cli", {}).get(str(number), {})
+                personal_owner = None
+                if user.get("private_libtv") and slot["state"] == "personal_connected" and not settings.get("team_id"):
+                    principal = auth.digest(pack(self.principal(user)))
+                    candidate = {"platform":"libtv", "transport":"cli", "profile":str(number), "personal_owner":principal}
+                    if self.provider(candidate, "personal_access").get("state") == "personal_connected":
+                        personal_owner = principal
+                if slot["state"] == "personal_connected" and not personal_owner:
+                    continue
                 accounts[key] = {**settings, "id": key, "binding": auth.digest("cli:" + key)[:32],
                                  "platform": "libtv", "mode": "live", "transport":"cli", "profile":str(number),
-                                 "label": slot["label"], "authorization": slot["state"]}
+                                 "label": slot["label"], "authorization": slot["state"], "personal_owner":personal_owner}
         for record in config.get("accounts", []) if user.get("verified") else ():
             if (not isinstance(record, dict) or record.get("tenant") != user["tenant"]
                     or user["subject"] not in record.get("owners", [])):
@@ -870,7 +878,7 @@ class Workbench:
         return platforms.call(self.root, self.pool, account, action, *args, **kwargs)
 
     def libtv_login(self, user, slot, config):
-        account = self.account(user, f"real-libtv-{slot}", config)
+        account = self.libtv_slot(user, slot, config)
         owner, key = user["context"], uid()
         principal = auth.digest(pack(self.principal(user)))
         pending = self.libtv_teams(user, slot, config)
@@ -894,7 +902,7 @@ class Workbench:
                                                    lambda: command("login_cancel"), session_active)}
 
     def libtv_teams(self, user, slot, config, selected=None):
-        account = self.account(user, f"real-libtv-{slot}", config)
+        account = self.libtv_slot(user, slot, config)
         owner = auth.digest(pack(self.principal(user)))
         result = self.provider(account, "login_teams" if selected is None else "login_bind", owner=owner, team=selected)
         if result.get("error") == "pending_owner":
@@ -906,6 +914,12 @@ class Workbench:
         if selected is not None:
             self.platform_status.refresh(f"libtv-cli-{slot}", config, force=True)
         return result
+
+    @staticmethod
+    def libtv_slot(user, slot, config):
+        if not user.get("private_libtv") or config.get("live") is not True:
+            raise WorkbenchError("请使用本人授权入口", 403)
+        return {**config.get("libtv_cli", {}).get(slot, {}), "platform":"libtv", "transport":"cli", "profile":slot}
 
     def bootstrap(self, user, config):
         if user.get("team_live"):
@@ -920,7 +934,7 @@ class Workbench:
                 "context": user["context"], "selection": not user["verified"],
                 "fixture": self.fixture(config) is not None,
                 "accounts": [{key: item.get(key) for key in ("id", "label", "mode", "platform", "authorization")}
-                             for item in accounts.values()],
+                             | {"personal":bool(item.get("personal_owner"))} for item in accounts.values()],
                 "template": TEMPLATE_VERSION}
 
     @staticmethod
@@ -1005,6 +1019,9 @@ class Workbench:
         if any(len(self.prompt(shot)) > 10000 for shot in shots):
             raise WorkbenchError("单镜头生成提示超长")
         mode = account["mode"]
+        personal = bool(account.get("personal_owner"))
+        if personal and not refs:
+            raise WorkbenchError("当前 LibTV 模型需要至少一张有使用权限的参考图")
         quote, balance, quote_reason = None, None, "当前授权仅支持账号读取"
         if mode == "live":
             if config.get("live") is not True:
@@ -1012,6 +1029,8 @@ class Workbench:
             value = self.provider(account, "quote", spec, refs)
             quote = platforms.quote_value(value.get("credits"))
             quote_reason = value.get("detail") or "平台未返回可核对的免费报价"
+            if personal and value.get("state") != "personal_connected":
+                raise WorkbenchError("本人 LibTV 登录暂不可用，请刷新授权状态", 409)
             if spec["schedule_mode"] == "nopeak" and quote is not None and quote != 0:
                 quote, quote_reason = None, "普通闲时未返回零积分报价，请在官方页面核对额度档"
             if platform != "libtv":
@@ -1022,7 +1041,7 @@ class Workbench:
         spec.update(project=project["id"], revision=project["head"], title=project["title"], shots=shots,
                     refs=refs, platform=platform, account=account["id"], account_label=account.get("label"),
                     binding=account["binding"], mode=mode, unit_price=quote, balance_at_quote=balance, source_hash=source_hash,
-                    transport=account.get("transport"),
+                    transport=account.get("transport"), personal=personal,
                     transient=mode == "mock" and body.get("transient") is True)
         key = uid()
         with self.db() as conn:
@@ -1034,8 +1053,9 @@ class Workbench:
         enough = price is not None and (balance is None or balance >= price)
         return {"id": key, "spec": self.public_spec(spec), "quantity": quantity, "price": price, "balance": balance,
                 "reason": quote_reason if price is None else "该账号可查询的积分余额不足" if not enough else None,
-                "official_url": platforms.OFFICIAL_WEB.get(platform) if mode == "live" and price is None else None,
-                "can_submit": mode == "mock" or config.get("live") is True and enough}
+                "official_url": platforms.OFFICIAL_WEB.get(platform) if mode == "live" and price is None and not personal else None,
+                "unknown_charge": personal and price is None,
+                "can_submit": mode == "mock" or config.get("live") is True and (enough or personal and price is None)}
 
     @staticmethod
     def public_spec(spec):
@@ -1053,7 +1073,7 @@ class Workbench:
         config = self.config()
         key = check_id(body.get("plan"))
         budget = platforms.quote_value(body.get("budget"))
-        if budget is None or body.get("confirm") is not True or budget > 1_000_000:
+        if body.get("confirm") is not True or budget is not None and budget > 1_000_000:
             raise WorkbenchError("请确认账号、范围、数量和积分预算")
         with self.db() as conn:
             conn.execute("BEGIN IMMEDIATE")
@@ -1062,11 +1082,15 @@ class Workbench:
             existing = conn.execute("SELECT * FROM jobs WHERE id=? AND tenant=? AND owner=?",
                                     (key, *self.principal(user))).fetchone()
             if existing:
-                return self.job_view(existing)
+                return self.job_view(self.job(conn, user, key))
             if not plan:
                 raise WorkbenchError("确认单已过期或不存在，请重新报价", 404)
             spec = json.loads(plan["spec"])
             account = self.account(user, spec["account"], config, spec["binding"])
+            personal = spec.get("personal") is True and bool(account.get("personal_owner"))
+            unknown_charge = personal and spec["unit_price"] is None and body.get("unknown_charge") is True
+            if not unknown_charge and budget is None:
+                raise WorkbenchError("请核对积分预算或明确同意费用未知")
             project = self.project(conn, user, spec["project"])
             if project["head"] != spec["revision"] or spec.get("source_hash") != auth.digest(project["source"]):
                 raise WorkbenchError("脚本版本已更改，请重新报价", 409)
@@ -1075,20 +1099,23 @@ class Workbench:
             quantity = len(spec["shots"]) * spec["count"]
             balance = spec.get("balance_at_quote")
             if spec["mode"] == "live" and (config.get("live") is not True or account["mode"] != "live"
-                    or spec["unit_price"] is None or spec["unit_price"] * quantity > budget
-                    or balance is not None and spec["unit_price"] * quantity > balance):
+                    or not unknown_charge and (spec["unit_price"] is None or spec["unit_price"] * quantity > budget
+                    or balance is not None and spec["unit_price"] * quantity > balance)):
                 raise WorkbenchError("当前未启用真实生成，或没有可核对且在预算内的平台报价", 409)
             fingerprint_data = {field: spec[field] for field in (
                 "project", "revision", "shots", "refs", "platform", "binding", "mode",
                 "model", "ratio", "size", "duration", "count", "transient")}
             if spec.get("schedule_mode", "normal") != "normal":
                 fingerprint_data["schedule_mode"] = spec["schedule_mode"]
+            if personal:
+                fingerprint_data["personal"] = True
             fingerprint = auth.digest(pack(fingerprint_data))
             existing = conn.execute("SELECT * FROM jobs WHERE tenant=? AND owner=? AND fingerprint=?",
                                     (*self.principal(user), fingerprint)).fetchone()
             if existing:
                 return self.job_view(existing)
-            spec["budget"] = budget
+            spec["budget"] = None if unknown_charge else budget
+            spec["unknown_charge"] = unknown_charge
             real = spec["mode"] == "live"
             now = time.time()
             state = "confirmed" if real else "queued"
@@ -1128,7 +1155,7 @@ class Workbench:
     def job(self, conn, user, key):
         row = conn.execute("SELECT * FROM jobs WHERE id=? AND tenant=? AND owner=?",
                            (check_id(key), *self.principal(user))).fetchone()
-        if not row:
+        if not row or json.loads(row["spec"]).get("personal") and not user.get("private_libtv"):
             raise WorkbenchError("找不到该任务", 404)
         return row
 
@@ -1143,7 +1170,7 @@ class Workbench:
             self.project(conn, user, project)
             return [self.job_view(row) for row in conn.execute(
                 "SELECT * FROM jobs WHERE project=? AND tenant=? AND owner=? ORDER BY created DESC LIMIT 40",
-                (project, *self.principal(user)))]
+                (project, *self.principal(user))) if user.get("private_libtv") or not json.loads(row["spec"]).get("personal")]
 
     def advance(self, user, key):
         with self.db() as conn:
@@ -1231,7 +1258,11 @@ class Workbench:
                     return
                 quote = self.provider(account, "quote", payload, refs)
                 current = platforms.quote_value(quote.get("credits"))
-                if current is None or current > spec["unit_price"]:
+                if spec.get("personal"):
+                    if quote.get("state") != "personal_connected" or not spec.get("unknown_charge"):
+                        result.update(state="failed", message="个人授权失效或未确认未知费用")
+                        return
+                elif current is None or current > spec["unit_price"]:
                     result.update(state="failed", message="实时价格超出确认范围或无法核对")
                     return
                 if spec["platform"] != "libtv":
@@ -1257,8 +1288,11 @@ class Workbench:
             if response.get("error") == "host_live_disabled":
                 result.update(state="failed", message="宿主机未开启真实生成")
                 return
-            result.update(state="running" if result.get("remote") else "unknown", message=
-                          "已接单，可续查原任务" if result.get("remote") else "平台接单状态待核对，可尝试回查原任务")
+            if spec.get("personal") and response.get("state") in {"running", "failed"}:
+                result.update(state=response["state"], message=response.get("message", "已开始，可回查原任务"))
+            else:
+                result.update(state="running" if result.get("remote") else "unknown", message=
+                              "已接单，可续查原任务" if result.get("remote") else "平台接单状态待核对，可尝试回查原任务")
         elif response.get("state") == "succeeded":
             if spec["platform"] == "libtv" and spec.get("transport") != "cli":
                 platforms.fetch_libtv_media(response.get("media", ""), self.root / "results" / f"{item['id']}.mp4",
@@ -1369,6 +1403,7 @@ def handle(handler, parsed, workbench, serve_file, render, directory):
             return True
         user = auth.authenticate(workbench.db, handler)
         user["team_live"] = lan
+        user["private_libtv"] = user["verified"] or (lan and _operator(handler))
         if (window := re.fullmatch(r"/libtv-window/([a-f0-9]{32})/(.+)", path)):
             if not lan or not _operator(handler):
                 raise WorkbenchError("独立登录窗口仅经授权 SSH 转发可用", 403)

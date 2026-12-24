@@ -18,8 +18,8 @@ class PlatformError(Exception):
 
 
 CONTRACTS = {
-    "libtv": {"label": "LibTV", "models": ["Seedance 2.5"], "durations": [5, 10], "sizes": ["720p"],
-              "refs": [], "limit": 0, "note": "LibTV 官方 CLI 使用独立的团队账号位。请先在平台与账号核对登录与报价。"},
+    "libtv": {"label": "LibTV", "models": ["Seedance 2.5", "Seedance 2.5 Flash"], "durations": list(range(4, 31)), "sizes": ["480p", "720p"],
+              "refs": ["image"], "limit": 3, "note": "本人可使用已授权的个人空间，选择至少一张可用参考图。"},
     "jimeng": {"label": "即梦", "models": ["Seedance_2.6_flash", "Seedance_2.5"], "durations": [5, 10, 15], "sizes": ["720p", "1080p"],
                "refs": ["image", "video"], "limit": 3, "note": "短剧 CLI。首次生成后用原 thread_id 和 run_id 续查。"},
     "vidu": {"label": "Vidu", "models": ["viduq2-drama-std", "viduq3.1-drama-std", "happywan", "3.4"],
@@ -415,7 +415,8 @@ def call(root, pool, account, action, spec=None, refs=(), remote=(), job="", ref
         return query_host(root.parent / SOCKET_FILE, {"workbench":True, "platform":platform,
                           "profile":account["profile"], "action":action, "spec":spec, "refs":refs,
                           "remote":remote, "job":job, "canvas":account.get("project_id"),
-                          "watermark":account.get("watermark"), "team_id":account.get("team_id"), "owner":owner, "team":team})
+                          "watermark":account.get("watermark"), "team_id":account.get("team_id"),
+                          "owner":owner or account.get("personal_owner"), "personal":bool(account.get("personal_owner")), "team":team})
     if platform == "libtv":
         if account["profile"] != "generation":
             return libtv_slot(pool, int(account["profile"]), refresh) if action == "status" else {"credits": None}

@@ -68,7 +68,7 @@ class PlatformStatus:
         if state == "connected" and stale and platform != "libtv":
             reason = "账号状态已过时，请刷新后核对"
         if state == "personal_connected":
-            reason = "个人账号供他人使用须经 LibTV 书面同意。CLI 无可核验的单次报价，请本人前往官网核价制作。"
+            reason = "仅授权本人可从安全工作台制作。费用未知，无法保证积分上限。"
         return {"id":key, "label":f"账号 {profile.zfill(2)}", "platform":platform, "method":method,
                 "mode":"real", "configured":not pending, "state":state, "balance":balance,
                 "checked_at":checked, "balance_at":balance_at, "attempted_at":attempt,

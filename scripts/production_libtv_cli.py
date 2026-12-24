@@ -21,6 +21,8 @@ _logins = {}
 PENDING = "pending-login"
 PRICE_UNAVAILABLE = "LibTV CLI 不提供可核验的单次报价，工作台无法确认预算并提交。"
 PERSONAL_ONLY = "个人空间已登录。供他人使用该账号需 LibTV 书面同意。"
+UNKNOWN_CHARGE = "费用未知，可能扣费，无法保证积分上限。请由账号本人逐单确认。"
+PERSONAL_MODELS = {"Seedance 2.5":"star-video2.5", "Seedance 2.5 Flash":"star-video2.5-flash"}
 
 
 def active_config(directory):
@@ -291,6 +293,24 @@ def run(message, home, data_dir):
         return {"error":"invalid_account"}
     try:
         executable, directory, env = environment(home, profile)
+        if message.get("personal"):
+            pending = directory / PENDING
+            owner_file = pending / "owner.json"
+            credentials = pending / "credentials.json"
+            if (not owner_file.is_file() or owner_file.is_symlink() or not credentials.is_file()
+                    or credentials.is_symlink() or credentials.stat().st_mode & 0o077 or message.get("team_id")
+                    or json.loads(owner_file.read_text(encoding="utf-8"))["owner"] != message.get("owner")):
+                return {"error":"personal_account_denied"}
+            private_env = {**env, "LIBTV_CONFIG_DIR":str(pending)}
+            if action == "personal_access":
+                return {"state":"personal_connected"} if executable.is_file() else {"error":"cli_unavailable"}
+            if action in {"status", "quote"}:
+                if has_only_personal_space(executable, pending, private_env):
+                    return {"state":"personal_connected", "credits":None, "detail":UNKNOWN_CHARGE}
+                return {"state":"disconnected", "credits":None, "detail":"当前无法核验个人空间登录"}
+            if action in {"submit", "poll"}:
+                return personal_task(message, executable, pending, private_env, home, data_dir)
+            return {"error":"invalid_action"}
         if action == "login_begin":
             return start_login(message, executable, directory, env)
         if action in {"login_teams", "login_bind"}:
@@ -320,6 +340,148 @@ def run(message, home, data_dir):
         return {"error":"invalid_action"}
     except (OSError, ValueError, KeyError, subprocess.TimeoutExpired):
         return {"state":"disconnected", "detail":"LibTV CLI 响应超时或宿主通道暂不可用"}
+
+
+def save_task(folder, state):
+    with tempfile.NamedTemporaryFile(dir=folder, mode="w", encoding="utf-8", delete=False) as stream:
+        json.dump(state, stream)
+    Path(stream.name).replace(folder / "receipt.json")
+
+
+def receipt_field(result, *keys):
+    from production_platforms import remote_id
+
+    for row in reversed(rows(result.stdout)):
+        data = row.get("data", row)
+        if not isinstance(data, dict):
+            continue
+        for key in keys:
+            if value := remote_id(data.get(key)):
+                return value
+    return ""
+
+
+def generate_personal(executable, pending, env, folder, state, spec, model, images, prompt):
+    running = False
+    try:
+        def call(*args, timeout=30):
+            return invoke(executable, pending, env, list(args), timeout=timeout)
+
+        project = call("project", "create", "Video Workbench " + folder.name, "--team-id", "0")
+        canvas = receipt_field(project, "uuid", "projectUuid")
+        if project.returncode or not canvas:
+            raise ValueError("canvas")
+        state["canvas"] = canvas
+        save_task(folder, state)
+        links = []
+        for index, path in enumerate(images, start=1):
+            uploaded = call("upload", f"Reference {index}", "--project", canvas, "-f", str(path))
+            key = receipt_field(uploaded, "nodeKey")
+            if uploaded.returncode or not key:
+                raise ValueError("reference")
+            links.extend(("--left", key))
+        name = "Video " + folder.name
+        created = call("node", "create", name, "-t", "video", "--project", canvas, "--prompt=" + prompt,
+                       "-s", "model=" + model, "-s", "modeType=mixed2video",
+                       "-s", "ratio=" + spec["ratio"], "-s", "resolution=" + spec["size"],
+                       "-s", "duration=" + str(spec["duration"]), "-s", "count=1", *links)
+        if created.returncode:
+            raise ValueError("node")
+        state.update(node=receipt_field(created, "nodeKey", "id") or name, phase="submitted")
+        save_task(folder, state)
+        running = True
+        # The official command handles provider polling and canvas writeback.
+        generated = call("node", state["node"], "--project", canvas, "--run", timeout=None)
+        statuses = [str(item.get("status", "")) for item in rows(generated.stdout)]
+        state["phase"] = "completed" if generated.returncode == 0 else (
+            "failed" if any(status in {"3", "4"} for status in statuses) else "uncertain")
+    except (OSError, ValueError, subprocess.TimeoutExpired):
+        state["phase"] = "uncertain" if running else "setup_failed"
+    finally:
+        save_task(folder, state)
+
+
+def personal_task(message, executable, pending, env, home, data_dir):
+    from production_platforms import PlatformError, parameters, result_file, valid_id
+
+    job = message.get("job")
+    if not valid_id(job):
+        return {"error":"invalid_task"}
+    folder = data_dir / "jimeng-preflight/workbench-results" / job
+    access = {"owner":message["owner"], "profile":message["profile"]}
+    receipt = folder / "receipt.json"
+    response = {"state":"running", "remote":[job]}
+    if message["action"] == "submit":
+        if not (home / ".local/state/production-workbench/live-enabled").is_file():
+            return {"error":"host_live_disabled"}
+        spec = message.get("spec") or {}
+        inputs, prompt = message.get("refs"), spec.get("prompt")
+        try:
+            params = parameters("libtv", spec)
+        except PlatformError:
+            return {"state":"failed", "message":"LibTV 模型或参数无效"}
+        if (spec.get("unknown_charge") is not True or spec.get("unit_price") is not None or params["count"] != 1
+                or not isinstance(prompt, str) or not 1 <= len(prompt) <= 10000 or "\x00" in prompt
+                or not isinstance(inputs, list) or not 1 <= len(inputs) <= 3):
+            return {"state":"failed", "message":"LibTV 参数不完整或缺少未知费用确认"}
+        images = []
+        for item in inputs:
+            ext = str(item.get("name", "")).rsplit(".", 1)[-1].lower()
+            if item.get("kind") != "image" or not valid_id(item.get("blob")) or ext not in {"png", "jpg", "jpeg"}:
+                return {"state":"failed", "message":"LibTV 参考图必须为 PNG 或 JPEG"}
+            image = data_dir / "production-workbench/blobs" / (item["blob"] + "." + ext)
+            if image.is_symlink() or not image.is_file():
+                return {"state":"failed", "message":"参考图已不可用"}
+            images.append(image)
+        try:
+            folder.mkdir(mode=0o700, parents=True)
+        except FileExistsError:
+            if receipt.is_file() and not receipt.is_symlink():
+                stored = json.loads(receipt.read_text(encoding="utf-8"))
+                if all(stored.get(key) == value for key, value in access.items()):
+                    return response
+            return {"state":"unknown"}
+        state = {**access, "phase":"preparing", "worker":os.getpid()}
+        save_task(folder, state)
+        threading.Thread(target=generate_personal,
+                         args=(executable, pending, env, folder, state, params, PERSONAL_MODELS[params["model"]], images, prompt),
+                         daemon=True, name="libtv-personal").start()
+        return response
+
+    if not receipt.is_file() or receipt.is_symlink():
+        return {"state":"unknown"}
+    state = json.loads(receipt.read_text(encoding="utf-8"))
+    if any(state.get(key) != value for key, value in access.items()):
+        return {"error":"personal_account_denied"}
+    output = folder / "result.mp4"
+    if result_file(output):
+        return {**response, "state":"succeeded"}
+    phase = state["phase"]
+    if phase in {"setup_failed", "failed"}:
+        return {**response, "state":"failed", "message":"LibTV 未完成本次制作，请核对原任务"}
+    interrupted = state.get("worker") != os.getpid()
+    if phase == "preparing" and interrupted:
+        return {**response, "state":"unknown", "message":"原准备过程已中断，未自动重提"}
+    if phase == "uncertain" or phase == "submitted" and interrupted:
+        checked = invoke(executable, pending, env, ["node", state["node"], "--project", state["canvas"]])
+        status = receipt_field(checked, "status").lower()
+        if status in {"failed", "error", "3", "4"}:
+            return {**response, "state":"failed", "message":"LibTV 原节点未生成成功"}
+        if status not in {"success", "succeeded", "completed", "2"}:
+            return {**response, "state":"unknown", "message":"等待原任务结果，工作台不会重复提交"}
+    elif phase != "completed":
+        return response
+    with tempfile.TemporaryDirectory(dir=folder) as output_dir:
+        result = invoke(executable, pending, env, ["download", "-n", state["node"], "--project", state["canvas"],
+                        "--watermark", "true", "--out", output_dir], timeout=35)
+        files = result.stdout.decode(errors="replace").splitlines()
+        if result.returncode or len(files) != 1:
+            return {"error":"cli_download_failed"}
+        candidate = Path(files[0])
+        if candidate.resolve().parent != Path(output_dir).resolve() or not result_file(candidate):
+            return {"error":"cli_download_failed"}
+        candidate.replace(output)
+    return {**response, "state":"succeeded"}
 
 
 def cli_task(message, executable, directory, env, home, data_dir):
