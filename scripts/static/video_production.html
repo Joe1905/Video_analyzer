@@ -24,8 +24,16 @@
   </section>
   <div id="workspace" class="workspace" hidden>
     <aside class="sidebar" aria-label="项目">
-      <div class="sidebar-head"><h2>我的项目</h2><button id="project-toggle" class="icon-button" aria-expanded="false" aria-controls="projects" aria-label="展开项目"><span data-icon="chevron"></span></button><button id="new-project" class="compact-button"><span data-icon="plus"></span>新建</button></div>
-      <div id="projects" class="project-list"></div>
+      <div class="sidebar-head"><h2>我的项目</h2><button id="project-toggle" class="icon-button" aria-expanded="false" aria-controls="project-panel" aria-label="展开项目"><span data-icon="chevron"></span></button><button id="new-project" class="compact-button"><span data-icon="plus"></span>新建</button></div>
+      <div id="project-panel" class="project-panel">
+        <input id="project-search" type="search" aria-label="搜索项目名称" placeholder="搜索项目名称">
+        <div id="projects" class="project-list"></div>
+        <div class="project-commands">
+          <button id="edit-project" class="compact-button" hidden>编辑项目</button>
+          <button id="delete-project" class="compact-button" hidden>删除项目</button>
+          <button id="project-trash" class="compact-button">已删除</button>
+        </div>
+      </div>
       <div id="platform-at-a-glance" class="platform-at-a-glance" aria-label="平台接入概要"></div>
     </aside>
     <div class="studio-main">
@@ -91,8 +99,9 @@
                 <label>文本输出 token 上限<input type="number" id="happywan-budget" min="1024" max="12288" value="8192"></label>
                 <label class="check"><input type="checkbox" id="happywan-consent">确认一次文本模型请求与输出上限，费用按实际用量计</label>
                 <label class="check" id="happywan-vision-label" hidden><input type="checkbox" id="happywan-vision">允许对所选视频及转录调用视频理解，可产生费用（含服务可用性检查），分析输出上限 1600 token</label>
+                <label class="check"><input type="checkbox" id="happywan-ai">本地校验后允许 AI 局部纠错。最多额外 2 次，每次输出上限 1024 token，按实际用量计费。</label>
               </div>
-              <div class="actions"><button type="submit" id="happywan-submit" class="primary">构建新提示词（可能计费）</button><button type="button" id="happywan-recover">恢复并预览（不计费）</button></div>
+              <div class="actions"><button type="submit" id="happywan-submit" class="primary">构建新提示词（可能计费）</button><button type="button" id="happywan-recover">恢复并预览（不计费）</button><button type="button" id="happywan-failed-list">已有失败草稿</button></div>
             </form>
           </section>
           <details id="legacy-editor" class="source" hidden><summary>旧版分镜</summary>
@@ -211,6 +220,26 @@
     <button type="submit" class="primary">建立草稿</button>
   </form>
 </dialog>
+<dialog id="edit-project-dialog">
+  <form id="edit-project-form">
+    <div class="section-heading"><h2>编辑项目</h2><button type="button" data-close>关闭</button></div>
+    <label>项目名称<input id="edit-project-title" required maxlength="100"></label>
+    <label>项目简述<textarea id="edit-project-brief" maxlength="2000" rows="4"></textarea></label>
+    <button type="submit" class="primary">保存资料</button>
+  </form>
+</dialog>
+<dialog id="delete-project-dialog">
+  <form id="delete-project-form">
+    <div class="section-heading"><h2>删除项目</h2><button type="button" data-close>取消</button></div>
+    <p id="delete-project-name"></p>
+    <p>项目将从列表移到「已删除」，可恢复。原稿、版本、结果与素材关联随项目保留，共享素材仍可使用。有在途任务时需先回查。</p>
+    <button type="submit" class="primary">确认移到已删除</button>
+  </form>
+</dialog>
+<dialog id="project-trash-dialog">
+  <div class="section-heading"><h2>已删除项目</h2><button type="button" data-close>关闭</button></div>
+  <div id="project-trash-list" class="project-list"></div>
+</dialog>
 <dialog id="libtv-authorization-dialog">
   <div class="section-heading"><h2>LibTV CLI 登录授权</h2><button type="button" data-close>关闭</button></div>
   <p id="libtv-authorization-note"></p>
@@ -227,13 +256,23 @@
     <button class="primary" type="submit">保存原稿</button>
   </form>
 </dialog>
+<dialog id="happywan-failed-list-dialog">
+  <div class="section-heading"><h2>已有失败草稿</h2><button type="button" data-close>关闭</button></div>
+  <div id="happywan-saved-drafts" class="project-list"></div>
+</dialog>
 <dialog id="happywan-failure-dialog">
   <form id="happywan-failure-form">
     <div class="section-heading"><h2 id="happywan-failure-title">核对恢复来源</h2><button type="button" data-close>关闭</button></div>
     <div id="happywan-failure-source"></div>
     <p id="happywan-failure-note" role="status"></p>
     <div id="happywan-recovery-preview"></div>
+    <div id="happywan-ai-changes"></div>
     <div id="happywan-recovery-rows"></div>
+    <fieldset id="happywan-ai-options" hidden>
+      <legend>AI 局部纠错</legend>
+      <label class="check"><input type="checkbox" id="happywan-ai-consent">确认按实际用量计费，每次输出上限 1024 token</label>
+      <button type="button" id="happywan-ai-apply">运行 AI 纠错</button>
+    </fieldset>
     <button type="submit" id="happywan-recovery-action" class="primary" hidden>重新校验台词（不计费）</button>
   </form>
 </dialog>
@@ -243,6 +282,7 @@
     <label>修改要求<textarea id="happywan-revision-note" required maxlength="2000" rows="5"></textarea></label>
     <label>文本输出 token 上限<input type="number" id="happywan-revision-budget" min="1024" max="12288" value="4096" required></label>
     <label class="check"><input type="checkbox" id="happywan-revision-consent" required>确认一次文本模型请求与输出上限，费用按实际用量计</label>
+    <label class="check"><input type="checkbox" id="happywan-revision-ai">本地校验后允许 AI 局部纠错。最多额外 2 次，每次输出上限 1024 token，按实际用量计费。</label>
     <button class="primary" type="submit">修订并保存</button>
     <button type="button" id="happywan-revision-recover">恢复上次响应（不计费）</button>
   </form>

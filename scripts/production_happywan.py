@@ -151,9 +151,10 @@ def fit_timeline(timeline, duration, number, repair):
             words = row["voice"]["estimated_words"]
             voice = row["voice"]
             basis = f"{words} 词" if voice["measured_seconds"] is None else "实测或试读音轨"
-            invalid(f"{timing_label(number, row)}：{basis}需 {seconds(required)} 秒，现有 {seconds(available)} 秒。"
-                    f"本段至少需 {seconds(sum(minimum))} 秒，现有 {seconds(duration)} 秒；"
-                    "请延长本段（单段最多 45 秒）、安排完整交流后分段，或自行调整台词再校验")
+            raise VoiceConflict(f"{timing_label(number, row)}：{basis}需 {seconds(required)} 秒，现有 {seconds(available)} 秒。"
+                                f"本段至少需 {seconds(sum(minimum))} 秒，现有 {seconds(duration)} 秒。"
+                                "可按原意精简这一轮台词后重校验，或另建更长或分段的请求。",
+                                number, [index + 1])
         shortage = required - available
         for donor in sorted(range(len(lengths)), key=lambda i: (timeline[i]["voice"] is None, abs(i - index))):
             spare = min(shortage, max(0, lengths[donor] - minimum[donor]))
@@ -435,6 +436,54 @@ def correct_voices(raw, fixes, target):
                 voice.pop(field, None)
         voice.update(changed)
     return json.dumps({"parts":parts}, ensure_ascii=False, indent=2)
+
+
+def correction_scope(raw, conflict, target):
+    if target is not None and conflict.part != target:
+        return []
+    parts = parse_candidate(raw)
+    rows = parts[0 if target else conflict.part - 1]["timeline"]
+    line = conflict.lines[-1]
+    current = rows[line - 1].get("voice") or {}
+    if current.get("kind") == "device":
+        line -= 1
+    if not 1 <= line < len(rows):
+        return []
+    pair = [rows[line - 1], rows[line]]
+    original, translated = [row.get("voice") or {} for row in pair]
+    if (original.get("kind") not in {"original", "offscreen"} or original.get("translate") is not True
+            or translated.get("kind") != "device" or original.get("listener") != translated.get("listener")):
+        return []
+    return [{"segment":conflict.part, "line":line + i, "start":row["start"], "end":row["end"],
+             **{field:row["voice"].get(field, "") for field in ("kind", "speaker", "listener", "language", "text")}}
+            for i, row in enumerate(pair)]
+
+
+def ai_voice_patch(pair, conflict, limit):
+    from deepseek_postprocess import call_deepseek, extract_content, parse_json_content
+
+    context = {"conflict":str(conflict), "pair":pair}
+    prompt = ("只纠正给出的同一轮原话和译文，保留含义、专名、数字、否定及顺序。"
+              "不得改角色、听者、时间、画面或其他轮次。只返回 JSON {fixes:[{segment,line,language,text}]}。"
+              "只返回要更改的行。语种用中文名，台词不加外层引号。没有足够信息时返回空数组。\n"
+              + json.dumps(context, ensure_ascii=False))
+    result = call_deepseek(api_key=os.environ["DEEPSEEK_API_KEY"], prompt=prompt,
+                           api_url=os.getenv("DEEPSEEK_API_URL") or "https://api.deepseek.com/v1",
+                           model=os.getenv("DEEPSEEK_MODEL") or "deepseek-v4-flash", max_tokens=limit,
+                           reasoning_effort="disabled")
+    try:
+        parsed = parse_json_content(extract_content(result))
+        fixes = parsed["fixes"]
+        allowed = {(line["segment"], line["line"]) for line in pair}
+        if (set(parsed) != {"fixes"} or not isinstance(fixes, list) or not 1 <= len(fixes) <= 2
+                or any(not isinstance(fix, dict) or set(fix) != {"segment", "line", "language", "text"}
+                       or type(fix["segment"]) is not int or type(fix["line"]) is not int
+                       or (fix["segment"], fix["line"]) not in allowed for fix in fixes)
+                or len({(fix["segment"], fix["line"]) for fix in fixes}) != len(fixes)):
+            raise ValueError
+        return fixes
+    except (AttributeError, KeyError, TypeError, ValueError):
+        raise WorkbenchError("AI 返回了越界、空白或无法解析的改动", 422) from None
 
 
 def decode_draft(result):

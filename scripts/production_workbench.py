@@ -68,6 +68,7 @@ CREATE TABLE IF NOT EXISTS oauth_states(token TEXT PRIMARY KEY, verifier TEXT, e
 CREATE TABLE IF NOT EXISTS projects(id TEXT PRIMARY KEY, tenant TEXT, owner TEXT, title TEXT, brief TEXT,
                                     source TEXT, head INTEGER, updated REAL);
 CREATE INDEX IF NOT EXISTS project_owner ON projects(tenant, owner, updated);
+CREATE TABLE IF NOT EXISTS project_trash(project TEXT PRIMARY KEY, deleted REAL NOT NULL);
 CREATE TABLE IF NOT EXISTS revisions(project TEXT, number INTEGER, script TEXT, reason TEXT, created REAL,
                                      PRIMARY KEY(project, number));
 CREATE TABLE IF NOT EXISTS assets(id TEXT PRIMARY KEY, tenant TEXT, owner TEXT, name TEXT, kind TEXT, blob TEXT,
@@ -87,6 +88,9 @@ CREATE TABLE IF NOT EXISTS happywan_failed(project TEXT, base INTEGER, fingerpri
     PRIMARY KEY(project, base, fingerprint));
 CREATE TABLE IF NOT EXISTS happywan_runs(project TEXT, base INTEGER, fingerprint TEXT, created REAL NOT NULL,
     context TEXT NOT NULL, original TEXT, PRIMARY KEY(project, base, fingerprint));
+CREATE TABLE IF NOT EXISTS happywan_repairs(project TEXT, base INTEGER, fingerprint TEXT, number INTEGER,
+    batch TEXT NOT NULL, state TEXT NOT NULL, changes TEXT,
+    PRIMARY KEY(project, base, fingerprint, number));
 CREATE TABLE IF NOT EXISTS jobs(id TEXT PRIMARY KEY, tenant TEXT, owner TEXT, project TEXT, spec TEXT,
                                 fingerprint TEXT, items TEXT, created REAL);
 CREATE UNIQUE INDEX IF NOT EXISTS job_dedup ON jobs(tenant, owner, fingerprint);
@@ -255,17 +259,20 @@ class Workbench:
                 user.get("verified") is True and isinstance(owners, list) and user["subject"] in owners)
 
     def project(self, conn, user, key):
-        row = conn.execute("SELECT * FROM projects WHERE id=? AND tenant=? AND owner=?",
+        row = conn.execute("""SELECT * FROM projects WHERE id=? AND tenant=? AND owner=?
+                           AND NOT EXISTS (SELECT 1 FROM project_trash WHERE project=projects.id)""",
                            (check_id(key), *self.principal(user))).fetchone()
         if not row:
             raise WorkbenchError("找不到该项目", 404)
         return row
 
-    def projects(self, user):
+    def projects(self, user, *, deleted=False):
         with self.db() as conn:
-            return [dict(row) for row in conn.execute(
-                "SELECT id, title, head, updated FROM projects WHERE tenant=? AND owner=? ORDER BY updated DESC",
-                self.principal(user))]
+            return [dict(row) for row in conn.execute("""
+                SELECT p.id, p.title, p.head, p.updated, t.deleted FROM projects AS p
+                LEFT JOIN project_trash AS t ON t.project=p.id WHERE p.tenant=? AND p.owner=?
+                AND (t.deleted IS NOT NULL)=? ORDER BY COALESCE(t.deleted,p.updated) DESC
+                """, (*self.principal(user), deleted))]
 
     def project_details(self, user, key):
         config = self.config()
@@ -297,13 +304,29 @@ class Workbench:
         source_hash = auth.digest(project["source"])
         return {"id": key, "title": project["title"], "brief": project["brief"], "source": project["source"],
                 "source_hash": source_hash, "custom_source": bool(project["source"] and not template_source(project["source"])),
-                "head": project["head"], "versions": versions, "rules": RULES, "assets": refs}
+                "head": project["head"], "updated":project["updated"], "versions": versions, "rules": RULES, "assets": refs}
 
     @staticmethod
     def render_happywan(project, script):
         return [happywan.render(part, script["settings"], script["manifest"]) | {
             "id": auth.digest(f"{project}:happywan:{index}")[:32], "number": index,
         } for index, part in enumerate(script["parts"], 1)]
+
+    def happywan_failures(self, user, key):
+        with self.db() as conn:
+            project = self.project(conn, user, key)
+            matches = conn.execute("""SELECT f.fingerprint, r.created, r.context FROM happywan_failed AS f
+                LEFT JOIN happywan_runs AS r ON (r.project, r.base, r.fingerprint)=(f.project, f.base, f.fingerprint)
+                WHERE f.project=? AND f.base=? ORDER BY r.created DESC""", (key, project["head"]))
+            result = []
+            for item in matches:
+                provenance = json.loads(item["context"]) if item["context"] else {}
+                replay = provenance.get("replay")
+                if replay and replay["source_hash"] != auth.digest(project["source"]):
+                    continue
+                result.append({"id":item["fingerprint"][:12], "created":item["created"], "topic":provenance.get("topic"),
+                               "segment":provenance.get("segment"), "replay":replay})
+            return result
 
     def project_asset(self, user, key, body):
         config = self.config()
@@ -330,6 +353,34 @@ class Workbench:
                          (key, *self.principal(user), title, brief, source, time.time()))
             conn.execute("INSERT INTO revisions(project, number, script, reason, created) VALUES (?, 1, ?, ?, ?)",
                          (key, pack([]), "建立脚本项目", time.time()))
+        return self.project_details(user, key)
+
+    def manage_project(self, user, key, action, body):
+        if action in {"archive", "unarchive"} and body.get("confirm") is not True:
+            raise WorkbenchError("请确认项目和本次操作")
+        with self.script_lock, self.db() as conn:
+            conn.execute("BEGIN IMMEDIATE")
+            if action == "unarchive":
+                changed = conn.execute("""DELETE FROM project_trash WHERE project=? AND EXISTS
+                    (SELECT 1 FROM projects WHERE id=? AND tenant=? AND owner=?)""", (key, key, *self.principal(user))).rowcount
+                if not changed:
+                    raise WorkbenchError("找不到可恢复的项目", 404)
+            else:
+                project = self.project(conn, user, key)
+                if body.get("updated") != project["updated"]:
+                    raise WorkbenchError("项目已在其他页面更新，请刷新后再操作", 409)
+                if key in self.script_projects:
+                    raise WorkbenchError("脚本正在处理，请等结果返回后再操作", 409)
+                if action == "archive":
+                    active = {"queued", "confirmed", "submitting", "running", "checking", "query_error", "unknown"}
+                    jobs = conn.execute("SELECT items FROM jobs WHERE project=?", (key,))
+                    if any(item["state"] in active for job in jobs for item in json.loads(job["items"])):
+                        raise WorkbenchError("此项目有在途或未核对的任务，请先回查到终态再删除", 409)
+                    conn.execute("INSERT INTO project_trash VALUES (?, ?)", (key, time.time()))
+                    return {"archived":key}
+                title = clean(body.get("title"), 100, "项目名称")
+                brief = clean(body.get("brief"), 2000, "项目简述", False)
+                conn.execute("UPDATE projects SET title=?, brief=?, updated=? WHERE id=?", (title, brief, time.time(), key))
         return self.project_details(user, key)
 
     def revise(self, user, key, body, action):
@@ -461,6 +512,15 @@ class Workbench:
         limit = body.get("output_tokens")
         recover = body.get("recover_only") is True
         fixes, review_token = body.get("voice_fixes"), body.get("review_token")
+        ai_repair = body.get("ai_repair")
+        if ai_repair is not None:
+            if (not isinstance(ai_repair, dict) or ai_repair.get("confirm") is not True
+                    or type(ai_repair.get("max_calls")) is not int or not 1 <= ai_repair["max_calls"] <= 2
+                    or type(ai_repair.get("output_tokens")) is not int or not 512 <= ai_repair["output_tokens"] <= 2048
+                    or fixes is not None):
+                raise WorkbenchError("请确认最多两次额外文本请求及单次输出上限")
+            if not self.text_allowed(user, config) or not os.getenv("DEEPSEEK_API_KEY"):
+                raise WorkbenchError("当前工作区未开放 AI 台词纠错", 403)
         if body.get("candidate") is not None or (not recover and (fixes is not None or review_token is not None)):
             raise WorkbenchError("请从对应请求的恢复窗口修订")
         if not recover and not self.text_allowed(user, config):
@@ -485,24 +545,33 @@ class Workbench:
         try:
             return self.run_happywan(user, project, source_hash, target, note, previous, inputs, settings, manifest,
                                     reference, cached, limit, original if target is None else "", old_shots if target is None else [],
-                                    recover, fixes, review_token)
+                                    recover, fixes, review_token, ai_repair)
         finally:
             with self.script_lock:
                 self.script_projects.remove(key)
                 self.script_slots.release()
 
     def run_happywan(self, user, project, source_hash, target, note, previous, inputs, settings, manifest,
-                     reference, cached, limit, original, old_shots, recover=False, fixes=None, review_token=None):
+                     reference, cached, limit, original, old_shots, recover=False, fixes=None, review_token=None,
+                     ai_repair=None):
         key, base = project["id"], project["head"]
         attempt = (key, base, "happywan", auth.digest(pack([source_hash, target, note, inputs, settings, manifest, reference])))
         provenance = {"project":project["title"], "base":base, "id":attempt[-1][:12], "topic":inputs.get("topic", ""),
                       "mode":"局部修订" if target else inputs["mode"], "use_source":inputs.get("use_source"),
                       "source_included":bool(original or old_shots) if not target else None,
-                      "segment":target, "duration":settings["duration"], "output_tokens":limit}
+                      "segment":target, "duration":settings["duration"], "output_tokens":limit,
+                      "brief_hash":auth.digest(project["brief"])}
+        replay = {"base":base, "source_hash":source_hash, "output_tokens":limit, "recover_only":True}
+        if target:
+            replay.update(segment=target, instruction=note)
+        else:
+            replay.update(settings, input_mode=inputs["mode"], topic=inputs["topic"], use_source=inputs["use_source"],
+                          reference=inputs["reference"], refs=[item["id"] for item in manifest])
+        provenance["replay"] = replay
 
         def check(conn):
             live = self.project(conn, user, key)
-            if live["head"] != base or auth.digest(live["source"]) != source_hash:
+            if live["head"] != base or auth.digest(live["source"]) != source_hash or live["brief"] != project["brief"]:
                 raise WorkbenchError("原稿或脚本版本已更新，请重新加载", 409)
             now = time.time()
             session = conn.execute("SELECT verified FROM sessions WHERE token=? AND expires>?",
@@ -510,7 +579,7 @@ class Workbench:
             if not session:
                 raise WorkbenchError("工作区会话已结束，请重新登录", 401)
             config = self.config()
-            if not recover and not self.text_allowed({**user, "verified": bool(session["verified"])}, config):
+            if (not recover or ai_repair) and not self.text_allowed({**user, "verified": bool(session["verified"])}, config):
                 raise WorkbenchError("文本制作授权已结束", 403)
             for item in [*manifest, *([reference] if reference else [])]:
                 row = self.asset(conn, user, item["id"], "use", config)
@@ -538,6 +607,8 @@ class Workbench:
                              (key, base, attempt[-1], provenance["created"], pack(provenance)))
             elif run:
                 provenance = json.loads(run["context"])
+                if provenance.get("brief_hash", auth.digest(project["brief"])) != auth.digest(project["brief"]):
+                    raise WorkbenchError("项目简述已改变，无法恢复此请求", 409)
                 if provenance["output_tokens"] != limit:
                     raise WorkbenchError("输出 token 上限与原请求不同，未读取响应", 409)
                 if not saved and run["original"] is None:
@@ -553,6 +624,76 @@ class Workbench:
         def token(payload, purpose):
             return auth.digest(pack([key, base, source_hash, attempt[-1], limit, user["context"], purpose, payload]))
 
+        repair_key = (key, base, attempt[-1])
+        if ai_repair and recover and (not saved or review_token != token(raw, "voice")):
+            raise WorkbenchError("请先打开当前失败台词，确认额外请求后再纠错", 409)
+
+        def validate_raw(payload):
+            candidate = happywan.parse_candidate(payload)
+            if target is not None:
+                if len(candidate) != 1:
+                    happywan.invalid("局部修订只能返回选中的一段")
+                current = previous["parts"]
+                candidate = [*current[:target - 1], *candidate, *current[target:]]
+            return happywan.validate(candidate, settings, manifest, repair=True, target=target)
+
+        def repair_review():
+            with self.db() as conn:
+                rows = conn.execute("SELECT state, changes FROM happywan_repairs WHERE project=? AND base=? AND fingerprint=? ORDER BY number", repair_key).fetchall()
+            return {"used":len(rows), "available":0 if any(row["state"] in {"started", "uncertain"} for row in rows) else 2 - len(rows),
+                    "changes":[json.loads(row["changes"]) for row in rows if row["changes"]],
+                    "uncertain":any(row["state"] in {"started", "uncertain"} for row in rows)}
+
+        repair_note = ""
+        repaired_with_ai = False
+
+        def validate_or_repair(payload):
+            nonlocal raw, repair_note, repaired_with_ai
+            from requests import RequestException
+
+            batch = token(payload, "ai-repair")
+            for iteration in range((ai_repair or {}).get("max_calls", 0) + 1):
+                try:
+                    return validate_raw(raw)
+                except happywan.VoiceConflict as issue:
+                    if not ai_repair or iteration >= ai_repair["max_calls"]:
+                        raise
+                    pair = happywan.correction_scope(raw, issue, target)
+                    if not pair:
+                        raise
+                    with self.db() as conn:
+                        conn.execute("BEGIN IMMEDIATE")
+                        check(conn)
+                        used = conn.execute("SELECT state, batch FROM happywan_repairs WHERE project=? AND base=? AND fingerprint=?", repair_key).fetchall()
+                        if (len(used) >= 2 or any(item["state"] in {"started", "uncertain"} for item in used)
+                                or iteration == 0 and any(item["batch"] == batch for item in used)):
+                            repair_note = "本次草稿的 AI 纠错额度已用完、请求已处理或结果待核对。请本地修订。"
+                            raise
+                        number = len(used) + 1
+                        conn.execute("INSERT INTO happywan_repairs VALUES (?, ?, ?, ?, ?, 'started', NULL)", (*repair_key, number, batch))
+                        conn.execute("UPDATE happywan_runs SET original=COALESCE(original,?) WHERE project=? AND base=? AND fingerprint=?",
+                                     (original_response, *repair_key))
+                        conn.execute("INSERT OR REPLACE INTO happywan_failed VALUES (?, ?, ?, ?)", (*repair_key, raw))
+                    state, changes = "rejected", None
+                    try:
+                        patch = happywan.ai_voice_patch(pair, issue, ai_repair["output_tokens"])
+                        raw = happywan.correct_voices(raw, patch, target)
+                        changes = pack({"before":pair, "after":patch})
+                        state = "received"
+                        repaired_with_ai = True
+                        repair_note = ""
+                    except (TimeoutError, RequestException):
+                        state = "uncertain"
+                        repair_note = "AI 纠错未返回可靠结果，可能已计费。工作台不会重新发送，请本地修订。"
+                        raise issue from None
+                    except WorkbenchError:
+                        repair_note = "已拒绝 AI 返回的越界或无效改动。"
+                    finally:
+                        with self.db() as conn:
+                            conn.execute("UPDATE happywan_repairs SET state=?, changes=? WHERE project=? AND base=? AND fingerprint=? AND number=?",
+                                         (state, changes, *repair_key, number))
+                            if state == "received":
+                                conn.execute("INSERT OR REPLACE INTO happywan_failed VALUES (?, ?, ?, ?)", (*repair_key, raw))
         if fixes is not None:
             if not saved or review_token != token(raw, "voice"):
                 raise WorkbenchError("待修订响应已改变，请重新打开恢复预览", 409)
@@ -595,18 +736,12 @@ class Workbench:
                 context["revision"] = {"part": target, "instruction": note, "current": current[target - 1],
                                        "previous_ending": current[target - 2]["ending"] if target > 1 else None,
                                        "next_opening": current[target]["opening"] if target < len(current) else None}
-            if raw is not None:
-                candidate = happywan.parse_candidate(raw)
-            else:
+            if raw is None:
                 candidate = happywan.recover_payload(context, limit) if recover else happywan.draft_payload(context, limit)
                 raw = json.dumps({"parts":candidate}, ensure_ascii=False, indent=2)
                 original_response = raw
-            if target is not None:
-                if not isinstance(candidate, list) or len(candidate) != 1:
-                    happywan.invalid("局部修订只能返回选中的一段")
-                candidate = [*current[:target - 1], *candidate, *current[target:]]
-            parts = happywan.validate(candidate, settings, manifest, repair=True, target=target)
-            if recover:
+            parts = validate_or_repair(raw)
+            if recover or repaired_with_ai:
                 confirm = token(raw, "apply")
                 if review_token != confirm:
                     with self.db() as conn:
@@ -617,7 +752,7 @@ class Workbench:
                         conn.execute("INSERT OR REPLACE INTO happywan_failed VALUES (?, ?, ?, ?)",
                                      (key, base, attempt[-1], raw))
                     preview = parts[target - 1:target] if target else parts
-                    return {"happywan_review":{"source":provenance, "token":confirm,
+                    return {"happywan_review":{"source":provenance, "token":confirm, "ai":repair_review(),
                             "preview":[{"goal":part["goal"], "seconds":part["seconds"]} for part in preview]}}
             with self.db() as conn:
                 conn.execute("BEGIN IMMEDIATE")
@@ -646,9 +781,10 @@ class Workbench:
                     conn.execute("UPDATE happywan_runs SET original=COALESCE(original,?) WHERE project=? AND base=? AND fingerprint=?",
                                  (original_response or raw, key, base, attempt[-1]))
                     conn.execute("UPDATE rewrite_attempts SET state='invalid' WHERE project=? AND base=? AND shot=? AND instruction=?", attempt)
-                review = {"source":provenance}
+                review = {"source":provenance, "ai":repair_review(), "ai_note":repair_note}
                 if isinstance(exc, happywan.VoiceConflict):
-                    review.update(rows=happywan.conflict_rows(raw, exc, target), token=token(raw, "voice"))
+                    review.update(rows=happywan.conflict_rows(raw, exc, target), token=token(raw, "voice"),
+                                  ai_eligible=bool(happywan.correction_scope(raw, exc, target)))
                 raise happywan.DraftError(str(exc), raw, review) from None
             raise
         except Exception as exc:
@@ -1268,7 +1404,8 @@ class Workbench:
             self.worker_slots.release()
 
     def job(self, conn, user, key):
-        row = conn.execute("SELECT * FROM jobs WHERE id=? AND tenant=? AND owner=?",
+        row = conn.execute("""SELECT * FROM jobs WHERE id=? AND tenant=? AND owner=?
+                           AND NOT EXISTS (SELECT 1 FROM project_trash WHERE project=jobs.project)""",
                            (check_id(key), *self.principal(user))).fetchone()
         if not row or json.loads(row["spec"]).get("personal") and not user.get("private_libtv"):
             raise WorkbenchError("找不到该任务", 404)
@@ -1551,7 +1688,7 @@ def handle(handler, parsed, workbench, serve_file, render, directory):
             if not user["verified"] and handler.headers.get("X-Workbench-Context") != user["context"]:
                 raise WorkbenchError("工作区已切换，请重新载入页面", 409)
         asset = re.fullmatch(r"/assets/([a-f0-9]{32})(?:/(thumbnail|preview|original|download|replace|visibility|product|delete))?", path)
-        project = re.fullmatch(r"/projects/([a-f0-9]{32})(?:/(save|rewrite|restore|jobs|assets|source|source-preview|source-apply|happywan|vidu-studio))?", path)
+        project = re.fullmatch(r"/projects/([a-f0-9]{32})(?:/(save|rewrite|restore|jobs|assets|source|source-preview|source-apply|happywan|happywan-failures|vidu-studio|edit|archive|unarchive))?", path)
         job = re.fullmatch(r"/jobs/([a-f0-9]{32})(?:/(advance|media/([a-f0-9]{32})))?", path)
         observation = re.fullmatch(r"/platform-status/((?:libtv-cli|jimeng|vidu)-[0-9]+)/refresh", path)
         if method in {"GET", "HEAD"}:
@@ -1572,6 +1709,8 @@ def handle(handler, parsed, workbench, serve_file, render, directory):
                 raise WorkbenchError("找不到该内容", 404)
             if path == "/bootstrap":
                 result = workbench.bootstrap(user, config)
+            elif path == "/projects":
+                result = workbench.projects(user, deleted=params.get("deleted") == "1")
             elif path == "/platform-status":
                 if lan:
                     workbench.platform_status.refresh_libtv(config)
@@ -1583,6 +1722,8 @@ def handle(handler, parsed, workbench, serve_file, render, directory):
                     result = workbench.asset_view(workbench.asset(conn, user, asset[1], "view", config), user, config)
             elif project and project[2] == "jobs":
                 result = workbench.jobs(user, project[1])
+            elif project and project[2] == "happywan-failures":
+                result = workbench.happywan_failures(user, project[1])
             elif project and project[2] is None:
                 result = workbench.project_details(user, project[1])
             elif job and job[2] is None:
@@ -1618,6 +1759,8 @@ def handle(handler, parsed, workbench, serve_file, render, directory):
                                   "detail":"首次本人登录请从自己电脑的已授权 SSH 转发入口打开隔离浏览器。请在 LibTV 官网填写手机号或团队邮箱。另一台电脑需要在那台电脑建立转发，团队使用平时仍在当前内网入口。"}
                 elif project and project[2] in {"save", "rewrite", "restore"}:
                     result = workbench.revise(user, project[1], body, project[2])
+                elif project and project[2] in {"edit", "archive", "unarchive"}:
+                    result = workbench.manage_project(user, project[1], project[2], body)
                 elif project and project[2] in {"source", "source-preview", "source-apply"}:
                     result = workbench.source(user, project[1], body, project[2])
                 elif project and project[2] == "happywan":

@@ -300,6 +300,83 @@ def accept_vidu_studio(store):
     print("PASS Vidu Studio ordered bindings, offline preview, source preservation, Q4 confirmation and asset permissions")
 
 
+def accept_ai_and_projects(origin, store, alice, bob, video, calls):
+    def call(path, data=None, status=200, *, owner=alice):
+        response = requests.request("GET" if data is None else "POST", origin + auth.API + path, json=data,
+                                    cookies={auth.LAN_SESSION:owner}, headers={"Origin":origin, "X-Workbench-Context":auth.digest(owner)})
+        assert response.status_code == status, (path, response.status_code, response.text)
+        return response.json()
+
+    def draft(topic):
+        project = call("/projects", {"title":"纠错隔离项目", "source":"保留原稿"})
+        path = "/projects/" + project["id"]
+        return project, path, {"input_mode":"topic", "topic":topic, "base":1, "source_hash":project["source_hash"],
+                               "confirm":True, "output_tokens":4096}
+
+    consent = {"confirm":True, "max_calls":2, "output_tokens":1024}
+    project, path, body = draft("浏览器配对占位")
+    call(path + "/happywan", body | {"ai_repair":consent | {"confirm":False}}, 400)
+    before = calls.count("repair")
+    failed = call(path + "/happywan", body, 422)["happywan_review"]
+    assert calls.count("repair") == before
+    attempts = call(path + "/happywan-failures")
+    assert attempts[0]["replay"]["topic"] == body["topic"]
+    call(path + "/happywan-failures", status=404, owner=bob)
+    request = attempts[0]["replay"] | {"review_token":failed["token"], "ai_repair":consent}
+    preview = call(path + "/happywan", request)["happywan_review"]
+    assert preview["preview"] and preview["ai"]["used"] == 1
+    assert [row["text"] for row in preview["ai"]["changes"][0]["before"]] == ["C", "D"]
+    assert call(path)["head"] == 1
+    call(path + "/happywan", request, 409)
+    assert calls.count("repair") == before + 1
+    result = call(path + "/happywan", attempts[0]["replay"] | {"review_token":preview["token"]})
+    assert result["head"] == 2 and result["source"] == "保留原稿"
+    prompt = result["versions"][0]["happywan"]["parts"][0]["text"]
+    assert "「A」" in prompt and "「B」" in prompt and "「C」" in prompt and "「D」" in prompt
+    revision = call(path + "/happywan", body | {"base":2, "segment":1, "instruction":"修订配对占位",
+                                               "ai_repair":consent})["happywan_review"]
+    assert revision["preview"] and revision["ai"]["used"] == 1 and call(path)["head"] == 2
+
+    for topic, expected in (("越界纠错占位", 2), ("纠错断开占位", 1)):
+        _, candidate_path, params = draft(topic)
+        before = calls.count("repair")
+        review = call(candidate_path + "/happywan", params | {"ai_repair":consent}, 422)["happywan_review"]
+        assert review["ai"]["used"] == expected and review["ai"]["available"] == 0 and review["rows"]
+        assert calls.count("repair") == before + expected and call(candidate_path)["head"] == 1
+        renewed = params | {"recover_only":True, "review_token":review["token"], "ai_repair":consent}
+        call(candidate_path + "/happywan", renewed, 422)
+        assert calls.count("repair") == before + expected
+
+    attached = call(path + "/assets", {"asset":video, "add":True})
+    edit = {"title":"改名后的隔离项目", "brief":"更新简述", "updated":attached["updated"]}
+    call(path + "/edit", edit, 404, owner=bob)
+    edited = call(path + "/edit", edit)
+    assert edited["title"] == edit["title"] and edited["brief"] == edit["brief"]
+    assert edited["source"] == attached["source"] and edited["versions"] == attached["versions"]
+    call(path + "/edit", edit, 409)
+    job = uid()
+    with store.db() as conn:
+        conn.execute("INSERT INTO jobs VALUES (?, 'feishu-lan','alice', ?, '{}', ?, ?, 1)",
+                     (job, project["id"], uid(), pack([{"state":"running"}])))
+    archive = {"updated":edited["updated"], "confirm":True}
+    call(path + "/archive", archive, 409)
+    with store.db() as conn:
+        conn.execute("UPDATE jobs SET items=? WHERE id=?", (pack([{"state":"failed"}]), job))
+    call(path + "/archive", archive | {"confirm":False}, 400)
+    call(path + "/archive", archive, 404, owner=bob)
+    call(path + "/archive", archive)
+    call(path, status=404)
+    call("/jobs/" + job, status=404)
+    assert project["id"] in [item["id"] for item in call("/projects?deleted=1")]
+    assert project["id"] not in [item["id"] for item in call("/projects")]
+    assert not call("/projects?deleted=1", owner=bob)
+    call(path + "/unarchive", {"confirm":True}, 404, owner=bob)
+    restored = call(path + "/unarchive", {"confirm":True})
+    assert restored["assets"] == [video] and restored["versions"] == edited["versions"]
+    call("/assets/" + video)
+    print("PASS project CRUD, trash, active-job guard, and owner-only two-call AI correction with preview and deduplication")
+
+
 def accept_browser(origin, video, evidence):
     from playwright.sync_api import expect, sync_playwright
 
@@ -354,8 +431,9 @@ def accept_browser(origin, video, evidence):
             recovery.screenshot(path=evidence / "04-recoverable-response.png")
         recovery.get_by_role("button", name="关闭").click()
         page.locator("#happywan-consent").uncheck()
+        page.locator("#happywan-failed-list").click()
         with page.expect_request(lambda request: request.url.endswith("/happywan")) as request:
-            page.locator("#happywan-recover").click()
+            page.locator("#happywan-saved-drafts").get_by_role("button", name="打开草稿（不计费）").click()
         assert request.value.post_data_json["recover_only"] is True
         expect(recovery).to_be_visible()
         recovery.locator("fieldset").nth(1).get_by_label("台词语种").fill("英语")
@@ -368,7 +446,43 @@ def accept_browser(origin, video, evidence):
         recovery.get_by_role("button", name="确认并另存新版本（不计费）").click()
         expect(recovery).to_be_hidden()
         expect(page.locator("#revision-label")).to_have_text("版本 4")
+        page.locator("#happywan-topic").fill("浏览器配对占位")
+        page.locator("#happywan-consent").check()
+        page.locator("#happywan-ai").check()
+        page.locator("#happywan-submit").click()
+        expect(recovery.locator("#happywan-failure-title")).to_have_text("核对恢复来源与内容")
+        recovery.get_by_text("AI 纠错前后对照", exact=True).click()
+        expect(recovery.get_by_text("改前（西语）：C")).to_be_visible()
+        expect(recovery.get_by_text("改后（英语）：C")).to_be_visible()
+        expect(page.locator("#revision-label")).to_have_text("版本 4")
+        if evidence:
+            recovery.screenshot(path=evidence / "05-ai-review.png")
+        recovery.get_by_role("button", name="确认并另存新版本（不计费）").click()
+        expect(page.locator("#revision-label")).to_have_text("版本 5")
         page.set_viewport_size({"width": 390, "height": 844})
+        page.locator("#project-toggle").click()
+        page.locator("#project-search").fill("不存在")
+        expect(page.locator("#projects")).to_have_text("没有匹配的项目")
+        page.locator("#project-search").fill("浏览器验收")
+        expect(page.locator("#projects button")).to_have_count(1)
+        page.locator("#edit-project").click()
+        page.locator("#edit-project-title").fill("手机项目改名")
+        page.locator("#edit-project-brief").fill("保留脚本与素材")
+        page.locator("#edit-project-form").get_by_role("button", name="保存资料").click()
+        expect(page.locator("#project-title")).to_have_text("手机项目改名")
+        page.locator("#project-search").fill("手机项目改名")
+        page.locator("#delete-project").click()
+        expect(page.locator("#delete-project-name")).to_contain_text("手机项目改名")
+        if evidence:
+            page.locator("#delete-project-dialog").screenshot(path=evidence / "06-mobile-project-delete.png")
+        page.locator("#delete-project-form").get_by_role("button", name="确认移到已删除").click()
+        expect(page.locator("#projects button")).to_have_count(0)
+        page.locator("#project-trash").click()
+        page.locator("#project-trash-list").locator("div").filter(has_text="手机项目改名").get_by_role("button", name="恢复").click()
+        expect(page.locator("#projects button")).to_have_text("手机项目改名")
+        page.locator("#project-trash-dialog [data-close]").click()
+        page.locator("#projects button").get_by_text("手机项目改名").click()
+        expect(page.locator("#revision-label")).to_have_text("版本 5")
         assert page.evaluate("document.documentElement.scrollWidth <= innerWidth")
         if evidence:
             page.screenshot(path=evidence / "03-reference-mobile.png", full_page=True)
@@ -391,16 +505,33 @@ def main():
         return {name: "证据结构占位" for name in happywan.EXTRACT_FIELDS}
 
     def mock_text(**kwargs):
-        calls.append("text")
         prompt = kwargs["prompt"]
+        if prompt.startswith("只纠正给出的同一轮"):
+            calls.append("repair")
+            context = json.loads(prompt.split("\n", 1)[1])
+            assert set(context) == {"conflict", "pair"} and len(context["pair"]) == 2
+            assert "保留原稿" not in prompt and kwargs["max_tokens"] == 1024
+            pair = context["pair"]
+            if pair[0]["text"] == "timeout cue":
+                raise requests.Timeout()
+            fixes = [{"segment":item["segment"], "line":item["line"], "text":item["text"], "language":language}
+                     for item, language in zip(pair, ("英语", "西语"))]
+            if pair[0]["text"] == "out of scope":
+                fixes[0]["line"] = 1
+            return {"choices":[{"message":{"content":pack({"fixes":fixes})}}]}
+        calls.append("text")
         assert "仅称 NeuroBuddie" in prompt and "米黄色机器" in prompt and "NeuroBuddie N1" not in prompt
         if "超时占位" in prompt:
             raise requests.Timeout()
         parts = [duplex()]
         if "缺失占位" in prompt:
             parts = []
-        elif "浏览器配对占位" in prompt:
+        elif any(label in prompt for label in ("浏览器配对占位", "修订配对占位", "越界纠错占位", "纠错断开占位")):
             parts = [language_conflict()]
+            if "越界纠错占位" in prompt:
+                parts[0]["timeline"][2]["voice"]["text"] = "out of scope"
+            if "纠错断开占位" in prompt:
+                parts[0]["timeline"][2]["voice"]["text"] = "timeout cue"
         elif "只改占位描述" in prompt:
             revised = part(ending="接点占位", cut="transition")
             revised["goal"] = "已经修订的占位。"
@@ -439,6 +570,7 @@ def main():
                 runner.start()
                 try:
                     accept_api(origin, store, alice, bob, video, blocked, calls)
+                    accept_ai_and_projects(origin, store, alice, bob, video, calls)
                     accept_browser(origin, video, evidence)
                 finally:
                     server.shutdown()

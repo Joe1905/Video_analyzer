@@ -73,6 +73,12 @@ main { max-width: 1760px; margin: 0 auto; }
 #project-toggle { display: none; }
 .project-list { display: grid; gap: 4px; }
 .project-list > p { padding: 8px 5px; }
+.project-panel { display: grid; gap: 6px; }
+.project-panel input { width: 100%; min-width: 0; }
+.project-commands { display: flex; gap: 5px; flex-wrap: wrap; }
+#project-trash-list > div { display: flex; justify-content: space-between; align-items: center; gap: 8px; }
+#project-trash-list span { overflow-wrap: anywhere; }
+#happywan-ai-changes p { overflow-wrap: anywhere; }
 .project-button { justify-content: start; text-align: left; width: 100%; background: transparent; border-color: transparent; }
 .project-button span { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .project-button[aria-current="true"] { background: #fffdf7; border-color: #e1d4c6; color: #7e3728; font-weight: 690; }
@@ -249,7 +255,7 @@ dialog .notice { margin: 7px 0; }
   .sidebar-head { padding: 0; }
   #project-toggle { display: inline-flex; }
   #project-toggle[aria-expanded="true"] .icon { transform: rotate(180deg); }
-  .sidebar:not(.is-open) .project-list { display: none; }
+  .sidebar:not(.is-open) .project-panel { display: none; }
   .sidebar.is-open .project-list { grid-template-columns: repeat(auto-fit, minmax(128px, 1fr)); padding-top: 6px; }
   .platform-at-a-glance { grid-template-columns: repeat(3,minmax(0,1fr)); margin-top: 4px; padding-top: 3px; }
   .platform-at-a-glance button { flex-wrap: wrap; gap: 1px 4px; min-height: 27px; padding: 2px 4px; }

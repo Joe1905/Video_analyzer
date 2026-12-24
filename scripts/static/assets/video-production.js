@@ -216,11 +216,15 @@
     ++selection;
     requests.abort();
     $("workspace").hidden = true;
+    $("project-search").value = "";
+    $("project-trash-list").replaceChildren();
+    $("edit-project-form").reset();
+    manageTarget = undefined;
     $("identity").textContent = "";
     for (const id of ["projects", "shots", "shot-edit", "asset-list", "asset-folders", "asset-location", "asset-actions-name",
       "asset-actions-content", "scope", "reference-list", "jobs", "comparison",
       "project-title", "brief", "rules", "plan-summary", "plan-prompts", "happywan-results", "happywan-refs",
-      "happywan-video", "libtv-authorization-note", "libtv-team"]) $(id).replaceChildren();
+      "happywan-video", "happywan-saved-drafts", "libtv-authorization-note", "libtv-team"]) $(id).replaceChildren();
     document.querySelectorAll("dialog[open]").forEach(dialog => dialog.close());
     $("happywan-form").reset();
     $("happywan-revision-form").reset();
@@ -274,10 +278,13 @@
     location.reload();
   });
   function drawProjects() {
-    $("projects").replaceChildren(...app.projects.map(item => {
+    const search = $("project-search").value.trim().toLocaleLowerCase();
+    const matches = app.projects.filter(item => item.title.toLocaleLowerCase().includes(search));
+    $("projects").replaceChildren(...matches.map(item => {
       const action = button("", async () => {
         if (!canLeave()) return;
         await loadProject(item.id);
+        if (project?.id !== item.id) return;
         setProjectList(false);
         showView("story", true);
       });
@@ -288,7 +295,10 @@
       return action;
     }));
     if (!app.projects.length) $("projects").append(node("p", "暂无项目", "muted"));
+    else if (!matches.length) $("projects").append(node("p", "没有匹配的项目", "muted"));
+    $("edit-project").hidden = $("delete-project").hidden = !project;
   }
+  $("project-search").oninput = drawProjects;
   function setProjectList(open) {
     $("project-toggle").closest(".sidebar").classList.toggle("is-open", open);
     $("project-toggle").setAttribute("aria-expanded", String(open));
@@ -306,6 +316,87 @@
       drawJobs();
     } finally { if (operation === selection) loading = false; }
   }
+  async function refreshProjects(workspace) {
+    const items = await api("/projects");
+    if (app !== workspace) return;
+    workspace.projects = items;
+    drawProjects();
+  }
+  function clearProject() {
+    ++selection;
+    project = plan = undefined;
+    shots = jobs = [];
+    activeShot = stageChoice = "";
+    dirty = loading = false;
+    $("editor").hidden = $("render-layout").hidden = true;
+    $("story-empty").hidden = $("render-empty").hidden = false;
+    $("project-title").textContent = "";
+    $("jobs").replaceChildren();
+    invalidateStudio();
+    clearStage();
+    drawProjects();
+  }
+  let manageTarget;
+  function openManagement(dialog) {
+    if (!project || !canLeave()) return;
+    manageTarget = {workspace:app, id:project.id, updated:project.updated};
+    if (dialog === "edit-project-dialog") {
+      $("edit-project-title").value = project.title;
+      $("edit-project-brief").value = project.brief;
+    } else {
+      $("delete-project-name").textContent = "将删除「" + project.title + "」。";
+    }
+    openDialog(dialog);
+  }
+  $("edit-project").onclick = () => openManagement("edit-project-dialog");
+  $("delete-project").onclick = () => openManagement("delete-project-dialog");
+  onForm("edit-project-form", async () => {
+    const target = manageTarget;
+    if (!target || target.workspace !== app || target.id !== project?.id) return;
+    const detail = await api("/projects/" + target.id + "/edit", {updated:target.updated,
+      title:$("edit-project-title").value, brief:$("edit-project-brief").value});
+    if (target.workspace !== app) return;
+    if (project?.id === target.id) showProject(detail);
+    $("edit-project-dialog").close();
+    await refreshProjects(target.workspace);
+    message("项目资料已保存");
+  });
+  onForm("delete-project-form", async () => {
+    const target = manageTarget;
+    if (!target || target.workspace !== app || target.id !== project?.id) return;
+    await api("/projects/" + target.id + "/archive", {updated:target.updated, confirm:true});
+    if (target.workspace !== app) return;
+    $("delete-project-dialog").close();
+    const activeDeleted = project?.id === target.id;
+    target.workspace.projects = target.workspace.projects.filter(item => item.id !== target.id);
+    if (activeDeleted) clearProject();
+    await refreshProjects(target.workspace);
+    if (app !== target.workspace) return;
+    if (activeDeleted && !project && target.workspace.projects.length) await loadProject(target.workspace.projects[0].id);
+    message("已移到「已删除」");
+  });
+  async function drawProjectTrash(workspace) {
+    const deleted = await api("/projects?deleted=1");
+    if (app !== workspace) return;
+    $("project-trash-list").replaceChildren(...deleted.map(item => {
+      const row = node("div");
+      row.append(node("span", item.title), button("恢复", async () => {
+        await api("/projects/" + item.id + "/unarchive", {confirm:true});
+        if (app !== workspace) return;
+        await refreshProjects(workspace);
+        if (app === workspace && !project) await loadProject(item.id);
+        await drawProjectTrash(workspace);
+        message("项目已恢复");
+      }));
+      return row;
+    }));
+    if (!deleted.length) $("project-trash-list").append(node("p", "暂无已删除项目", "muted"));
+  }
+  $("project-trash").onclick = () => run(async () => {
+    const workspace = app;
+    await drawProjectTrash(workspace);
+    if (app === workspace) openDialog("project-trash-dialog");
+  }, $("project-trash"));
   function showProject(detail) {
     if (project?.id !== detail.id || project?.head !== detail.head || project?.source_hash !== detail.source_hash) invalidateStudio();
     if (project?.id !== detail.id) {
@@ -623,7 +714,11 @@
       segment_durations:lengths ? lengths.split(/[、,，\s]+/).map(Number) : [],
       camera:$("happywan-camera").value.trim() || "写实手机拍摄", sound_mode:$("happywan-sound").value,
       confirmed:$("happywan-settings").value, output_tokens:Number($("happywan-budget").value),
-      confirm:$("happywan-consent").checked, confirm_vision:$("happywan-vision").checked};
+      confirm:$("happywan-consent").checked, confirm_vision:$("happywan-vision").checked,
+      ai_repair:$("happywan-ai").checked ? aiRepairConsent(2) : undefined};
+  }
+  function aiRepairConsent(maxCalls) {
+    return {confirm:true, max_calls:maxCalls, output_tokens:1024};
   }
   let happywanRetry;
   function showHappywanReview(review, messageText, pending) {
@@ -637,7 +732,26 @@
         source.use_source === false ? "未复用原稿" : "", `${source.output_tokens} 输出 token 上限`].filter(Boolean).join(" · ")),
       node("p", source.created ? "原请求时间：" + timeLabel(source.created) : "旧版请求未记录提交时间"),
       node("p", source.topic ? "原请求选题：" + source.topic : "原请求未填写独立选题"));
-    $("happywan-failure-note").textContent = messageText || "请核对内容是否属于这个项目。确认后将另存为新版本。";
+    $("happywan-failure-note").textContent = [
+      messageText || "请核对内容是否属于这个项目。确认后将另存为新版本。",
+      review.ai_note,
+      review.ai?.uncertain ? "有一次 AI 请求结果待核对，已停止自动重试。" : "",
+    ].filter(Boolean).join(" ");
+    $("happywan-ai-changes").replaceChildren(...(review.ai?.changes || []).map(change => {
+      const block = node("details");
+      block.append(node("summary", "AI 纠错前后对照"));
+      for (const after of change.after) {
+        const before = change.before.find(item => item.segment === after.segment && item.line === after.line);
+        block.append(node("p", `第 ${after.segment} 段第 ${after.line} 行`),
+          node("p", `改前（${before.language}）：${before.text}`),
+          node("p", `改后（${after.language}）：${after.text}`));
+      }
+      return block;
+    }));
+    const aiLeft = review.ai?.available || 0;
+    $("happywan-ai-options").hidden = !app.text_live || !review.ai_eligible || !aiLeft;
+    $("happywan-ai-consent").checked = false;
+    $("happywan-ai-apply").textContent = "运行 AI 局部纠错（最多额外 " + aiLeft + " 次）";
     $("happywan-recovery-preview").replaceChildren(...(review.preview || []).map(part => node("p", `${part.seconds} 秒 · ${part.goal}`)));
     const rows = (review.rows || []).map(row => {
       const group = node("fieldset");
@@ -685,25 +799,54 @@
   }
   async function afterHappywan() {
     $("happywan-consent").checked = $("happywan-vision").checked = false;
+    $("happywan-ai").checked = false;
     await refreshAssets();
     message("提示词已保存为新版本");
   }
   onForm("happywan-form", () => submitHappywan(happywanInput(), afterHappywan));
   $("happywan-recover").onclick = () => run(() => {
-    $("happywan-consent").checked = $("happywan-vision").checked = false;
+    $("happywan-consent").checked = $("happywan-vision").checked = $("happywan-ai").checked = false;
     return submitHappywan({...happywanInput(), recover_only:true}, afterHappywan);
   }, $("happywan-recover"));
+  $("happywan-failed-list").onclick = () => run(async () => {
+    if (!project || dirty) throw new Error("请先保存正在编辑的脚本");
+    const key = project.id, workspace = app;
+    const saved = await api("/projects/" + key + "/happywan-failures");
+    if (project?.id !== key || app !== workspace) return;
+    $("happywan-saved-drafts").replaceChildren(...saved.map(item => {
+      const entry = node("div");
+      entry.append(node("p", [item.created ? timeLabel(item.created) : "旧版请求", item.topic,
+        item.segment ? "第 " + item.segment + " 段修订" : "", item.id].filter(Boolean).join(" · ")));
+      if (item.replay) entry.append(button("打开草稿（不计费）", async () => {
+        if (project?.id !== key || app !== workspace) return;
+        $("happywan-failed-list-dialog").close();
+        await submitHappywan(item.replay, item.segment ? afterRevision : afterHappywan);
+      }));
+      else entry.append(node("small", "旧请求未保留表单参数，请用原请求参数点击「恢复并预览」。"));
+      return entry;
+    }));
+    if (!saved.length) $("happywan-saved-drafts").append(node("p", "当前脚本版本没有失败草稿。", "muted"));
+    openDialog("happywan-failed-list-dialog");
+  }, $("happywan-failed-list"));
   onForm("happywan-failure-form", async () => {
     const pending = happywanRetry;
     if (!pending || pending.workspace !== app || pending.key !== project?.id || pending.body.base !== project.head) return;
     const fixes = pending.rows.map(({row, fields}) => Object.fromEntries([
       ["segment", row.segment], ["line", row.line], ...Object.entries(fields).map(([key, field]) => [key, field.value.trim()]),
     ]));
-    await submitHappywan({...pending.body, recover_only:true, review_token:pending.review.token,
+    await submitHappywan({...pending.body, recover_only:true, ai_repair:undefined, review_token:pending.review.token,
       voice_fixes:pending.review.preview ? undefined : fixes}, pending.done);
   });
+  $("happywan-ai-apply").onclick = () => run(async () => {
+    const pending = happywanRetry;
+    if (!pending || pending.workspace !== app || pending.key !== project?.id || pending.body.base !== project.head) return;
+    if (!$("happywan-ai-consent").checked) throw new Error("请先确认额外请求的计费和输出上限");
+    $("happywan-ai-consent").checked = false;
+    await submitHappywan({...pending.body, recover_only:true, voice_fixes:undefined,
+      ai_repair:aiRepairConsent(pending.review.ai.available), review_token:pending.review.token}, pending.done);
+  }, $("happywan-ai-apply"));
   $("happywan-failure-dialog").addEventListener("close", () => {
-    for (const id of ["happywan-failure-source", "happywan-failure-note", "happywan-recovery-preview", "happywan-recovery-rows"]) {
+    for (const id of ["happywan-failure-source", "happywan-failure-note", "happywan-recovery-preview", "happywan-recovery-rows", "happywan-ai-changes"]) {
       $(id).replaceChildren();
     }
     happywanRetry = null;
@@ -711,7 +854,8 @@
   function revisionInput() {
     return {source_hash:project.source_hash, segment:happywanTarget,
       instruction:$("happywan-revision-note").value, output_tokens:Number($("happywan-revision-budget").value),
-      confirm:$("happywan-revision-consent").checked};
+      confirm:$("happywan-revision-consent").checked,
+      ai_repair:$("happywan-revision-ai").checked ? aiRepairConsent(2) : undefined};
   }
   function afterRevision() {
     $("happywan-revision-dialog").close();
@@ -719,7 +863,7 @@
   }
   onForm("happywan-revision-form", () => submitHappywan(revisionInput(), afterRevision));
   $("happywan-revision-recover").onclick = () => run(() => {
-    $("happywan-revision-consent").checked = false;
+    $("happywan-revision-consent").checked = $("happywan-revision-ai").checked = false;
     return submitHappywan({...revisionInput(), recover_only:true}, afterRevision);
   }, $("happywan-revision-recover"));
   async function refreshAssets() {
