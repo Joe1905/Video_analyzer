@@ -8,8 +8,11 @@
     not_logged_in:"未登录", unconnected:"未连接", scope_limited:"权限受限", unavailable:"服务不可用", mock:"模拟账号"};
   let app, project, shots = [], assets = [], jobs = [], plan, shotId, dirty = false, loading = false;
   let selection = 0, polling = false, switching = false;
+  let assetFolder = "", uploadBatch;
   let requests = new AbortController();
   const selectionKey = "video-production.selection-change";
+  const newId = () => Array.from(crypto.getRandomValues(new Uint8Array(16)),
+    value => value.toString(16).padStart(2, "0")).join("");
 
   function node(tag, text, className) {
     const element = document.createElement(tag);
@@ -110,10 +113,10 @@
     $("identity").textContent = app.name;
     $("switch-person").hidden = !app.selection;
     $("logout").hidden = false;
-    $("basic-label").hidden = !app.manage;
     $("live-state").textContent = app.live ? "真实生成可用，需账号授权" : "当前仅模拟生成";
     $("rewrite-mode").textContent = app.text_live ? "调用文本服务，仅更新选中镜头。" : "本地模式会把重制要求写入该镜头提示词，不调用文本模型。";
-    options($("asset-visibility"), Object.entries(app.visibility), "private");
+    options($("asset-visibility"), Object.entries(app.visibility));
+    chooseAssetFolder(app.default_asset_product);
     options($("platform"), Object.entries(app.platforms).map(([key, value]) => [key, value.label]));
     options($("ratio"), app.ratios, "9:16");
     platformChanged();
@@ -138,9 +141,13 @@
     requests.abort();
     $("workspace").hidden = true;
     $("identity").textContent = "";
-    for (const id of ["projects", "shots", "asset-list", "scope", "reference-list", "jobs", "comparison",
+    for (const id of ["projects", "shots", "asset-list", "asset-folders", "asset-location", "asset-actions-name",
+      "asset-actions-content", "scope", "reference-list", "jobs", "comparison",
       "project-title", "source", "brief", "rules", "plan-summary", "plan-prompts"]) $(id).replaceChildren();
     document.querySelectorAll("dialog[open]").forEach(dialog => dialog.close());
+    $("asset-upload").reset();
+    uploadBatch = undefined;
+    drawUploadBatch();
     app = project = plan = undefined;
     shots = assets = jobs = [];
   }
@@ -264,60 +271,126 @@
     if (project?.id === id) showProject(detail);
   }
   async function refreshAssets() {
-    assets = await api("/assets");
+    const workspace = app;
+    const next = await api("/assets");
+    if (switching || app !== workspace) return;
+    assets = next;
+    drawAssets();
+  }
+  function assetFolders() {
+    return [...Object.entries(app.asset_products), ["", "个人素材"]];
+  }
+  function folderName(id) {
+    return app.asset_products[id] || "个人素材";
+  }
+  function chooseAssetFolder(folder) {
+    assetFolder = folder;
+    $("asset-folders").replaceChildren(...assetFolders().map(([id, label]) => {
+      const control = button(id ? label : "个人素材", () => chooseAssetFolder(id));
+      control.setAttribute("aria-pressed", String(id === assetFolder));
+      return control;
+    }));
+    $("asset-location").textContent = folder ? "产品素材 / " + folderName(folder) : "个人素材 / 未归属产品";
+    $("asset-upload-submit").textContent = "上传到" + (folder ? " " : "") + folderName(folder);
+    $("basic-label").hidden = !app.manage || !folder;
+    $("asset-basic").checked = false;
+    $("asset-visibility").value = folder ? "shared" : "private";
     drawAssets();
   }
   function drawAssets() {
-    $("asset-list").replaceChildren(...assets.map(asset => {
+    const visible = assets.filter(asset => (asset.product_id || "") === assetFolder);
+    $("asset-list").replaceChildren(...visible.map(asset => {
       const row = node("article", undefined, "asset");
-      const title = node("div", undefined, "asset-title");
-      title.append(node("strong", asset.name), node("span", app.visibility[asset.visibility], "status-pill"));
-      if (asset.basic) title.append(node("span", "N1 基础素材", "status-pill"));
-      const actions = node("div", undefined, "actions");
+      row.dataset.asset = asset.id;
       const uri = base + "/assets/" + asset.id;
-      actions.append(button("预览", () => preview(asset.name, asset.kind, uri + "/preview", asset.use ? uri + "/download" : "")));
-      if (asset.use) {
-        const link = node("a", "下载", "button");
-        link.href = uri + "/download";
-        actions.append(link);
-        if (project) {
-          const linked = project.assets.includes(asset.id);
-          actions.append(button(linked ? "从项目移除" : "引用到当前项目", async () => {
-            const id = project.id;
-            const detail = await api("/projects/" + id + "/assets", {asset:asset.id, add:!linked});
-            if (id === project?.id) { project.assets = detail.assets; drawAssets(); }
-          }));
-        }
+      const thumbnail = button("", () => preview(asset.name, asset.kind, uri + "/preview", asset.use ? uri + "/download" : ""));
+      thumbnail.className = "asset-thumbnail";
+      thumbnail.setAttribute("aria-label", "预览 " + asset.name);
+      const placeholder = node("span", "加载中", "asset-placeholder");
+      const image = node("img");
+      image.alt = "";
+      image.loading = "lazy";
+      image.decoding = "async";
+      image.style.opacity = "0";
+      image.onload = () => { image.dataset.loaded = "true"; image.style.opacity = ""; };
+      image.onerror = () => { image.hidden = true; placeholder.textContent = "缩略图暂不可用"; };
+      image.src = uri + "/thumbnail";
+      thumbnail.append(placeholder, image);
+      if (asset.kind === "video") {
+        const play = node("span", "▶", "asset-play");
+        play.setAttribute("aria-hidden", "true");
+        thumbnail.append(play);
       }
-      if (asset.manage) {
-        const visibility = node("select");
-        visibility.setAttribute("aria-label", asset.name + " 共享范围");
-        options(visibility, Object.entries(app.visibility), asset.visibility);
-        visibility.onchange = () => run(async () => {
-          try { await api("/assets/" + asset.id + "/visibility", {visibility:visibility.value}); }
-          finally { await refreshAssets(); }
-        }, visibility);
-        const replace = node("input");
-        replace.type = "file";
-        replace.hidden = true;
-        replace.accept = asset.kind === "image" ? ".jpg,.jpeg,.png" : ".mp4";
-        replace.onchange = () => run(async () => {
-          const file = replace.files[0];
-          if (!file) return;
-          await api("/assets/" + asset.id + "/replace?" + new URLSearchParams({name:file.name}), file, true);
-          await refreshAssets();
-        });
-        actions.append(visibility, replace, button("替换原件", () => replace.click()), button("删除", async () => {
-          if (!window.confirm("删除素材「" + asset.name + "」？")) return;
-          await api("/assets/" + asset.id + "/delete", {});
-          await refreshAssets();
-        }));
-      }
-      row.append(title, actions);
+      const title = node("strong", asset.name, "asset-title");
+      title.title = asset.name;
+      const meta = node("div", undefined, "asset-meta");
+      meta.append(node("span", app.visibility[asset.visibility], "status-pill"));
+      if (asset.basic && assetFolder) meta.append(node("span", "N1 基础素材", "status-pill"));
+      if (asset.use || asset.manage) meta.append(button("更多操作", () => showAssetActions(asset)));
+      row.append(thumbnail, title, meta);
       return row;
     }));
-    if (!assets.length) $("asset-list").append(node("p", "暂无素材", "muted"));
+    if (!visible.length) $("asset-list").append(node("p", "此处暂无素材", "muted"));
     drawRefs();
+  }
+  function showAssetActions(asset) {
+    const content = $("asset-actions-content");
+    const controls = node("div", undefined, "actions");
+    const path = "/assets/" + asset.id;
+    const close = () => $("asset-actions-dialog").close();
+    $("asset-actions-name").textContent = asset.name;
+    content.replaceChildren(node("p", folderName(asset.product_id) + " · " + app.visibility[asset.visibility], "muted"));
+    if (asset.use) {
+      const link = node("a", "下载原件", "button");
+      link.href = base + path + "/download";
+      controls.append(link);
+      if (project) {
+        const linked = project.assets.includes(asset.id);
+        controls.append(button(linked ? "从项目移除" : "引用到当前项目", async () => {
+          const id = project.id;
+          const detail = await api("/projects/" + id + "/assets", {asset:asset.id, add:!linked});
+          if (id === project?.id) { project.assets = detail.assets; drawRefs(); }
+          close();
+        }));
+      }
+    }
+    if (asset.manage) {
+      const choice = (label, values, initial, action, field) => {
+        const wrap = node("label", label);
+        const select = node("select");
+        options(select, values, initial);
+        select.onchange = () => run(async () => {
+          try {
+            await api(path + "/" + action, {[field]:select.value});
+            close();
+            await refreshAssets();
+          } catch (error) { select.value = initial; throw error; }
+        }, select);
+        wrap.append(select);
+        return wrap;
+      };
+      content.append(choice("共享范围", Object.entries(app.visibility), asset.visibility, "visibility", "visibility"),
+        choice("素材归属", assetFolders(), asset.product_id || "", "product", "product_id"));
+      const replace = node("input");
+      replace.type = "file";
+      replace.hidden = true;
+      replace.accept = asset.kind === "image" ? ".jpg,.jpeg,.png" : ".mp4";
+      replace.onchange = () => run(async () => {
+        const file = replace.files[0];
+        if (!file) return;
+        await api(path + "/replace?" + new URLSearchParams({name:file.name}), file, true);
+        close();
+        await refreshAssets();
+      });
+      controls.append(replace, button("替换原件", () => replace.click()), button("删除", async () => {
+        if (!window.confirm("删除素材「" + asset.name + "」？")) return;
+        await api(path + "/delete", {});
+        close();
+        await refreshAssets();
+      }));
+    }
+    content.append(controls);
+    openDialog("asset-actions-dialog");
   }
   function platformChanged() {
     const key = $("platform").value;
@@ -387,6 +460,7 @@
   }
   function preview(title, kind, src, download) {
     $("media-title").textContent = title;
+    $("media-error").hidden = true;
     $("player").hidden = kind !== "video";
     $("image-preview").hidden = kind !== "image";
     $(kind === "video" ? "player" : "image-preview").src = src;
@@ -399,11 +473,14 @@
     $("player").removeAttribute("src");
     $("player").load();
     $("image-preview").removeAttribute("src");
+    $("download").removeAttribute("href");
+  };
+  for (const id of ["player", "image-preview"]) $(id).onerror = () => {
+    if ($("media-dialog").open && $(id).hasAttribute("src")) $("media-error").hidden = false;
   };
   document.querySelectorAll("[data-close]").forEach(control => { control.onclick = () => control.closest("dialog").close(); });
   $("platform").onchange = platformChanged;
   $("account").onchange = accountChanged;
-  $("asset-basic").onchange = () => { $("asset-visibility").value = $("asset-basic").checked ? "shared" : "private"; };
   $("reload-assets").onclick = () => run(refreshAssets, $("reload-assets"));
   $("new-project").onclick = () => { if (canLeave()) openDialog("create-dialog"); };
   $("save").onclick = () => run(async () => {
@@ -412,7 +489,7 @@
   }, $("save"));
   $("add-shot").onclick = () => {
     if (shots.length >= 20) return message("最多添加 20 个镜头", true);
-    const id = Array.from(crypto.getRandomValues(new Uint8Array(16)), value => value.toString(16).padStart(2, "0")).join("");
+    const id = newId();
     shots.push({id, timing:"", visual:"", dialogue:"", prompt:""});
     dirty = true;
     drawShots();
@@ -456,17 +533,73 @@
     await changeProject("rewrite", {shot:shotId, instruction:$("rewrite-note").value});
     $("rewrite-dialog").close();
   });
+  function drawUploadBatch() {
+    const batch = uploadBatch;
+    $("upload-batch").hidden = !batch;
+    $("asset-upload-submit").disabled = Boolean(batch?.active);
+    $("upload-retry").hidden = !batch || batch.active || !batch.items.some(item => item.state === "failed");
+    if (!batch) {
+      $("upload-items").replaceChildren();
+      $("upload-summary").textContent = "";
+      return;
+    }
+    const done = batch.items.filter(item => item.state === "done").length;
+    const failed = batch.items.filter(item => item.state === "failed").length;
+    $("upload-summary").textContent = batch.destination + " · " + app.visibility[batch.visibility] + " · 共 " +
+      batch.items.length + " 个 · 成功 " + done + " · 失败 " + failed;
+    const labels = {pending:"等待上传", uploading:"上传中", done:"已上传", failed:"上传失败"};
+    $("upload-items").replaceChildren(...batch.items.map(item => {
+      const row = node("li");
+      row.dataset.state = item.state;
+      const filename = node("span", item.name);
+      filename.title = item.name;
+      row.append(filename, node("span", labels[item.state] + (item.error ? " · " + item.error : "")));
+      return row;
+    }));
+  }
+  async function uploadFiles(batch, state) {
+    if (batch.active || switching || uploadBatch !== batch) return;
+    batch.active = true;
+    drawUploadBatch();
+    try {
+      for (const item of batch.items.filter(item => item.state === state)) {
+        if (switching || uploadBatch !== batch || app?.context !== batch.context) return;
+        item.state = "uploading";
+        item.error = "";
+        drawUploadBatch();
+        try {
+          const query = new URLSearchParams({name:item.name, product_id:batch.product, visibility:batch.visibility,
+            basic:batch.basic ? "1" : "0", upload_id:item.id});
+          await api("/assets?" + query, item.file, true);
+          item.state = "done";
+          item.file = undefined;
+        } catch (error) {
+          if (switching || uploadBatch !== batch || error.name === "AbortError") return;
+          item.state = "failed";
+          item.error = error instanceof TypeError ? "网络请求中断，可重试" : error.message;
+        }
+      }
+      if (!switching && uploadBatch === batch && app?.context === batch.context) await refreshAssets();
+    } finally {
+      batch.active = false;
+      if (!switching && uploadBatch === batch) drawUploadBatch();
+    }
+  }
   onForm("asset-upload", async () => {
-    const file = $("asset-file").files[0];
-    if (!file) return;
-    const query = new URLSearchParams({name:file.name, basic:$("asset-basic").checked ? "1" : "0",
-      visibility:$("asset-visibility").value});
-    await api("/assets?" + query, file, true);
-    $("asset-upload").reset();
-    $("asset-visibility").value = "private";
-    await refreshAssets();
-    message("素材已保存");
+    if (uploadBatch?.active) return;
+    const files = [...$("asset-file").files];
+    if (!files.length) return;
+    uploadBatch = {
+      context:app.context, product:assetFolder, destination:folderName(assetFolder),
+      visibility:$("asset-visibility").value, basic:!$("basic-label").hidden && $("asset-basic").checked,
+      items:files.map(file => ({id:newId(), file, name:file.name, state:"pending"})),
+    };
+    $("asset-file").value = "";
+    $("asset-basic").checked = false;
+    $("asset-visibility").value = assetFolder ? "shared" : "private";
+    await uploadFiles(uploadBatch, "pending");
   });
+  $("upload-retry").onclick = () => run(() => uploadFiles(uploadBatch, "failed"), $("upload-retry"));
   onForm("generation-form", async () => {
     if (dirty) throw new Error("请先保存脚本");
     plan = await api("/plans", {project:project.id, revision:project.head, account:$("account").value,

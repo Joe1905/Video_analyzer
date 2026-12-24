@@ -33,13 +33,19 @@
         <div class="actions"><button id="add-shot">添加镜头</button><button id="history-button">版本对照与恢复</button></div>
       </section>
       <section class="panel" id="assets">
-        <div class="section-heading"><div><h2>素材库</h2><p class="muted">我的素材与团队共享素材</p></div><button id="reload-assets">刷新</button></div>
+        <div class="section-heading"><h2>素材库</h2><button id="reload-assets">刷新</button></div>
+        <div id="asset-folders" class="asset-folders" role="group" aria-label="素材归属"></div>
+        <p id="asset-location" class="asset-location"></p>
         <form id="asset-upload" class="asset-form">
-          <label>上传素材<input id="asset-file" type="file" required accept=".jpg,.jpeg,.png,.mp4"></label>
+          <label>选择图片或视频<input id="asset-file" type="file" required multiple accept=".jpg,.jpeg,.png,.mp4"></label>
           <label>共享范围<select id="asset-visibility"></select></label>
           <label class="check" id="basic-label" hidden><input id="asset-basic" type="checkbox"> N1 基础素材</label>
-          <button class="primary" type="submit">上传到工作台</button>
+          <button class="primary" type="submit" id="asset-upload-submit">上传</button>
         </form>
+        <section id="upload-batch" class="upload-batch" aria-label="上传队列" hidden>
+          <div class="section-heading"><strong id="upload-summary" role="status"></strong><button type="button" id="upload-retry" hidden>仅重试失败文件</button></div>
+          <ul id="upload-items"></ul>
+        </section>
         <div id="asset-list" class="asset-list"></div>
       </section>
       <section class="panel" id="generation" hidden>
@@ -105,7 +111,13 @@
 <dialog id="media-dialog">
   <div class="section-heading"><h2 id="media-title">预览</h2><button data-close>关闭</button></div>
   <video id="player" controls playsinline preload="metadata" hidden></video><img id="image-preview" alt="" hidden>
+  <p id="media-error" class="notice" role="status" hidden>预览加载失败，请刷新素材库后重试。</p>
   <div class="actions"><a id="download" class="button" hidden>下载原件</a></div>
+</dialog>
+<dialog id="asset-actions-dialog">
+  <div class="section-heading"><h2>素材操作</h2><button data-close>关闭</button></div>
+  <p id="asset-actions-name"></p>
+  <div id="asset-actions-content"></div>
 </dialog>
 </body>
 </html>

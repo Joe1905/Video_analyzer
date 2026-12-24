@@ -40,6 +40,8 @@ DEFAULT_SHOTS = [
      "字幕：Conoce NeuroBuddie N1", "跟拍取餐与自然反应，收尾拍真实 N1 和片尾文字。"),
 ]
 VISIBILITY = {"private": "仅自己可见", "preview": "可查阅共享", "shared": "完全共享"}
+N1_PRODUCT = "neurobuddie-n1"
+ASSET_PRODUCTS = {N1_PRODUCT: "NeuroBuddie N1"}
 ASSET_TYPES = {"jpg": "image", "jpeg": "image", "png": "image", "mp4": "video"}
 MAX_UPLOAD = 50 * 1024 * 1024
 TABLES = """
@@ -52,8 +54,11 @@ CREATE INDEX IF NOT EXISTS project_owner ON projects(tenant, owner, updated);
 CREATE TABLE IF NOT EXISTS revisions(project TEXT, number INTEGER, script TEXT, reason TEXT, created REAL,
                                      PRIMARY KEY(project, number));
 CREATE TABLE IF NOT EXISTS assets(id TEXT PRIMARY KEY, tenant TEXT, owner TEXT, name TEXT, kind TEXT, blob TEXT,
-                                  visibility TEXT DEFAULT 'private', basic INTEGER DEFAULT 0, created REAL);
+                                  visibility TEXT DEFAULT 'private', basic INTEGER DEFAULT 0, created REAL,
+                                  product_id TEXT);
 CREATE INDEX IF NOT EXISTS asset_tenant ON assets(tenant, created);
+CREATE TABLE IF NOT EXISTS asset_uploads(tenant TEXT, owner TEXT, upload_id TEXT, asset TEXT,
+                                       PRIMARY KEY(tenant, owner, upload_id));
 CREATE TABLE IF NOT EXISTS project_assets(project TEXT, asset TEXT, created REAL, PRIMARY KEY(project, asset));
 CREATE TABLE IF NOT EXISTS plans(id TEXT PRIMARY KEY, tenant TEXT, owner TEXT, spec TEXT, expires REAL);
 CREATE TABLE IF NOT EXISTS jobs(id TEXT PRIMARY KEY, tenant TEXT, owner TEXT, project TEXT, spec TEXT,
@@ -86,6 +91,14 @@ def check_id(value):
     return value
 
 
+def asset_product(value):
+    if value is None or value == "":
+        return None
+    if not isinstance(value, str) or value not in ASSET_PRODUCTS:
+        raise WorkbenchError("找不到该产品归属")
+    return value
+
+
 def script_value(shots):
     if not isinstance(shots, list) or not 1 <= len(shots) <= 20:
         raise WorkbenchError("请保留 1–20 个镜头")
@@ -109,6 +122,7 @@ class Workbench:
         self.pool = pool
         self.initialize_lock = threading.Lock()
         self.asset_lock = threading.RLock()
+        self.thumbnail_lock = threading.Lock()
         self.worker_slots = threading.BoundedSemaphore(2)
         self.initialized = False
 
@@ -124,6 +138,10 @@ class Workbench:
                     init.executescript(TABLES)
                     if "verified" not in {row[1] for row in init.execute("PRAGMA table_info(sessions)")}:
                         init.execute("ALTER TABLE sessions ADD COLUMN verified INTEGER DEFAULT 0")
+                    init.execute("BEGIN IMMEDIATE")
+                    if "product_id" not in {row[1] for row in init.execute("PRAGMA table_info(assets)")}:
+                        init.execute("ALTER TABLE assets ADD COLUMN product_id TEXT")
+                        init.execute("UPDATE assets SET product_id=? WHERE basic=1", (N1_PRODUCT,))
                 (self.root / "workbench.sqlite").chmod(0o600)
                 self.initialized = True
         conn = sqlite3.connect(self.root / "workbench.sqlite", timeout=10)
@@ -294,6 +312,7 @@ class Workbench:
     def asset_view(self, row, user, config):
         owner = row["owner"] == user["subject"]
         return {"id": row["id"], "name": row["name"], "kind": row["kind"], "visibility": row["visibility"],
+                "product_id": row["product_id"],
                 "basic": bool(row["basic"]), "owned": owner, "manage": owner or self.can_manage(user, config),
                 "use": owner or row["visibility"] == "shared"}
 
@@ -304,6 +323,18 @@ class Workbench:
                 """SELECT * FROM assets WHERE tenant=? AND (owner=? OR visibility IN ('preview','shared'))
                    ORDER BY basic DESC, created DESC""", self.principal(user))]
 
+    def previous_upload(self, conn, user, upload_id, config):
+        if not upload_id:
+            return None
+        receipt = conn.execute("SELECT asset FROM asset_uploads WHERE tenant=? AND owner=? AND upload_id=?",
+                               (*self.principal(user), upload_id)).fetchone()
+        if not receipt:
+            return None
+        try:
+            return self.asset_view(self.asset(conn, user, receipt["asset"], "manage", config), user, config)
+        except WorkbenchError as exc:
+            raise WorkbenchError("这次上传已完成，已上传的素材后来被删除", 409) from exc
+
     def upload(self, user, handler, query, length, key=None):
         config = self.config()
         name = clean(query.get("name"), 200, "文件名")
@@ -313,13 +344,21 @@ class Workbench:
         basic = query.get("basic") == "1"
         if basic and not self.can_manage(user, config):
             raise WorkbenchError("仅素材管理员可以标记 N1 基础素材", 403)
-        visibility = query.get("visibility", "shared" if basic else "private")
+        product = asset_product(query.get("product_id")) or (N1_PRODUCT if basic else None)
+        visibility = query.get("visibility", "shared" if product else "private")
+        upload_id = query.get("upload_id") if key is None else None
+        if upload_id is not None and not platforms.valid_id(upload_id):
+            raise WorkbenchError("上传请求标识无效")
         if visibility not in VISIBILITY:
             raise WorkbenchError("共享选项无效")
         blob = uid()
         kind = ASSET_TYPES[ext]
         directory = self.root / "blobs"
         with self.db() as conn:
+            duplicate = self.previous_upload(conn, user, upload_id, config)
+            if duplicate:
+                handler.close_connection = True
+                return duplicate
             if key:
                 initial = self.asset(conn, user, key, "manage", config)
                 if initial["kind"] != kind:
@@ -361,14 +400,23 @@ class Workbench:
                 preview.chmod(0o644)
             with self.asset_lock, self.db() as conn:
                 conn.execute("BEGIN IMMEDIATE")
+                duplicate = self.previous_upload(conn, user, upload_id, config)
+                if duplicate:
+                    return duplicate
                 if key:
                     old = self.asset(conn, user, key, "manage", config)
                     conn.execute("UPDATE assets SET blob=?, name=? WHERE id=?", (blob, name, key))
                 else:
                     key = uid()
                     old = None
-                    conn.execute("INSERT INTO assets VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)",
-                                 (key, *self.principal(user), name, kind, blob, visibility, int(basic), time.time()))
+                    conn.execute("""INSERT INTO assets
+                                    (id, tenant, owner, name, kind, blob, visibility, basic, created, product_id)
+                                    VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)""",
+                                 (key, *self.principal(user), name, kind, blob, visibility, int(basic), time.time(),
+                                  product))
+                    if upload_id:
+                        conn.execute("INSERT INTO asset_uploads VALUES (?, ?, ?, ?)",
+                                     (*self.principal(user), upload_id, key))
                 value = self.asset_view(self.asset(conn, user, key, "manage", config), user, config)
             committed = True
             if old:
@@ -389,6 +437,42 @@ class Workbench:
     def remove_blob(self, row):
         for path in self.asset_paths(row["blob"], row["name"]):
             path.unlink(missing_ok=True)
+        if row["kind"] == "video":
+            self.poster_path(row["blob"]).unlink(missing_ok=True)
+
+    def poster_path(self, blob):
+        return self.root / "blobs" / f"{blob}.poster.jpg"
+
+    def prepare_poster(self, user, key):
+        config = self.config()
+        with self.db() as conn:
+            row = self.asset(conn, user, key, "view", config)
+        if row["kind"] != "video":
+            return
+        target = self.poster_path(row["blob"])
+        if target.is_file():
+            return
+        with self.thumbnail_lock:
+            if target.is_file():
+                return
+            _, preview = self.asset_paths(row["blob"], row["name"])
+            if not preview.is_file():
+                raise WorkbenchError("视频封面暂不可用", 404)
+            try:
+                with tempfile.TemporaryDirectory(dir=target.parent) as folder:
+                    frame = Path(folder) / "frame.jpg"
+                    subprocess.run(["ffmpeg", "-v", "error", "-nostdin", "-protocol_whitelist", "file",
+                                    "-i", str(preview), "-vf", "thumbnail=12,scale=480:480:force_original_aspect_ratio=decrease",
+                                    "-frames:v", "1", "-q:v", "4", "-threads", "1", str(frame)],
+                                   stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+                                   timeout=12, check=True)
+                    with self.asset_lock, self.db() as live:
+                        latest = self.asset(live, user, key, "view", self.config())
+                        if latest["blob"] != row["blob"]:
+                            raise WorkbenchError("素材已更新，请刷新", 404)
+                        frame.replace(target)
+            except (OSError, subprocess.SubprocessError) as exc:
+                raise WorkbenchError("视频封面暂不可用", 404) from exc
 
     def manage_asset(self, user, key, body, action):
         config = self.config()
@@ -397,6 +481,10 @@ class Workbench:
             row = self.asset(conn, user, key, "manage", config)
             if action == "delete":
                 conn.execute("DELETE FROM assets WHERE id=?", (key,))
+            elif action == "product":
+                if "product_id" not in body:
+                    raise WorkbenchError("请选择素材归属")
+                conn.execute("UPDATE assets SET product_id=? WHERE id=?", (asset_product(body["product_id"]), key))
             else:
                 visibility = body.get("visibility")
                 if visibility not in VISIBILITY:
@@ -409,9 +497,12 @@ class Workbench:
     def asset_media(self, user, key, action):
         config = self.config()
         with self.db() as conn:
-            row = self.asset(conn, user, key, "view" if action == "preview" else "original", config)
+            row = self.asset(conn, user, key, "view" if action in {"preview", "thumbnail"} else "original", config)
         original, preview = self.asset_paths(row["blob"], row["name"])
-        path = preview if action == "preview" and not self.asset_view(row, user, config)["use"] else original
+        if action == "thumbnail":
+            path = self.poster_path(row["blob"]) if row["kind"] == "video" else preview
+        else:
+            path = preview if action == "preview" and not self.asset_view(row, user, config)["use"] else original
         mime = {".png": "image/png", ".mp4": "video/mp4"}.get(path.suffix, "image/jpeg")
         return path, mime, row["name"]
 
@@ -452,6 +543,7 @@ class Workbench:
         accounts = self.accounts(user, config)
         return {"name": user["name"], "projects": self.projects(user), "platforms": platforms.CONTRACTS,
                 "ratios": platforms.RATIOS, "visibility": VISIBILITY, "manage": self.can_manage(user, config),
+                "asset_products": ASSET_PRODUCTS, "default_asset_product": N1_PRODUCT,
                 "live": bool(user["verified"]) and config.get("live") is True,
                 "text_live": bool(user["verified"]) and config.get("text_live") is True,
                 "context": user["context"], "selection": not user["verified"],
@@ -808,11 +900,13 @@ def handle(handler, parsed, workbench, serve_file, render, directory):
             auth.ensure_origin(handler, config.get("oauth"), lan=not user["verified"])
             if not user["verified"] and handler.headers.get("X-Workbench-Context") != user["context"]:
                 raise WorkbenchError("工作区已切换，请重新载入页面", 409)
-        asset = re.fullmatch(r"/assets/([a-f0-9]{32})(?:/(preview|original|download|replace|visibility|delete))?", path)
+        asset = re.fullmatch(r"/assets/([a-f0-9]{32})(?:/(thumbnail|preview|original|download|replace|visibility|product|delete))?", path)
         project = re.fullmatch(r"/projects/([a-f0-9]{32})(?:/(save|rewrite|restore|jobs|assets))?", path)
         job = re.fullmatch(r"/jobs/([a-f0-9]{32})(?:/(advance|media/([a-f0-9]{32})))?", path)
         if method in {"GET", "HEAD"}:
-            if asset and asset[2] in {"preview", "original", "download"}:
+            if asset and asset[2] in {"thumbnail", "preview", "original", "download"}:
+                if asset[2] == "thumbnail":
+                    workbench.prepare_poster(user, asset[1])
                 with workbench.asset_lock:
                     file, mime, name = workbench.asset_media(user, asset[1], asset[2])
                     serve_file(handler, file, mime, name, file.stat().st_size, download=asset[2] == "download",
@@ -859,7 +953,7 @@ def handle(handler, parsed, workbench, serve_file, render, directory):
                     result = workbench.revise(user, project[1], body, project[2])
                 elif project and project[2] == "assets":
                     result = workbench.project_asset(user, project[1], body)
-                elif asset and asset[2] in {"visibility", "delete"}:
+                elif asset and asset[2] in {"visibility", "product", "delete"}:
                     result = workbench.manage_asset(user, asset[1], body, asset[2])
                 elif path == "/account-status":
                     result = workbench.account_status(user, body.get("account"))

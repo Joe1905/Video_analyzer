@@ -3,22 +3,38 @@
 import io
 import json
 import os
+import sqlite3
 import uuid
 from pathlib import Path
 from tempfile import TemporaryDirectory
 from types import SimpleNamespace
 from unittest.mock import patch
+from urllib.parse import parse_qs, urlencode, urlsplit
 
 import requests
 from PIL import Image
 
 import production_auth as auth
 import production_platforms as platforms
-from production_workbench import Workbench
+from production_workbench import N1_PRODUCT, Workbench
 
 
 ORIGIN = "http://127.0.0.1:4003"
 FIXTURE = "/workspace/output/creation-smoke-20260910/test.mp4"
+
+
+def png_fixture():
+    image = io.BytesIO()
+    Image.new("RGB", (720, 500), color="#547482").save(image, "PNG")
+    return image.getvalue()
+
+
+def image_upload(name):
+    return {"name":name, "mimeType":"image/png", "buffer":png_fixture()}
+
+
+def video_upload(name):
+    return {"name":name, "mimeType":"video/mp4", "buffer":Path(FIXTURE).read_bytes()}
 
 
 def call(session, path, status=200, body=None, method=None, data=None, headers=None):
@@ -67,6 +83,25 @@ def accept_local_contracts(store):
     print("PASS secure OAuth settings, controlled text-rewrite response and host spend guard")
 
 
+def accept_asset_migration():
+    with TemporaryDirectory() as directory:
+        workspace = Workbench(Path(directory))
+        workspace.root.mkdir()
+        with sqlite3.connect(workspace.root / "workbench.sqlite") as conn:
+            conn.execute("""CREATE TABLE assets(id TEXT PRIMARY KEY, tenant TEXT, owner TEXT, name TEXT, kind TEXT,
+                         blob TEXT, visibility TEXT DEFAULT 'private', basic INTEGER DEFAULT 0, created REAL)""")
+            for index, basic, visibility in ((1, 1, "shared"), (2, 1, "private"), (3, 0, "shared")):
+                conn.execute("INSERT INTO assets VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)",
+                             (str(index), "fixture", "owner", "fixture.png", "image", "blob", visibility, basic, 0))
+        with workspace.db() as conn:
+            rows = conn.execute("SELECT product_id,visibility FROM assets ORDER BY id").fetchall()
+            assert [tuple(row) for row in rows] == [(N1_PRODUCT, "shared"), (N1_PRODUCT, "private"), (None, "shared")]
+            conn.execute("UPDATE assets SET product_id=NULL WHERE id='1'")
+        with Workbench(Path(directory)).db() as conn:
+            assert conn.execute("SELECT product_id FROM assets WHERE id='1'").fetchone()[0] is None
+    print("PASS legacy migration preserves visibility and leaves unverified assets unfiled")
+
+
 def project(session, title):
     return call(session, "/projects", body={"title": title, "brief": "只换开场字幕"}).json()
 
@@ -99,11 +134,13 @@ def accept_api(store, alice, bob, outsider):
     key = asset["id"]
     endpoint = "/assets/" + key
     assert asset["visibility"] == "private"
+    assert asset["product_id"] is None
     call(bob, endpoint, 404)
     call(bob, endpoint + "/preview", 404)
+    call(bob, endpoint + "/thumbnail", 404)
     call(bob, "/assets?name=bad.png&basic=1", 403, data=image, headers=headers)
     foundation = call(alice, "/assets?name=N1-test.png&basic=1", data=image, headers=headers).json()
-    assert foundation["basic"] and foundation["visibility"] == "shared"
+    assert foundation["basic"] and foundation["visibility"] == "shared" and foundation["product_id"] == N1_PRODUCT
     call(bob, "/assets/" + foundation["id"] + "/original")
     call(outsider, "/assets/" + foundation["id"], 404)
     assert not call(outsider, "/assets").json()
@@ -114,8 +151,33 @@ def accept_api(store, alice, bob, outsider):
     call(bob, endpoint + "/original", 404)
     call(bob, endpoint + "/download", 404)
     call(bob, endpoint + "/visibility", 404, body={"visibility": "shared"})
+    call(bob, endpoint + "/product", 404, body={"product_id": N1_PRODUCT})
     call(bob, endpoint + "/replace?name=spoof.png", 404, data=image, headers=headers)
     call(bob, endpoint + "/delete", 404, body={})
+    call(alice, endpoint + "/product", body={"product_id": N1_PRODUCT})
+    moved = call(bob, endpoint).json()
+    assert moved["product_id"] == N1_PRODUCT and moved["visibility"] == "preview"
+    thumb = call(bob, endpoint + "/thumbnail")
+    assert thumb.headers["Cache-Control"] == "private, no-store" and thumb.headers["Content-Type"] == "image/jpeg"
+    encoded = urlencode({"product_id": N1_PRODUCT, "name": "same-file.png", "upload_id": uuid.uuid4().hex})
+    first_upload = call(alice, "/assets?" + encoded, data=image, headers=headers).json()
+    replayed = call(alice, "/assets?" + encoded, data=image, headers=headers).json()
+    same_name = call(alice, "/assets?" + urlencode({"product_id": N1_PRODUCT, "name": "same-file.png"}),
+                     data=image, headers=headers).json()
+    assert first_upload["visibility"] == "shared" and first_upload["product_id"] == N1_PRODUCT
+    assert first_upload["id"] == replayed["id"] and same_name["id"] != first_upload["id"]
+    video = call(alice, "/assets?name=poster-test.mp4&product_id=" + N1_PRODUCT,
+                 data=Path(FIXTURE).read_bytes(), headers=headers).json()
+    video_path = "/assets/" + video["id"]
+    poster = call(bob, video_path + "/thumbnail")
+    assert poster.headers["Content-Type"] == "image/jpeg" and Image.open(io.BytesIO(poster.content)).height == 480
+    call(alice, video_path + "/visibility", body={"visibility":"preview"})
+    call(bob, video_path + "/thumbnail")
+    call(bob, video_path + "/preview", 206, headers={"Range":"bytes=0-31"})
+    call(bob, video_path + "/download", 404)
+    call(alice, video_path + "/visibility", body={"visibility":"private"})
+    call(bob, video_path + "/thumbnail", 404)
+    call(bob, video_path + "/preview", 404, headers={"Range":"bytes=0-31"})
 
     bob_route = "/projects/" + other["id"]
     job_plan = {"project": other["id"], "revision": other["head"], "account": "mock-jimeng",
@@ -128,15 +190,17 @@ def accept_api(store, alice, bob, outsider):
     call(bob, bob_route + "/assets", body={"asset": key, "add": True})
     ready = call(bob, "/plans", body=job_plan).json()
     call(alice, endpoint + "/visibility", body={"visibility": "private"})
+    call(bob, endpoint + "/thumbnail", 404)
     call(bob, endpoint + "/preview", 404, headers={"Range": "bytes=0-100"})
     call(bob, endpoint + "/download", 404)
     assert not call(bob, bob_route).json()["assets"]
     call(bob, "/jobs", 404, body={"plan": ready["id"], "confirm": True, "budget": 0})
     call(alice, endpoint + "/replace?name=replaced.png", data=image, headers=headers)
-    assert call(alice, endpoint).json()["name"] == "replaced.png"
+    replaced = call(alice, endpoint).json()
+    assert replaced["name"] == "replaced.png" and replaced["product_id"] == N1_PRODUCT and replaced["visibility"] == "private"
     call(alice, endpoint + "/delete", body={})
     call(alice, endpoint + "/preview", 404)
-    print("PASS private, preview, shared, N1 default, team, owner actions and revocation")
+    print("PASS asset folders, team scopes, thumbnail revocation, moves, upload replay and same-name protection")
 
     for platform, contract in platforms.CONTRACTS.items():
         assert call(alice, "/account-status", body={"account": "mock-" + platform}).json()["state"] == "mock"
@@ -200,32 +264,89 @@ def accept_browser(token, second_token, evidence=None):
             page.evaluate("window.scrollTo(0, 0)")
             page.screenshot(path=evidence / "01-workbench.png")
             page.locator("#shots article").first.screenshot(path=evidence / "02-storyboard.png")
-        image = io.BytesIO()
-        Image.new("RGB", (720, 500), color="#547482").save(image, "PNG")
-        page.locator("#asset-file").set_input_files({"name": "浏览器测试图.png", "mimeType": "image/png",
-                                                    "buffer": image.getvalue()})
-        page.locator("#asset-basic").check()
+        product_tab = page.locator("#asset-folders").get_by_role("button", name="NeuroBuddie N1")
+        private_tab = page.locator("#asset-folders").get_by_role("button", name="个人素材")
+        assert product_tab.get_attribute("aria-pressed") == "true"
         assert page.locator("#asset-visibility").input_value() == "shared"
-        page.get_by_role("button", name="上传到工作台").click()
-        asset = page.locator("#asset-list .asset").filter(has_text="浏览器测试图.png")
-        asset.get_by_text("N1 基础素材").wait_for()
+        name = "浏览器测试图-产品素材长文件名-画面与参考说明-网格截断测试.png"
+        retry_name = "浏览器待重试图.png"
+        video_name = "浏览器测试视频.mp4"
+        activity = []
+
+        def intermittent(route):
+            params = parse_qs(urlsplit(route.request.url).query)
+            activity.append(params)
+            if params.get("name") == [retry_name] and sum(p.get("name") == [retry_name] for p in activity) == 1:
+                route.fulfill(status=503, json={"error":"模拟网络暂时失联"})
+            else:
+                route.continue_()
+
+        page.route("**/api/video-production/assets?*", intermittent)
+        page.locator("#asset-file").set_input_files([image_upload(name), video_upload(video_name), image_upload(retry_name)])
+        page.locator("#asset-upload-submit").click()
+        page.locator("#upload-retry").wait_for()
+        assert "共 3 个 · 成功 2 · 失败 1" in page.locator("#upload-summary").inner_text()
+        assert "模拟网络暂时失联" in page.locator("#upload-items").inner_text()
+        asset = page.locator("#asset-list .asset").filter(has_text=name)
+        video_card = page.locator("#asset-list .asset").filter(has_text=video_name)
+        asset.locator("img[data-loaded=true]").wait_for()
+        video_card.locator("img[data-loaded=true]").wait_for()
+        assert asset.locator(".asset-title").get_attribute("title") == name
+        assert asset.locator(".asset-title").evaluate("el => el.scrollWidth > el.clientWidth")
+        assert video_card.locator(".asset-play").is_visible()
+        if evidence:
+            page.locator("#assets").screenshot(path=evidence / "03-assets-batch.png")
+        private_tab.click()
+        assert page.locator("#asset-visibility").input_value() == "private"
+        page.locator("#upload-retry").click()
+        page.locator("#upload-summary").get_by_text("成功 3 · 失败 0", exact=False).wait_for()
+        assert len(activity) == 4 and activity[2] == activity[3]
+        assert all(p["product_id"] == [N1_PRODUCT] and p["visibility"] == ["shared"] for p in activity)
+        assert not asset.count() and not video_card.count()
+        page.locator("#asset-file").set_input_files([image_upload("个人测试图.png"), video_upload("个人测试视频.mp4")])
+        page.locator("#asset-upload-submit").click()
+        page.locator("#upload-summary").get_by_text("成功 2 · 失败 0", exact=False).wait_for()
+        personal = page.locator("#asset-list .asset").filter(has_text="个人测试视频.mp4")
+        personal.get_by_text("仅自己可见", exact=True).wait_for()
+        page.unroute("**/api/video-production/assets?*", intermittent)
+        product_tab.click()
+        video_card.get_by_role("button", name="预览 " + video_name, exact=True).click()
+        page.wait_for_function("document.querySelector('#player').readyState >= 2")
+        page.locator("#player").evaluate("video => video.play()")
+        page.wait_for_function("document.querySelector('#player').currentTime > 0")
+        if evidence:
+            page.screenshot(path=evidence / "04-asset-video.png")
+        page.locator("#media-dialog [data-close]").click()
         shared_page.goto(ORIGIN + auth.PAGE, wait_until="networkidle")
-        peer_asset = shared_page.locator("#asset-list .asset").filter(has_text="浏览器测试图.png")
-        peer_asset.get_by_role("button", name="引用到当前项目").click()
-        peer_asset.get_by_role("button", name="从项目移除").wait_for()
-        asset.get_by_label("浏览器测试图.png 共享范围").select_option("preview")
+        peer_asset = shared_page.locator("#asset-list .asset").filter(has_text=name)
+        peer_asset.get_by_role("button", name="更多操作").click()
+        shared_page.locator("#asset-actions-dialog").get_by_role("button", name="引用到当前项目").click()
+        peer_asset.get_by_role("button", name="更多操作").click()
+        menu = shared_page.locator("#asset-actions-dialog")
+        menu.get_by_role("button", name="从项目移除").wait_for()
+        menu.locator("[data-close]").click()
+        asset.get_by_role("button", name="更多操作").click()
+        page.locator("#asset-actions-dialog").get_by_label("共享范围").select_option("preview")
         asset.locator(".status-pill").filter(has_text="可查阅共享").wait_for()
         shared_page.get_by_role("button", name="刷新", exact=True).click()
         peer_asset.get_by_text("可查阅共享", exact=True).wait_for()
-        assert not peer_asset.get_by_role("link", name="下载", exact=True).count()
-        assert not peer_asset.get_by_role("button", name="引用到当前项目", exact=True).count()
-        peer_asset.get_by_role("button", name="预览").click()
+        assert not peer_asset.get_by_role("button", name="更多操作", exact=True).count()
+        peer_asset.get_by_role("button", name="预览 " + name, exact=True).click()
         shared_page.wait_for_function("document.querySelector('#image-preview').naturalWidth === 480")
-        shared_page.locator("#media-dialog [data-close]").click()
+        assert shared_page.locator("#media-title").inner_text() == name
         if evidence:
-            shared_page.locator("#assets").screenshot(path=evidence / "03-assets.png")
+            shared_page.screenshot(path=evidence / "05-asset-image.png")
+        shared_page.locator("#media-dialog [data-close]").click()
+        asset_id = asset.get_attribute("data-asset")
+        cover_url = "**/api/video-production/assets/" + asset_id + "/thumbnail"
+        page.route(cover_url, lambda route: route.abort())
+        page.get_by_role("button", name="刷新", exact=True).click()
+        asset.get_by_text("缩略图暂不可用").wait_for()
+        page.unroute(cover_url)
+        page.get_by_role("button", name="刷新", exact=True).click()
+        asset.locator("img[data-loaded=true]").wait_for()
         teammate.close()
-        print("PASS browser asset upload, N1 default, reference, scope change and preview restriction")
+        print("PASS browser product and personal mixed batches, partial retry, fixed scope, grid, real poster and enlarged previews")
         for platform in platforms.CONTRACTS:
             page.locator("#platform").select_option(platform)
             page.get_by_role("button", name="检查账号授权").click()
@@ -249,7 +370,7 @@ def accept_browser(token, second_token, evidence=None):
             if evidence and platform == "vidu":
                 page.wait_for_function("document.querySelector('#player').currentTime >= 1")
                 page.locator("#player").evaluate("video => { video.pause(); }")
-                page.screenshot(path=evidence / "04-player.png")
+                page.screenshot(path=evidence / "07-job-player.png")
             with page.expect_download() as download:
                 page.locator("#download").click()
             assert download.value.suggested_filename.endswith(".mp4")
@@ -257,6 +378,9 @@ def accept_browser(token, second_token, evidence=None):
             print("PASS browser", platform, "visual confirmation, original recovery, actual playback and download")
         page.set_viewport_size({"width": 390, "height": 844})
         assert page.evaluate("document.documentElement.scrollWidth <= innerWidth")
+        assert page.locator("#asset-list").evaluate("grid => getComputedStyle(grid).gridTemplateColumns.split(' ').length") >= 2
+        if evidence:
+            page.locator("#assets").screenshot(path=evidence / "06-assets-mobile.png")
         assert not errors, errors
         browser.close()
         print("PASS mobile layout and browser JavaScript")
@@ -268,6 +392,7 @@ def accept_lan_directory(store):
     stamp = uuid.uuid4().hex[:12]
     title = "内网选人验收 " + stamp
     name = "内网素材验收-" + stamp + ".png"
+    stopped = [stamp + "-paused.png", stamp + "-queued.mp4"]
     actor_tenant = "feishu-lan"
     selected_tokens = set()
     with sync_playwright() as playwright:
@@ -298,11 +423,14 @@ def accept_lan_directory(store):
             page.locator("#project-title").get_by_text(title).wait_for()
             detail = next(item for item in page.request.get(ORIGIN + auth.API + "/bootstrap").json()["projects"]
                           if item["title"] == title)
-            image = io.BytesIO()
-            Image.new("RGB", (720, 500), color="#795f50").save(image, "PNG")
-            page.locator("#asset-file").set_input_files({"name": name, "mimeType": "image/png",
-                                                        "buffer": image.getvalue()})
-            page.get_by_role("button", name="上传到工作台").click()
+            folders = page.locator("#asset-folders")
+            product_tab = folders.get_by_role("button", name="NeuroBuddie N1")
+            private_tab = folders.get_by_role("button", name="个人素材")
+            assert product_tab.get_attribute("aria-pressed") == "true"
+            private_tab.click()
+            assert page.locator("#asset-visibility").input_value() == "private"
+            page.locator("#asset-file").set_input_files(image_upload(name))
+            page.locator("#asset-upload-submit").click()
             asset = page.locator("#asset-list .asset").filter(has_text=name)
             asset.locator(".status-pill").filter(has_text="仅自己可见").wait_for()
             asset_id = next(item["id"] for item in page.request.get(ORIGIN + auth.API + "/assets").json()
@@ -316,31 +444,64 @@ def accept_lan_directory(store):
 
             switch(second)
             assert not page.get_by_role("button", name=title, exact=True).count()
+            private_tab.click()
             assert not asset.count()
             assert page.request.get(ORIGIN + auth.API + "/projects/" + detail["id"]).status == 404
-            assert page.request.get(ORIGIN + auth.API + "/assets/" + asset_id + "/preview").status == 404
+            assert page.request.get(ORIGIN + auth.API + "/assets/" + asset_id + "/thumbnail").status == 404
             assert page.request.post(ORIGIN + auth.API + "/projects", data={"title": title}, headers={
                 "Origin": ORIGIN, "X-Workbench-Context": boot_a["context"]
             }).status == 409
 
             switch(first)
             page.get_by_role("button", name=title, exact=True).wait_for()
-            asset.get_by_label(name + " 共享范围").select_option("shared")
+            private_tab.click()
+            asset.get_by_role("button", name="更多操作").click()
+            menu = page.locator("#asset-actions-dialog")
+            menu.get_by_label("素材归属").select_option(N1_PRODUCT)
+            asset.wait_for(state="detached")
+            product_tab.click()
+            asset.locator(".status-pill").filter(has_text="仅自己可见").wait_for()
+            asset.get_by_role("button", name="更多操作").click()
+            menu.get_by_label("共享范围").select_option("shared")
             asset.locator(".status-pill").filter(has_text="完全共享").wait_for()
             switch(second)
             asset.locator(".status-pill").filter(has_text="完全共享").wait_for()
-            assert asset.get_by_role("link", name="下载", exact=True).is_visible()
-            assert not asset.get_by_role("button", name="删除", exact=True).count()
-            asset.get_by_role("button", name="预览", exact=True).click()
+            asset.get_by_role("button", name="更多操作").click()
+            assert menu.get_by_role("link", name="下载原件", exact=True).is_visible()
+            assert not menu.get_by_role("button", name="删除", exact=True).count()
+            menu.locator("[data-close]").click()
+            asset.get_by_role("button", name="预览 " + name, exact=True).click()
             page.wait_for_function("document.querySelector('#image-preview').naturalWidth === 720")
             page.locator("#media-dialog [data-close]").click()
-            print("PASS ordinary LAN browser actual directory selection, A/B switch, stale requests and asset scopes")
+            held = []
+
+            def hold_first(route):
+                if parse_qs(urlsplit(route.request.url).query).get("name", [""])[0] in stopped:
+                    held.append(route)
+                else:
+                    route.continue_()
+
+            page.route("**/api/video-production/assets?*", hold_first)
+            page.locator("#asset-file").set_input_files([image_upload(stopped[0]), video_upload(stopped[1])])
+            with page.expect_request(lambda request: stopped[0] in request.url):
+                page.locator("#asset-upload-submit").click()
+            page.locator("#upload-items li[data-state=uploading]").wait_for()
+            assert len(held) == 1
+            switch(first)
+            assert not page.locator("#upload-batch").is_visible()
+            assert len(held) == 1
+            assert all(item["name"] not in stopped for item in page.request.get(ORIGIN + auth.API + "/assets").json())
+            page.unroute("**/api/video-production/assets?*", hold_first)
+            print("PASS ordinary LAN browser A/B, asset moves, shared and private scopes, stale requests, and queued switch")
         finally:
             context.close()
             browser.close()
             with store.db() as conn:
-                assets = conn.execute("SELECT * FROM assets WHERE tenant=? AND name=?", (actor_tenant, name)).fetchall()
-                conn.execute("DELETE FROM assets WHERE tenant=? AND name=?", (actor_tenant, name))
+                asset_keys = (actor_tenant, name, *stopped)
+                assets = conn.execute("SELECT * FROM assets WHERE tenant=? AND name IN (?,?,?)", asset_keys).fetchall()
+                conn.executemany("DELETE FROM asset_uploads WHERE tenant=? AND asset=?",
+                                 [(actor_tenant, row["id"]) for row in assets])
+                conn.execute("DELETE FROM assets WHERE tenant=? AND name IN (?,?,?)", asset_keys)
                 for table, column in (("revisions", "project"), ("project_assets", "project")):
                     conn.execute(f"DELETE FROM {table} WHERE {column} IN (SELECT id FROM projects WHERE tenant=? AND title=?)",
                                  (actor_tenant, title))
@@ -374,6 +535,7 @@ def main():
     bob, second_token = owner_session(store, acceptance_tenant, "bob", "验收成员 B")
     outsider, _ = owner_session(store, other_tenant, "outside", "外部团队")
     try:
+        accept_asset_migration()
         accept_local_contracts(store)
         accept_api(store, alice, bob, outsider)
         accept_browser(token, second_token, evidence)
@@ -383,6 +545,7 @@ def main():
     finally:
         with store.db() as conn:
             rows = conn.execute("SELECT * FROM assets WHERE tenant=?", (acceptance_tenant,)).fetchall()
+            conn.execute("DELETE FROM asset_uploads WHERE tenant=?", (acceptance_tenant,))
             conn.execute("DELETE FROM assets WHERE tenant=?", (acceptance_tenant,))
             for table, column in (("revisions", "project"), ("project_assets", "project")):
                 conn.execute(f"DELETE FROM {table} WHERE {column} IN (SELECT id FROM projects WHERE tenant=?)",
