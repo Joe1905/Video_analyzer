@@ -46,7 +46,10 @@
     svg.append(path);
     return svg;
   }
-  document.querySelectorAll("[data-icon]").forEach(mark => mark.replaceWith(icon(mark.dataset.icon)));
+  document.querySelectorAll("[data-icon]").forEach(mark => {
+    if (mark.classList.contains("studio-mark")) mark.append(icon(mark.dataset.icon));
+    else mark.replaceWith(icon(mark.dataset.icon));
+  });
   function button(text, listener) {
     const element = node("button", text);
     element.type = "button";
@@ -781,7 +784,8 @@
     $("upload-detail").hidden = !batch.expanded;
     $("upload-retry").hidden = Boolean(activeBatch) || !failed;
     const matching = batches.filter(item => item.product === assetFolder);
-    options($("upload-history"), matching.map(item => [item.id, item.time + " · " + item.items.length + " 个文件"]), batch.id);
+    options($("upload-history"), matching.map((item, index) =>
+      [item.id, "批次 " + (matching.length - index) + " · " + item.time + " · " + item.items.length + " 个文件"]), batch.id);
     $("upload-history").hidden = matching.length < 2;
     $("upload-summary").textContent = batch.destination + " · " + app.visibility[batch.visibility] + " · 共 " +
       batch.items.length + " 个 · 成功 " + done + " · 失败 " + failed;

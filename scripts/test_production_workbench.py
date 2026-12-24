@@ -421,6 +421,11 @@ def accept_browser(token, second_token, evidence=None):
         assert page.evaluate("document.documentElement.scrollWidth <= innerWidth")
         assert page.locator("#asset-list").evaluate("grid => getComputedStyle(grid).gridTemplateColumns.split(' ').length") >= 2
         assert page.locator(".studio-bar").evaluate("bar => getComputedStyle(bar).position") == "static"
+        page.locator(".vp-nav summary").click()
+        nav_bottom = page.locator(".vp-nav .app-nav").bounding_box()
+        tabs_top = page.locator("#work-tabs").bounding_box()
+        assert nav_bottom["y"] + nav_bottom["height"] <= tabs_top["y"]
+        page.locator(".vp-nav summary").click()
         if evidence:
             page.locator("#assets").screenshot(path=evidence / "06-assets-mobile.png")
         assert not errors, errors
@@ -616,6 +621,8 @@ def capture_studio(store, media, evidence):
             page.wait_for_function("document.querySelector('#stage-player').seeking === false")
             page.screenshot(path=evidence / "studio-desktop-story.png")
             page.set_viewport_size({"width":390, "height":844})
+            page.locator("#stage-player").evaluate("async video => { await video.play(); video.pause(); }")
+            page.mouse.move(5, 145)
             page.screenshot(path=evidence / "studio-mobile-story.png")
             page.locator("#tab-library").click()
             assert page.evaluate("document.documentElement.scrollWidth <= innerWidth")
