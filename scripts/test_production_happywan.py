@@ -331,6 +331,7 @@ def accept_browser(origin, video, evidence):
         assert page.evaluate("navigator.clipboard.readText()").replace("\r\n", "\n") == prompt.inner_text()
         with page.expect_download() as saved:
             page.get_by_role("button", name="保存本段").click()
+        assert saved.value.suggested_filename == "NeuroBuddie-HappyWan-第1段.md"
         assert saved.value.path().read_text(encoding="utf-8") == prompt.inner_text()
         if evidence:
             page.screenshot(path=evidence / "02-prompt.png", full_page=True)
@@ -392,6 +393,7 @@ def main():
     def mock_text(**kwargs):
         calls.append("text")
         prompt = kwargs["prompt"]
+        assert "仅称 NeuroBuddie" in prompt and "米黄色机器" in prompt and "NeuroBuddie N1" not in prompt
         if "超时占位" in prompt:
             raise requests.Timeout()
         parts = [duplex()]

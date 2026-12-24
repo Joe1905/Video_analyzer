@@ -530,7 +530,7 @@
     const url = URL.createObjectURL(new Blob([text], {type:"text/markdown;charset=utf-8"}));
     const link = node("a");
     link.href = url;
-    link.download = "HappyWan-第" + index + "段.md";
+    link.download = app.product_name + "-HappyWan-第" + index + "段.md";
     link.click();
     setTimeout(() => URL.revokeObjectURL(url), 1000);
   }
@@ -783,7 +783,7 @@
       const visibility = node("span", app.visibility[asset.visibility], "status-pill");
       visibility.dataset.visibility = asset.visibility;
       meta.append(visibility);
-      if (asset.basic && assetFolder) meta.append(node("span", "N1 基础素材", "status-pill"));
+      if (asset.basic && assetFolder) meta.append(node("span", app.product_name + " 基础素材", "status-pill"));
       if (asset.use || asset.manage) {
         const menu = button("", () => showAssetActions(asset));
         menu.className = "icon-button";
@@ -1146,7 +1146,11 @@
   $("model").onchange = () => modelChanged();
   $("account").onchange = accountChanged;
   $("reload-assets").onclick = () => run(refreshAssets, $("reload-assets"));
-  const openCreate = () => { if (canLeave()) openDialog("create-dialog"); };
+  const openCreate = () => {
+    if (!canLeave()) return;
+    if (!$("title").value) $("title").value = app.default_project_title;
+    openDialog("create-dialog");
+  };
   $("new-project").onclick = openCreate;
   document.querySelectorAll("[data-new-project]").forEach(control => { control.onclick = openCreate; });
   $("save").onclick = () => run(async () => {
@@ -1446,7 +1450,7 @@
     if (!studioDraft) return;
     const link = document.createElement("a");
     link.href = URL.createObjectURL(new Blob([JSON.stringify(studioDraft.job, null, 2)], {type:"application/json"}));
-    link.download = "vidu-studio-job.json";
+    link.download = app.product_name + "-vidu-studio-job.json";
     link.click();
     setTimeout(() => URL.revokeObjectURL(link.href), 1000);
   };

@@ -1,4 +1,4 @@
-"""NeuroBuddie N1 projects, revisions, shared assets and budgeted platform jobs."""
+"""NeuroBuddie projects, revisions, shared assets and budgeted platform jobs."""
 
 import json
 import os
@@ -27,28 +27,38 @@ from production_account_status import PlatformStatus
 
 TEMPLATE_VERSION = "N1-v1.0-20261224"
 SOURCE_FILE = Path(__file__).parent / "production_n1.md"
+PRODUCT_NAME = "NeuroBuddie"
+DEFAULT_PROJECT_TITLE = f"{PRODUCT_NAME} 视频项目"
+# Exact fingerprints of the previous built-in source and shots. User edits do not match.
+LEGACY_TEMPLATE_SOURCE = "615c00bce21b22d587d13603fa2baf9d5cf07faff17a7c6aa32561d7e052c815"
+LEGACY_TEMPLATE_SHOTS = {
+    "167a0856f2631a4ee9967ad1cf5e881414192c06fc0f0584b56ba264bf092bef",
+    "1c11339c60b14737f3611b0ece7d759c50663d2e8db96ad8bfd2655b2d80d93e",
+    "b47cd31cedd95a8c20d807d232664863dcb864cb8985a1afa4265e2d41ee1e74",
+    "61fb5cb8f0a3bfed3946aecc0e950d9cfb691b732baae1fe1678273b64ece992",
+}
 RULES = (
-    "固定产品 NeuroBuddie N1。美国取餐柜台，面向美国西语用户，9:16，约 25–30 秒。",
+    f"固定产品 {PRODUCT_NAME}。美国取餐柜台，面向美国西语用户，9:16，约 25–30 秒。",
     "只演示已验证的英西双向翻译。初次通过 App 配对、配置联网 Wi-Fi。",
-    "双人主镜头保留两句人声、两次 N1 实机播报及实际等待。字幕按实录核对。",
+    f"双人主镜头保留两句人声、两次 {PRODUCT_NAME} 实机播报及实际等待。字幕按实录核对。",
     "机身与灯态对照实机。片尾使用已核实商品页。删去离线、免手机、零延迟和未核实宣传。",
 )
 FIELDS = ("timing", "visual", "dialogue", "prompt")
 DEFAULT_SHOTS = [
     ("0–3 秒", "美国餐厅取餐柜台。收据、两个取餐窗口和顾客的视线。",
      "字幕：¿Dónde recojo mi pedido?", "9:16 手持实拍，特写取餐收据和两个窗口，切到顾客的视线。"),
-    ("3–6 秒", "顾客把拍前已配对并联网的 NeuroBuddie N1 放在收据旁。给实机近景。",
+    ("3–6 秒", f"顾客把拍前已配对并联网的 {PRODUCT_NAME} 放在收据旁。给实机近景。",
      "字幕：Tras configurarlo en la app, traduce con Wi-Fi e internet.",
-     "近景跟拍手把 N1 放在柜台上。按真实参考保持机身、Logo、按键、灯态。"),
+     f"近景跟拍手把 {PRODUCT_NAME} 放在柜台上。按真实参考保持机身、Logo、按键、灯态。"),
     ("6–20 秒", "同一个双人镜头录完两次提问与回答及设备播报，保留现场等待。",
-     "顾客：¿En qué ventanilla recojo mi pedido?\nN1：英语播报，留实录\n店员：At window two, please.\nN1：西语播报，留实录",
+     f"顾客：¿En qué ventanilla recojo mi pedido?\n{PRODUCT_NAME}：英语播报，留实录\n店员：At window two, please.\n{PRODUCT_NAME}：西语播报，留实录",
      "固定双人中景，保留柜台环境声以及实际播报间隔。字幕按现场回放校对。"),
-    ("20–25 秒", "顾客走向二号窗口取餐，镜头切回 N1 实机。片尾挂已核实商品页。",
-     "字幕：Conoce NeuroBuddie N1", "跟拍取餐与自然反应，收尾拍真实 N1 和片尾文字。"),
+    ("20–25 秒", f"顾客走向二号窗口取餐，镜头切回 {PRODUCT_NAME} 实机。片尾挂已核实商品页。",
+     f"字幕：Conoce {PRODUCT_NAME}", f"跟拍取餐与自然反应，收尾拍真实 {PRODUCT_NAME} 和片尾文字。"),
 ]
 VISIBILITY = {"private": "仅自己可见", "preview": "可查阅共享", "shared": "完全共享"}
 N1_PRODUCT = "neurobuddie-n1"
-ASSET_PRODUCTS = {N1_PRODUCT: "NeuroBuddie N1"}
+ASSET_PRODUCTS = {N1_PRODUCT: PRODUCT_NAME}
 ASSET_TYPES = {"jpg": "image", "jpeg": "image", "png": "image", "mp4": "video"}
 MAX_UPLOAD = 50 * 1024 * 1024
 TABLES = """
@@ -139,9 +149,12 @@ def source_shots(source, salt):
 
 
 def template_shot(shot):
-    return any(shot["visual"] == defaults[1] and shot["dialogue"] == defaults[2] and
-               shot["timing"] == defaults[0] and shot["prompt"].split("\n重制简述：", 1)[0] == defaults[3]
-               for defaults in DEFAULT_SHOTS)
+    values = (shot["timing"], shot["visual"], shot["dialogue"], shot["prompt"].split("\n重制简述：", 1)[0])
+    return values in DEFAULT_SHOTS or auth.digest(pack(values)) in LEGACY_TEMPLATE_SHOTS
+
+
+def template_source(source):
+    return auth.digest(source) == LEGACY_TEMPLATE_SOURCE or source == SOURCE_FILE.read_text(encoding="utf-8")
 
 
 def asset_product(value):
@@ -283,7 +296,7 @@ class Workbench:
             version.pop("project")
         source_hash = auth.digest(project["source"])
         return {"id": key, "title": project["title"], "brief": project["brief"], "source": project["source"],
-                "source_hash": source_hash, "custom_source": bool(project["source"] and project["source"] != SOURCE_FILE.read_text(encoding="utf-8")),
+                "source_hash": source_hash, "custom_source": bool(project["source"] and not template_source(project["source"])),
                 "head": project["head"], "versions": versions, "rules": RULES, "assets": refs}
 
     @staticmethod
@@ -308,7 +321,7 @@ class Workbench:
         return self.project_details(user, key)
 
     def create(self, user, body):
-        title = clean(body.get("title"), 100, "项目名称")
+        title = clean(body.get("title", DEFAULT_PROJECT_TITLE), 100, "项目名称")
         brief = clean(body.get("brief", ""), 2000, "简述", False)
         source = clean(body.get("source", ""), 16000, "原稿", False)
         key = uid()
@@ -401,7 +414,7 @@ class Workbench:
                     raise WorkbenchError("请选择选题或参考视频")
                 topic = clean(body.get("topic", ""), 4000, "选题或制作要求", False)
                 use_source = body.get("use_source") is True
-                original = project["source"] if use_source and project["source"] != SOURCE_FILE.read_text(encoding="utf-8") else ""
+                original = project["source"] if use_source and not template_source(project["source"]) else ""
                 old_shots = ([{field: shot[field] for field in FIELDS} for shot in previous if not template_shot(shot)]
                              if use_source and isinstance(previous, list) else [])
                 if len(pack([original, old_shots]).encode()) > 72 * 1024:
@@ -754,7 +767,7 @@ class Workbench:
             raise WorkbenchError("支持 JPG、PNG 和 MP4，单个文件最大 50 MB", 413)
         basic = query.get("basic") == "1"
         if basic and not self.can_manage(user, config):
-            raise WorkbenchError("仅素材管理员可以标记 N1 基础素材", 403)
+            raise WorkbenchError(f"仅素材管理员可以标记 {PRODUCT_NAME} 基础素材", 403)
         product = asset_product(query.get("product_id")) or (N1_PRODUCT if basic else None)
         visibility = query.get("visibility", "shared" if product else "private")
         upload_id = query.get("upload_id") if key is None else None
@@ -1029,6 +1042,7 @@ class Workbench:
         return {"name": user["name"], "projects": self.projects(user), "platforms": platforms.CONTRACTS,
                 "ratios": platforms.RATIOS, "visibility": VISIBILITY, "manage": self.can_manage(user, config),
                 "asset_products": ASSET_PRODUCTS, "default_asset_product": N1_PRODUCT,
+                "product_name": PRODUCT_NAME, "default_project_title": DEFAULT_PROJECT_TITLE,
                 "live": config.get("live") is True and any(item["mode"] == "live" for item in accounts.values()),
                 "text_live": self.text_allowed(user, config),
                 "happywan_vision_live": self.text_allowed(user, config) and bool(os.getenv("VISION_API_KEY")),
@@ -1422,7 +1436,7 @@ class Workbench:
             path = self.root.parent / platforms.SOCKET_FILE.parent / "workbench-results" / item_id / "result.mp4"
         if not path or not platforms.result_file(path):
             raise WorkbenchError("成片文件暂不可用", 404)
-        return path, "video/mp4", ("模拟片段" if spec["mode"] == "mock" else "N1片段") + "-" + item_id[:8] + ".mp4"
+        return path, "video/mp4", ("模拟片段" if spec["mode"] == "mock" else f"{PRODUCT_NAME}片段") + "-" + item_id[:8] + ".mp4"
 
 
 def respond(handler, status, payload=None, *, location=None, cookies=(), html=False):

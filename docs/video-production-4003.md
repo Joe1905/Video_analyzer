@@ -23,7 +23,7 @@ docker-compose -p short-video-analyzer-dev -f docker-compose.yml -f docker-compo
 | 字段 | 用途 |
 | --- | --- |
 | `oauth` | 供需要本人身份核验的管理及真实平台授权使用。配置飞书自建应用的 `client_id`、`client_secret`、团队 `tenant` 和 `redirect_uri`，登记 HTTPS 回调 `/api/video-production/oauth/callback`。 |
-| `asset_managers` | 团队 `tenant_key` 到素材管理员 `open_id` 数组的映射。仅管理员可把素材标为 N1 基础素材。 |
+| `asset_managers` | 团队 `tenant_key` 到素材管理员 `open_id` 数组的映射。仅管理员可把素材标为 NeuroBuddie 基础素材。 |
 | `accounts` | 私有平台账号白名单。每个条目包含 `id`、`label`、`tenant`、`owners`（有权使用的飞书 `open_id` 数组）、`platform`、`profile` 和 `binding`（32 位小写十六进制）。更换平台授权时换掉对应的 `binding`。 |
 | `mock_fixture` | 容器内经管理员核实的非敏感 MP4 绝对路径。 |
 | `platform_status_pending` | 按平台登记尚未授权的只读观察编号，例如 `{"jimeng": [3]}`。待授权条目不计入真实已配置账号数，也不调用上游。 |
@@ -61,7 +61,7 @@ HappyWan 每段的「用于生成」会在生成面板选中该段。确认单�
 
 部署本人 OAuth 时使用 HTTPS 来保护 OAuth state 与会话 Cookie。飞书要求回调地址登记到应用白名单。 [飞书访问凭证文档](https://open.feishu.cn/document/server-docs/api-call-guide/calling-process/get-access-token)
 
-素材库默认打开 NeuroBuddie N1。图片和视频归属于产品，项目可以按权限引用它们。产品上传默认完全共享，个人素材入口默认仅自己可见。上传前可以选择三档权限，所有者或素材管理员可以调整已有素材的产品归属，共享范围随素材保留。带 N1 基础素材标记的旧记录自动归入 N1。其他旧记录保留原权限和个人素材归属。
+素材库默认打开 NeuroBuddie。图片和视频归属于产品，项目可以按权限引用它们。产品上传默认完全共享，个人素材入口默认仅自己可见。上传前可以选择三档权限，所有者或素材管理员可以调整已有素材的产品归属，共享范围随素材保留。旧基础素材记录继续显示在 NeuroBuddie 产品库，沿用原有产品标识与素材关联。用户原稿、文件名和历史版本保留原文。
 
 可以在同一批选择 JPG、PNG 和 MP4。队列使用开始时的工作区、归属和共享范围，成功项会独立保存。失败项可单独重试，文件名相同的素材分别保存。切换人员会清空本页旧队列和预览。
 

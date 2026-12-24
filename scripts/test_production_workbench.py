@@ -18,7 +18,7 @@ from PIL import Image
 
 import production_auth as auth
 import production_platforms as platforms
-from production_workbench import DEFAULT_SHOTS, FIELDS, N1_PRODUCT, Workbench, WorkbenchError, pack, uid
+from production_workbench import DEFAULT_SHOTS, FIELDS, N1_PRODUCT, Workbench, WorkbenchError, pack, template_shot, uid
 from production_account_status import PlatformStatus
 
 
@@ -483,6 +483,17 @@ def accept_asset_migration():
             conn.execute("UPDATE assets SET product_id=NULL WHERE id='1'")
         with Workbench(Path(directory)).db() as conn:
             assert conn.execute("SELECT product_id FROM assets WHERE id='1'").fetchone()[0] is None
+        legacy_shot = dict(zip(FIELDS, (
+            "20–25 秒", "顾客走向二号窗口取餐，镜头切回 N1 实机。片尾挂已核实商品页。",
+            "字幕：Conoce NeuroBuddie N1", "跟拍取餐与自然反应，收尾拍真实 N1 和片尾文字。",
+        )))
+        assert template_shot(legacy_shot)
+        assert not template_shot({**legacy_shot, "dialogue":"用户自由命名 N1"})
+        owner = {"tenant":"fixture", "subject":"owner", "verified":False}
+        default = workspace.create(owner, {})
+        assert default["title"] == "NeuroBuddie 视频项目" and not default["versions"][0]["shots"]
+        personal = workspace.create(owner, {"title":"个人命名 N1", "source":"用户原稿 NeuroBuddie N1"})
+        assert personal["title"] == "个人命名 N1" and personal["source"] == "用户原稿 NeuroBuddie N1"
     print("PASS legacy migration preserves visibility and leaves unverified assets unfiled")
 
 
@@ -637,6 +648,7 @@ def accept_browser(store, token, second_token, evidence=None):
         page.goto(ORIGIN + auth.PAGE, wait_until="networkidle")
         page.get_by_role("heading", name="视频制作工作台").wait_for()
         page.get_by_role("button", name="新建", exact=True).click()
+        assert page.locator("#title").input_value() == "NeuroBuddie 视频项目"
         page.locator("#title").fill("浏览器验收 · N1")
         page.locator("#new-brief").fill("仅更换开头")
         with page.expect_response(lambda response: response.url.endswith(auth.API + "/projects") and response.request.method == "POST") as created:
@@ -671,7 +683,7 @@ def accept_browser(store, token, second_token, evidence=None):
             page.locator("#story-view").screenshot(path=evidence / "02-storyboard.png")
         page.locator("#tab-story").focus()
         page.locator("#tab-story").press("ArrowLeft")
-        product_tab = page.locator("#asset-folders").get_by_role("button", name="NeuroBuddie N1")
+        product_tab = page.locator("#asset-folders").get_by_role("button", name="NeuroBuddie", exact=True)
         private_tab = page.locator("#asset-folders").get_by_role("button", name="个人素材")
         assert product_tab.get_attribute("aria-pressed") == "true"
         name = "浏览器测试图-产品素材长文件名-画面与参考说明-网格截断测试.png"
@@ -707,7 +719,8 @@ def accept_browser(store, token, second_token, evidence=None):
         assert page.locator("#upload-detail").is_visible()
         private_tab.click()
         assert not page.locator("#upload-batch").is_visible()
-        assert "NeuroBuddie N1" in page.locator("#upload-other").inner_text()
+        assert "NeuroBuddie" in page.locator("#upload-other").inner_text()
+        assert "NeuroBuddie N1" not in page.locator("#upload-other").inner_text()
         assert not asset.count() and not video_card.count()
         dropped = [image_upload("个人测试图.png"), video_upload("个人测试视频.mp4")]
         page.locator("#drop-assets").evaluate("""(target, files) => {
@@ -902,7 +915,7 @@ def accept_lan_directory(store):
                           if item["title"] == title)
             page.locator("#tab-library").click()
             folders = page.locator("#asset-folders")
-            product_tab = folders.get_by_role("button", name="NeuroBuddie N1")
+            product_tab = folders.get_by_role("button", name="NeuroBuddie", exact=True)
             private_tab = folders.get_by_role("button", name="个人素材")
             assert product_tab.get_attribute("aria-pressed") == "true"
             private_tab.click()

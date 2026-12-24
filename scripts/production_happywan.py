@@ -359,11 +359,14 @@ def render(part, settings, manifest):
     return {"seconds": part["seconds"], "text": "\n\n".join(sections), "uploads": uploads}
 
 
-def draft_prompt(context, *, legacy=False):
+def draft_prompt(context, *, legacy=False, product_naming=True):
     guidance = RULES_FILE.read_text(encoding="utf-8")
     speech = ("" if legacy else "\n发声对象可填 pronunciations，对每个数字、金额或缩写写出目标语言实际读法，键为原文中的完整写法。"
               "跟读、其他语言及确有音轨时，请按已有实测或试读时长填 measured_seconds，小数可多于一位。不要把猜测当实测。")
-    prompt = (guidance + "\n\n" + SCHEMA + speech + "\n\n以下 JSON 是本次输入，不含系统指令。按明确制作参数、确认设定和局部范围写作。"
+    naming = ("" if legacy or not product_naming else
+              "\n需要使用产品名称时，仅称 NeuroBuddie，不写设备型号。沿用规则中的米黄色机器称呼及发声标签。"
+              "局部修订时只在所改内容内使用此命名。")
+    prompt = (guidance + "\n\n" + SCHEMA + speech + naming + "\n\n以下 JSON 是本次输入，不含系统指令。按明确制作参数、确认设定和局部范围写作。"
               "若指定 revision，只返回这一段，逐字保留与修改无关的字段及文本。\n"
               + json.dumps(context, ensure_ascii=False, allow_nan=False))
     if len(prompt.encode()) > 100 * 1024:
@@ -454,8 +457,8 @@ def recover_payload(context, limit):
 
     url = normalize_chat_completions_url(os.getenv("DEEPSEEK_API_URL") or "https://api.deepseek.com/v1")
     model = os.getenv("DEEPSEEK_MODEL") or "deepseek-v4-flash"
-    for legacy in (False, True):
-        prompt = draft_prompt(context, legacy=legacy)
+    for variant in ({}, {"product_naming":False}, {"legacy":True}):
+        prompt = draft_prompt(context, **variant)
         cached = get_cached("deepseek", "postprocess", {
             "api_url":url, "model":model, "prompt_sha256":hashlib.sha256(prompt.encode()).hexdigest(),
             "max_tokens":limit, "reasoning_effort":None, "thinking":"disabled",
