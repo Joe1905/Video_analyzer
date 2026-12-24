@@ -42,6 +42,20 @@ def duplex():
     return value
 
 
+def language_conflict():
+    value = duplex()
+    value["timeline"][2:] = [
+        {"start":2, "end":3, "action":"回应占位。", "voice":
+         {"kind":"original", "speaker":"乙", "language":"西语", "listener":"甲", "text":"C", "translate":True}},
+        {"start":3, "end":4, "action":"等待占位。", "visible":["甲", "乙"], "voice":
+         {"kind":"device", "speaker":"米黄色机器", "language":"西语", "listener":"甲", "text":"D", "translate":False}},
+        {"start":4, "end":30, "action":"结果占位。"},
+    ]
+    # This pair has opposite languages individually, but contradicts the prior roles.
+    value["timeline"][3]["voice"]["language"] = "英语"
+    return value
+
+
 def validate_contract():
     value = duplex()
     settings = {"duration": None, "ratio": "9:16", "camera": "测试拍法", "sound_mode": "paired"}
@@ -153,7 +167,7 @@ def serve(store):
     return ThreadingHTTPServer(("127.0.0.1", 0), LocalHandler)
 
 
-def accept_api(origin, alice, bob, video, blocked, calls):
+def accept_api(origin, store, alice, bob, video, blocked, calls):
     def call(path, data=None, status=200, token=alice):
         url = origin + auth.API + path
         response = requests.request("GET" if data is None else "POST", url, json=data,
@@ -211,25 +225,44 @@ def accept_api(origin, alice, bob, video, blocked, calls):
     recovery = call("/projects", {"title":"恢复验收", "source":"原稿保持"})
     recovery_path = "/projects/" + recovery["id"] + "/happywan"
     original = {"base":1, "source_hash":recovery["source_hash"], "confirm":True, "output_tokens":4096,
-                "input_mode":"topic", "topic":"缺失占位", "sound_mode":"paired"}
+                "input_mode":"topic", "topic":"浏览器配对占位", "sound_mode":"paired", "use_source":True}
     failed = call(recovery_path, original, 422)
-    assert json.loads(failed["happywan_candidate"]) == {"parts":[]}
+    review = failed["happywan_review"]
+    assert [row["line"] for row in review["rows"]] == [2, 3]
+    assert review["source"]["source_included"] and review["source"]["topic"] == original["topic"]
     before = len(calls)
     recovery_only = original | {"recover_only":True, "confirm":False}
-    assert call(recovery_path, recovery_only, 422)["happywan_candidate"] == failed["happywan_candidate"]
+    assert call(recovery_path, recovery_only, 422)["happywan_review"]["token"] == review["token"]
     call(recovery_path, recovery_only, 404, bob)
-    recovered = call(recovery_path, recovery_only | {"candidate":json.dumps({"parts":[duplex()]}, ensure_ascii=False)})
+    call(recovery_path, recovery_only | {"topic":"另一选题"}, 409)
+    call(recovery_path, recovery_only | {"use_source":False}, 409)
+    call(recovery_path, recovery_only | {"output_tokens":8192}, 409)
+    call(recovery_path, recovery_only | {"candidate":"{}"}, 400)
+    fixes = [{"segment":1,"line":3,"language":"英语"}]
+    call(recovery_path, recovery_only | {"review_token":"wrong", "voice_fixes":fixes}, 409)
+    next_review = call(recovery_path, recovery_only | {"review_token":review["token"], "voice_fixes":fixes}, 422)["happywan_review"]
+    preview = call(recovery_path, recovery_only | {"review_token":next_review["token"],
+                   "voice_fixes":[{"segment":1,"line":4,"language":"西语"}]})["happywan_review"]
+    assert call(recovery_path.removesuffix("/happywan"))["head"] == 1
+    recovered = call(recovery_path, recovery_only | {"review_token":preview["token"]})
     assert len(calls) == before and recovered["head"] == 2 and recovered["source"] == "原稿保持"
     assert recovered["versions"][1]["shots"] == []
+    with store.db() as conn:
+        original_response = conn.execute("SELECT original FROM happywan_runs WHERE project=?", (recovery["id"],)).fetchone()[0]
+    assert json.loads(original_response)["parts"][0]["timeline"][2]["voice"]["language"] == "西语"
 
     legacy_recovery = call("/projects", {"title":"缓存恢复验收"})
     legacy_path = "/projects/" + legacy_recovery["id"] + "/happywan"
-    legacy_args = original | {"source_hash":legacy_recovery["source_hash"], "topic":"超时占位"}
+    legacy_args = original | {"source_hash":legacy_recovery["source_hash"], "topic":"超时占位", "use_source":False}
     call(legacy_path, legacy_args, 504)
     before = len(calls)
+    with store.db() as conn:
+        conn.execute("DELETE FROM happywan_runs WHERE project=?", (legacy_recovery["id"],))
     with patch("api_cache.get_cached", side_effect=[None, {"choices":[{"message":{"content":pack({"parts":[duplex()]})}}]}]) as cache:
-        result = call(legacy_path, legacy_args | {"recover_only":True, "confirm":False})
-    assert cache.call_count == 2 and result["head"] == 2 and len(calls) == before
+        recovered_review = call(legacy_path, legacy_args | {"recover_only":True, "confirm":False})["happywan_review"]
+    assert cache.call_count == 2 and len(calls) == before and recovered_review["preview"]
+    assert call(legacy_path, legacy_args | {"recover_only":True, "confirm":False,
+                 "review_token":recovered_review["token"]})["head"] == 2
     print("PASS reference API, authorized analysis cache reuse, local revision, 404/409/422/504 and legacy restore")
 
 
@@ -308,12 +341,13 @@ def accept_browser(origin, video, evidence):
         page.locator("#happywan-submit").click()
         expect(page.locator("#revision-label")).to_have_text("版本 3")
         page.locator("#happywan-mode").select_option("topic")
-        page.locator("#happywan-topic").fill("浏览器超出占位")
+        page.locator("#happywan-topic").fill("浏览器配对占位")
         page.locator("#happywan-consent").check()
         page.locator("#happywan-submit").click()
         recovery = page.locator("#happywan-failure-dialog")
         expect(recovery).to_be_visible()
-        expect(recovery.locator("#happywan-failure-note")).to_contain_text("需")
+        expect(recovery.locator("#happywan-failure-note")).to_contain_text("第 3 行")
+        expect(recovery.locator("#happywan-failure-source")).to_contain_text("浏览器配对占位")
         expect(page.locator("#revision-label")).to_have_text("版本 3")
         if evidence:
             recovery.screenshot(path=evidence / "04-recoverable-response.png")
@@ -323,8 +357,14 @@ def accept_browser(origin, video, evidence):
             page.locator("#happywan-recover").click()
         assert request.value.post_data_json["recover_only"] is True
         expect(recovery).to_be_visible()
-        recovery.locator("#happywan-failure-content").fill(pack({"parts":[duplex()]}))
-        recovery.get_by_role("button", name="重新校验并保存新版本（不计费）").click()
+        recovery.locator("fieldset").nth(1).get_by_label("台词语种").fill("英语")
+        recovery.get_by_role("button", name="重新校验台词（不计费）").click()
+        expect(recovery.locator("#happywan-failure-note")).to_contain_text("第 4 行")
+        recovery.locator("fieldset").nth(1).get_by_label("台词语种").fill("西语")
+        recovery.get_by_role("button", name="重新校验台词（不计费）").click()
+        expect(recovery.locator("#happywan-failure-title")).to_have_text("核对恢复来源与内容")
+        expect(page.locator("#revision-label")).to_have_text("版本 3")
+        recovery.get_by_role("button", name="确认并另存新版本（不计费）").click()
         expect(recovery).to_be_hidden()
         expect(page.locator("#revision-label")).to_have_text("版本 4")
         page.set_viewport_size({"width": 390, "height": 844})
@@ -357,8 +397,8 @@ def main():
         parts = [duplex()]
         if "缺失占位" in prompt:
             parts = []
-        elif "浏览器超出占位" in prompt:
-            parts[0]["timeline"][0]["voice"]["estimated_words"] = 120
+        elif "浏览器配对占位" in prompt:
+            parts = [language_conflict()]
         elif "只改占位描述" in prompt:
             revised = part(ending="接点占位", cut="transition")
             revised["goal"] = "已经修订的占位。"
@@ -396,7 +436,7 @@ def main():
                 runner = threading.Thread(target=server.serve_forever, daemon=True)
                 runner.start()
                 try:
-                    accept_api(origin, alice, bob, video, blocked, calls)
+                    accept_api(origin, store, alice, bob, video, blocked, calls)
                     accept_browser(origin, video, evidence)
                 finally:
                     server.shutdown()

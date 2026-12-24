@@ -92,7 +92,7 @@
                 <label class="check"><input type="checkbox" id="happywan-consent">确认一次文本模型请求与输出上限，费用按实际用量计</label>
                 <label class="check" id="happywan-vision-label" hidden><input type="checkbox" id="happywan-vision">允许对所选视频及转录调用视频理解，可产生费用（含服务可用性检查），分析输出上限 1600 token</label>
               </div>
-              <div class="actions"><button type="submit" id="happywan-submit" class="primary">构建并保存提示词</button><button type="button" id="happywan-recover">恢复上次响应（不计费）</button></div>
+              <div class="actions"><button type="submit" id="happywan-submit" class="primary">构建新提示词（可能计费）</button><button type="button" id="happywan-recover">恢复并预览（不计费）</button></div>
             </form>
           </section>
           <details id="legacy-editor" class="source" hidden><summary>旧版分镜</summary>
@@ -229,10 +229,12 @@
 </dialog>
 <dialog id="happywan-failure-dialog">
   <form id="happywan-failure-form">
-    <div class="section-heading"><h2>修订已保留的模型响应</h2><button type="button" data-close>关闭</button></div>
+    <div class="section-heading"><h2 id="happywan-failure-title">核对恢复来源</h2><button type="button" data-close>关闭</button></div>
+    <div id="happywan-failure-source"></div>
     <p id="happywan-failure-note" role="status"></p>
-    <label>响应内容（JSON）<textarea id="happywan-failure-content" rows="14" spellcheck="false" required></textarea></label>
-    <button type="submit" class="primary">重新校验并保存新版本（不计费）</button>
+    <div id="happywan-recovery-preview"></div>
+    <div id="happywan-recovery-rows"></div>
+    <button type="submit" id="happywan-recovery-action" class="primary" hidden>重新校验台词（不计费）</button>
   </form>
 </dialog>
 <dialog id="happywan-revision-dialog">

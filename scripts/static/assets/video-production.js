@@ -84,7 +84,7 @@
     if (!response.ok) {
       const error = new Error(value.error || "请求失败");
       error.status = response.status;
-      error.happywanCandidate = value.happywan_candidate;
+      error.happywanReview = value.happywan_review;
       throw error;
     }
     return value;
@@ -626,6 +626,43 @@
       confirm:$("happywan-consent").checked, confirm_vision:$("happywan-vision").checked};
   }
   let happywanRetry;
+  function showHappywanReview(review, messageText, pending) {
+    const source = review.source;
+    $("happywan-revision-dialog").close();
+    $("happywan-failure-title").textContent = review.preview ? "核对恢复来源与内容" : "核对并修正冲突台词";
+    $("happywan-failure-source").replaceChildren(
+      node("p", `项目「${source.project}」 · 基于版本 ${source.base} · 请求 ${source.id}`),
+      node("p", [source.response_source, source.mode === "topic" ? "按选题" : source.mode === "reference" ? "按参考视频" : "局部修订",
+        source.use_source ? source.source_included ? "已复用原稿或旧分镜" : "已勾选复用，无有效原稿或旧分镜" :
+        source.use_source === false ? "未复用原稿" : "", `${source.output_tokens} 输出 token 上限`].filter(Boolean).join(" · ")),
+      node("p", source.created ? "原请求时间：" + timeLabel(source.created) : "旧版请求未记录提交时间"),
+      node("p", source.topic ? "原请求选题：" + source.topic : "原请求未填写独立选题"));
+    $("happywan-failure-note").textContent = messageText || "请核对内容是否属于这个项目。确认后将另存为新版本。";
+    $("happywan-recovery-preview").replaceChildren(...(review.preview || []).map(part => node("p", `${part.seconds} 秒 · ${part.goal}`)));
+    const rows = (review.rows || []).map(row => {
+      const group = node("fieldset");
+      const kind = {original:"原声", device:"设备译音", offscreen:"画外音", repeat:"跟读"}[row.kind] || "台词";
+      group.append(node("legend", `第 ${row.segment} 段第 ${row.line} 行 · ${row.start}–${row.end} 秒 · ${kind}`));
+      const fields = {};
+      for (const [name, label] of Object.entries({language:"台词语种", speaker:"发声者", listener:"听者", text:"台词内容"})) {
+        const field = node(name === "text" ? "textarea" : "input");
+        const wrapper = node("label", label);
+        field.value = row[name] || "";
+        field.maxLength = name === "text" ? 800 : name === "language" ? 24 : 60;
+        field.required = name !== "listener";
+        if (name === "text") field.rows = 3;
+        wrapper.append(field);
+        group.append(wrapper);
+        fields[name] = field;
+      }
+      return {row, group, fields};
+    });
+    $("happywan-recovery-rows").replaceChildren(...rows.map(item => item.group));
+    $("happywan-recovery-action").hidden = !review.preview && !rows.length;
+    $("happywan-recovery-action").textContent = review.preview ? "确认并另存新版本（不计费）" : "重新校验台词（不计费）";
+    happywanRetry = {...pending, review, rows};
+    if (!$("happywan-failure-dialog").open) openDialog("happywan-failure-dialog");
+  }
   async function submitHappywan(input, done) {
     const workspace = app;
     const key = project.id;
@@ -633,18 +670,17 @@
     try {
       const detail = await api("/projects/" + key + "/happywan", body);
       if (app !== workspace || project?.id !== key) return;
+      if (detail.happywan_review) {
+        showHappywanReview(detail.happywan_review, "", {workspace, key, body, done});
+        return;
+      }
       $("happywan-failure-dialog").close();
-      $("happywan-failure-content").value = "";
       happywanRetry = null;
       showProject(detail);
       await done();
     } catch (error) {
-      if (typeof error.happywanCandidate !== "string" || app !== workspace || project?.id !== key) throw error;
-      $("happywan-revision-dialog").close();
-      $("happywan-failure-note").textContent = error.message;
-      $("happywan-failure-content").value = error.happywanCandidate;
-      happywanRetry = {workspace, key, body, done};
-      if (!$("happywan-failure-dialog").open) openDialog("happywan-failure-dialog");
+      if (!error.happywanReview || app !== workspace || project?.id !== key) throw error;
+      showHappywanReview(error.happywanReview, error.message, {workspace, key, body, done});
     }
   }
   async function afterHappywan() {
@@ -653,14 +689,23 @@
     message("提示词已保存为新版本");
   }
   onForm("happywan-form", () => submitHappywan(happywanInput(), afterHappywan));
-  $("happywan-recover").onclick = () => run(() => submitHappywan({...happywanInput(), recover_only:true}, afterHappywan), $("happywan-recover"));
+  $("happywan-recover").onclick = () => run(() => {
+    $("happywan-consent").checked = $("happywan-vision").checked = false;
+    return submitHappywan({...happywanInput(), recover_only:true}, afterHappywan);
+  }, $("happywan-recover"));
   onForm("happywan-failure-form", async () => {
     const pending = happywanRetry;
     if (!pending || pending.workspace !== app || pending.key !== project?.id || pending.body.base !== project.head) return;
-    await submitHappywan({...pending.body, recover_only:true, candidate:$("happywan-failure-content").value}, pending.done);
+    const fixes = pending.rows.map(({row, fields}) => Object.fromEntries([
+      ["segment", row.segment], ["line", row.line], ...Object.entries(fields).map(([key, field]) => [key, field.value.trim()]),
+    ]));
+    await submitHappywan({...pending.body, recover_only:true, review_token:pending.review.token,
+      voice_fixes:pending.review.preview ? undefined : fixes}, pending.done);
   });
   $("happywan-failure-dialog").addEventListener("close", () => {
-    $("happywan-failure-content").value = "";
+    for (const id of ["happywan-failure-source", "happywan-failure-note", "happywan-recovery-preview", "happywan-recovery-rows"]) {
+      $(id).replaceChildren();
+    }
     happywanRetry = null;
   });
   function revisionInput() {
@@ -673,7 +718,10 @@
     message("所选分段已修订并保存");
   }
   onForm("happywan-revision-form", () => submitHappywan(revisionInput(), afterRevision));
-  $("happywan-revision-recover").onclick = () => run(() => submitHappywan({...revisionInput(), recover_only:true}, afterRevision), $("happywan-revision-recover"));
+  $("happywan-revision-recover").onclick = () => run(() => {
+    $("happywan-revision-consent").checked = false;
+    return submitHappywan({...revisionInput(), recover_only:true}, afterRevision);
+  }, $("happywan-revision-recover"));
   async function refreshAssets() {
     const workspace = app;
     const next = await api("/assets");

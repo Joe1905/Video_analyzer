@@ -66,9 +66,9 @@ def seconds(value):
 
 
 def label_language(language):
-    if "西语" in language or "西班牙语" in language:
+    if "西语" in language or "西班牙语" in language or language.casefold() in {"es", "es-mx", "español", "spanish"}:
         return "西语"
-    if "英语" in language:
+    if "英语" in language or language.casefold() in {"en", "en-us", "en-gb", "english"}:
         return "英语"
     return language
 
@@ -168,11 +168,29 @@ def fit_timeline(timeline, duration, number, repair):
         cursor += length
 
 
+class VoiceConflict(WorkbenchError):
+    def __init__(self, message, part, lines):
+        super().__init__("HappyWan 提示词校验未通过：" + message, 422)
+        self.part = part
+        self.lines = lines
+
+
+def distinct_speech_language(text):
+    words = set(WORD.findall(text.casefold()))
+    spanish = {"usted", "ustedes", "dónde", "cómo", "cuánto", "necesito", "quiero", "tengo",
+               "puede", "puedes", "puedo", "gracias", "buenas", "porque", "estoy", "ahora"}
+    english = {"would", "could", "should", "please", "thank", "thanks", "where", "your",
+               "sorry", "need", "don't", "can't", "you're", "have", "here", "there"}
+    has_spanish = bool(set("¿¡") & set(text)) or len(words & spanish) >= 2
+    has_english = len(words & english) >= 2
+    return "西语" if has_spanish and not has_english else "英语" if has_english and not has_spanish else None
+
+
 def timeline_value(rows, duration, mode, people, number, repair):
     if not isinstance(rows, list) or not 1 <= len(rows) <= 75:
         invalid("连续时间轴缺失或过长")
-    timeline, pending, last, languages = [], None, 0, {}
-    for row in rows:
+    timeline, pending, last, languages, observed = [], None, 0, {}, {}
+    for line, row in enumerate(rows, 1):
         if not isinstance(row, dict):
             invalid("时间轴区间格式")
         start, end = ticks(row.get("start")), ticks(row.get("end"))
@@ -183,12 +201,20 @@ def timeline_value(rows, duration, mode, people, number, repair):
         if "「" in action or "」" in action:
             invalid("时间轴动作内有额外发声标签")
         voice = voice_value(row["voice"]) if row.get("voice") is not None else None
+        if voice and voice["language"] in RATE:
+            recognized = distinct_speech_language(voice["text"])
+            if recognized and recognized != voice["language"]:
+                raise VoiceConflict(f"第 {number} 段第 {line} 行（{seconds(start)}–{seconds(end)} 秒）"
+                                    f"标为{voice['language']}，但台词中有明确的{recognized}用语。请核对台词与语言。",
+                                    number, [line])
         if mode == "silent" and voice:
             invalid("静音段含对白")
         if pending:
             if (not voice or voice["kind"] != "device" or voice["listener"] != pending["listener"]
                     or voice["language"] == pending["language"]):
-                invalid("原话后须立即接正确听者的目标语译音")
+                raise VoiceConflict(f"第 {number} 段第 {line} 行（{seconds(start)}–{seconds(end)} 秒）"
+                                    "的译音与上一句原声不配对。请核对目标听者与原声、译音各自语种。",
+                                    number, [line - 1, line])
         elif voice and voice["kind"] == "device" and mode == "paired":
             invalid("双向译音须紧接一条真人原话")
         pending, visible = None, []
@@ -217,8 +243,14 @@ def timeline_value(rows, duration, mode, people, number, repair):
                     if not voice["listener"]:
                         invalid("待译原话须有目标听者")
                     pending = voice
-            if person and kind != "repeat" and languages.setdefault(person, language) != language:
-                invalid("真人发声语言和对其播报的语言不匹配")
+            if person and kind != "repeat":
+                prior, prior_line = observed.setdefault(person, (language, line))
+                if prior != language:
+                    raise VoiceConflict(
+                        f"第 {number} 段第 {line} 行（{seconds(start)}–{seconds(end)} 秒）将「{person}」的语言标为"
+                        f"{language}，第 {prior_line} 行标为{prior}。请核对两句的语言、发声者或听者。",
+                        number, [prior_line, line])
+                languages[person] = language
         timeline.append({"start": start / 10, "end": end / 10, "action": action, "voice": voice, "visible": visible})
     if pending or last != duration:
         invalid("译音须完整，时间轴末点须等于概要时长")
@@ -340,9 +372,10 @@ def draft_prompt(context, *, legacy=False):
 
 
 class DraftError(WorkbenchError):
-    def __init__(self, message, candidate):
+    def __init__(self, message, candidate, review=None):
         super().__init__(message, 422)
         self.candidate = candidate
+        self.review = review
 
 
 def parse_candidate(raw):
@@ -351,10 +384,54 @@ def parse_candidate(raw):
     try:
         value = parse_json_content(raw)
     except (ValueError, AttributeError):
-        raise DraftError("模型响应 JSON 无法解析。可在本地修正结构后再校验。", raw) from None
+        raise DraftError("模型响应结构无法解析，原响应已保留。", raw) from None
     if not isinstance(value, dict) or not isinstance(value.get("parts"), list):
-        raise DraftError("模型响应缺少 parts 分段数组。可在本地修正结构后再校验。", raw)
+        raise DraftError("模型响应缺少分段，原响应已保留。", raw)
     return value["parts"]
+
+
+def conflict_rows(raw, conflict, target):
+    parts = parse_candidate(raw)
+    if target is not None and target != conflict.part:
+        return []
+    rows = parts[0 if target is not None else conflict.part - 1]["timeline"]
+    result = []
+    for number in conflict.lines:
+        row = rows[number - 1]
+        voice = row.get("voice")
+        if not isinstance(voice, dict):
+            continue
+        result.append({"segment":conflict.part, "line":number, "start":row["start"], "end":row["end"],
+                       **{field:voice.get(field, "") for field in ("kind", "speaker", "listener", "language", "text")}})
+    return result
+
+
+def correct_voices(raw, fixes, target):
+    parts = parse_candidate(raw)
+    if not isinstance(fixes, list) or not 1 <= len(fixes) <= 2:
+        raise WorkbenchError("请选择一至两句需要更正的台词")
+    seen = set()
+    for fix in fixes:
+        if not isinstance(fix, dict):
+            raise WorkbenchError("台词修订格式无效")
+        segment, line = fix.get("segment"), fix.get("line")
+        if (type(segment) is not int or type(line) is not int or line < 1
+                or (target is not None and segment != target)
+                or (target is None and not 1 <= segment <= len(parts)) or (segment, line) in seen):
+            raise WorkbenchError("台词修订超出当前响应范围")
+        seen.add((segment, line))
+        rows = parts[0 if target is not None else segment - 1]["timeline"]
+        if line > len(rows) or not isinstance(rows[line - 1].get("voice"), dict):
+            raise WorkbenchError("该行没有可修订的台词")
+        voice = rows[line - 1]["voice"]
+        fields = {"language":24, "speaker":60, "listener":60, "text":800}
+        changed = {field:prose(fix[field], "修订台词", limit, optional=field == "listener")
+                   for field, limit in fields.items() if field in fix and fix[field] != voice.get(field, "")}
+        if "text" in changed or "language" in changed:
+            for field in ("estimated_words", "measured_seconds", "pronunciations"):
+                voice.pop(field, None)
+        voice.update(changed)
+    return json.dumps({"parts":parts}, ensure_ascii=False, indent=2)
 
 
 def decode_draft(result):
