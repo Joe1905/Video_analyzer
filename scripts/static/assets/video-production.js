@@ -617,11 +617,12 @@
 
   function drawPlatformStatus() {
     const current = platformDirectory.find(platform => platform.id === platformFocus);
+    const connectionCount = platform => platform.connected + "/" + platform.total + " 已连接";
     $("platform-at-a-glance").replaceChildren(...platformDirectory.map(platform => {
       const launch = button("", () => { platformFocus = platform.id; showView("platforms", true); });
+      launch.dataset.platform = platform.id;
       launch.title = platform.label + " " + platform.method + " 接入详情";
-      launch.append(node("span", platform.label), node("small", platform.unknown === platform.configured && platform.unknown
-        ? platform.unknown + " 待核验" : platform.connected + "/" + platform.configured + " 已连接"));
+      launch.append(node("span", platform.label), node("small", connectionCount(platform)));
       return launch;
     }));
     $("platform-summary").replaceChildren(...platformDirectory.map(platform => {
@@ -638,7 +639,7 @@
       name.append(node("strong", platform.label), node("span", platform.method, "status-pill"));
       const pending = [platform.unconnected ? platform.unconnected + " 未授权" : "",
         platform.unknown ? platform.unknown + " 待核验" : ""].filter(Boolean);
-      pick.append(name, node("span", platform.connected + " / " + platform.configured + " 已连接", "platform-count"),
+      pick.append(name, node("span", connectionCount(platform), "platform-count"),
         node("small", pending.join(" · ") || "真实账号"));
       return pick;
     }));

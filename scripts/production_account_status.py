@@ -80,7 +80,7 @@ class PlatformStatus:
             accounts = [self._view(key, entry, saved.get(key)) for key, entry in observed.items() if entry[0] == platform]
             accounts.sort(key=lambda account: (not account["configured"], len(account["label"]), account["label"]))
             result.append({"id":platform, "label":platforms.CONTRACTS[platform]["label"], "method":method,
-                           "accounts":accounts,
+                           "accounts":accounts, "total":len(accounts),
                            "configured":sum(account["configured"] for account in accounts),
                            "connected":sum(account["state"] == "connected" for account in accounts),
                            "unconnected":sum(account["state"] == "unconnected" for account in accounts),

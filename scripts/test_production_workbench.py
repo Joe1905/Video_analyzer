@@ -99,6 +99,27 @@ def accept_local_contracts(store):
     print("PASS secure OAuth settings, controlled text-rewrite response and host spend guard")
 
 
+def accept_platform_totals():
+    with TemporaryDirectory() as directory:
+        workspace = Workbench(Path(directory))
+        status = workspace.platform_status
+        config = {"platform_status_pending":{"jimeng":[3]}}
+        with patch.object(platforms, "call", return_value={"state":"connected", "balance":0}):
+            status.refresh("jimeng-1", config)
+            status.refresh("jimeng-2", config)
+        before = next(item for item in status.snapshot(config) if item["id"] == "jimeng")
+        assert (before["connected"], before["total"], before["configured"], before["unconnected"]) == (2, 3, 2, 1)
+        assert before["simulation"]["mode"] == "mock"
+        with workspace.db() as conn:
+            conn.execute("UPDATE platform_account_status SET attempted_at=0 WHERE id=?", ("jimeng-2",))
+        with patch.object(platforms, "call", return_value={"state":"expired"}):
+            status.refresh("jimeng-2", config)
+        after = next(item for item in status.snapshot(config) if item["id"] == "jimeng")
+        assert (after["connected"], after["total"]) == (1, 3)
+        assert next(row for row in after["accounts"] if row["id"] == "jimeng-2")["state"] == "expired"
+    print("PASS platform total retains pending and expired slots and excludes simulation")
+
+
 def accept_asset_migration():
     with TemporaryDirectory() as directory:
         workspace = Workbench(Path(directory))
@@ -657,7 +678,7 @@ def capture_studio(store, media, evidence):
 
 
 def accept_platform_accounts(store, evidence):
-    from playwright.sync_api import sync_playwright
+    from playwright.sync_api import expect, sync_playwright
 
     tenant = "visual-review-" + uuid.uuid4().hex
     token = auth.issue_session(store.db, tenant, "observer", "账号状态验收", age=600, verified=False)
@@ -674,10 +695,22 @@ def accept_platform_accounts(store, evidence):
             assert page.locator("#platform-at-a-glance button").count() == 3
             page.locator("#tab-platforms").click()
             snapshots = page.request.get(ORIGIN + auth.API + "/platform-status").json()
+            def check_ratio(platform):
+                key = platform["id"]
+                ratio = f'{platform["connected"]}/{platform["total"]} 已连接'
+                assert platform["total"] == len(platform["accounts"])
+                assert all(account["mode"] == "real" for account in platform["accounts"])
+                expect(page.locator(f"#platform-summary [data-platform={key}] .platform-count")).to_have_text(ratio)
+                expect(page.locator(f"#platform-at-a-glance [data-platform={key}] small")).to_have_text(ratio)
+
+            for platform in snapshots:
+                check_ratio(platform)
             allowed = {"id", "label", "platform", "method", "mode", "configured", "state", "balance", "checked_at",
                        "balance_at", "attempted_at", "stale", "capability", "generation", "reason"}
-            for platform in snapshots:
+            updated = page.request.get(ORIGIN + auth.API + "/platform-status").json()
+            for platform in updated:
                 identifier = platform["id"]
+                check_ratio(platform)
                 page.locator(f"#platform-summary [data-platform={identifier}]").click()
                 for account in platform["accounts"]:
                     row = page.locator(f'.platform-account[data-account="{account["id"]}"]')
@@ -709,11 +742,24 @@ def accept_platform_accounts(store, evidence):
             page.locator("#platform-summary [data-platform=jimeng]").click()
             page.evaluate("window.scrollTo(0, 0)")
             assert page.evaluate("document.documentElement.scrollWidth <= innerWidth")
+            for platform in updated:
+                check_ratio(platform)
             assert not errs, errs
             if evidence:
                 page.screenshot(path=evidence / "studio-mobile-platform.png")
+
+            fixture = json.loads(json.dumps(updated))
+            jimeng = next(platform for platform in fixture if platform["id"] == "jimeng")
+            connected = next(account for account in jimeng["accounts"] if account["state"] == "connected")
+            connected["state"] = "expired"
+            jimeng["connected"] -= 1
+            page.route("**/api/video-production/platform-status", lambda route: route.fulfill(json=fixture))
+            page.route(f'**/platform-status/{connected["id"]}/refresh', lambda route: route.fulfill(json=connected))
+            page.locator(f'.platform-account[data-account="{connected["id"]}"] button').click()
+            check_ratio(jimeng)
+            expect(page.locator(f'.platform-account[data-account="{connected["id"]}"] .account-state')).to_have_text("授权过期")
             browser.close()
-        print("PASS no-project LAN platform summary, account refresh, rights separation and mobile layout")
+        print("PASS platform ratios on desktop and mobile, real read-only refresh and isolated expiry transition")
     finally:
         cleanup_tenant(store, tenant)
 
@@ -744,6 +790,7 @@ def main():
     try:
         accept_asset_migration()
         accept_local_contracts(store)
+        accept_platform_totals()
         accept_api(store, alice, bob, outsider)
         accept_browser(token, second_token, evidence)
         accept_lan_directory(store)

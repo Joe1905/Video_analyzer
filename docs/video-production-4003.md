@@ -32,7 +32,7 @@ docker-compose -p short-video-analyzer-dev -f docker-compose.yml -f docker-compo
 
 4003 的内网 HTTP 入口复用邻聊和云盘的飞书目录。服务端按选中的飞书标识读写工作区。需要本人身份核验的操作依赖独立的飞书 OAuth 会话，按飞书核验的 `tenant_key` / `open_id` 处理。 [飞书网站身份验证](https://open.feishu.cn/document/ukTMukTMukTM/uETOwYjLxkDM24SM5AjN)
 
-「平台与账号」在没有项目时也可进入。它读取 LibTV 只读账号池和受保护 CLI 的账号配置，只展示编号、授权状态、可查询余额和核验时间。逐账号刷新只调用只读接口。相同账号 12 秒内共用结果，断连时保留上次可用余额并标明时间。该页面的状态列表独立于实际生成账号授权。
+「平台与账号」在没有项目时也可进入。它读取 LibTV 只读账号池和受保护 CLI 的账号配置，只展示编号、授权状态、可查询余额和核验时间。连接数以全部真实账号位为分母，包含待授权和过期账号位，模拟账号独立统计。逐账号刷新只调用只读接口。相同账号 12 秒内共用结果，断连时保留上次可用余额并标明时间。该页面的状态列表独立于实际生成账号授权。
 
 部署本人 OAuth 时使用 HTTPS 来保护 OAuth state 与会话 Cookie。飞书要求回调地址登记到应用白名单。 [飞书访问凭证文档](https://open.feishu.cn/document/server-docs/api-call-guide/calling-process/get-access-token)
 
