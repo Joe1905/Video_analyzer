@@ -14,6 +14,8 @@ docker-compose -p short-video-analyzer-dev -f docker-compose.yml -f docker-compo
 
 需要截图时，在 `exec -T web` 后使用 `env WORKBENCH_EVIDENCE=1 python scripts/test_production_workbench.py`。截图保存到命令打印的 `/workspace/output/workbench-evidence-*`。
 
+同时设置 `WORKBENCH_VISUAL_DIR` 可验收实际素材的桌面与手机布局。目录须位于 `/workspace/output`，存放已脱敏的产品图片和静音视频。验收账号与上传记录会在结束后清理。
+
 ## 受保护配置
 
 在环境数据卷的 `production-workbench/runtime.json` 配置以下字段，文件权限为 `0600`。开发版使用 `data-dev`。账号白名单默认只有三个模拟账号。
@@ -34,6 +36,8 @@ docker-compose -p short-video-analyzer-dev -f docker-compose.yml -f docker-compo
 素材库默认打开 NeuroBuddie N1。图片和视频归属于产品，项目可以按权限引用它们。产品上传默认完全共享，个人素材入口默认仅自己可见。上传前可以选择三档权限，所有者或素材管理员可以调整已有素材的产品归属，共享范围随素材保留。带 N1 基础素材标记的旧记录自动归入 N1。其他旧记录保留原权限和个人素材归属。
 
 可以在同一批选择 JPG、PNG 和 MP4。队列使用开始时的工作区、归属和共享范围，成功项会独立保存。失败项可单独重试，文件名相同的素材分别保存。切换人员会清空本页旧队列和预览。
+
+工作台分为素材库、分镜和生成与任务。素材库可以批量选取或拖放文件，展开所选素材库的批次后可重试单个失败文件。分镜区选中一个镜头后显示编辑面板，预览可以选择项目引用素材或该镜头已有的成片。
 
 可查阅素材提供站内缩略图和降分辨率预览，生成和引用要求完全共享或本人所有。调整权限后，服务端会重新校验缩略图、预览、原件和提交前的引用。
 

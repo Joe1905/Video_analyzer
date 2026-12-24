@@ -8,48 +8,86 @@
 <script defer src="/assets/video-production.js?v=__UI_ASSET_VERSION__"></script>
 </head>
 <body>
-<header class="vp-nav"><nav class="app-nav" aria-label="主导航"></nav></header>
+<header class="studio-bar">
+  <div class="studio-brand"><span class="studio-mark" data-icon="film"></span><h1>视频制作工作台</h1></div>
+  <div class="studio-account">
+    <details class="vp-nav"><summary><span data-icon="menu"></span>应用</summary><nav class="app-nav" aria-label="主导航"></nav></details>
+    <div class="identity"><span id="identity"></span><button class="bar-action" id="switch-person" hidden>切换人员</button><button class="bar-action" id="logout" hidden>退出</button></div>
+  </div>
+</header>
 <main>
-  <header class="page-heading"><div><p class="product">NEUROBUDDIE N1</p><h1>视频制作工作台</h1></div>
-    <div class="identity"><span id="identity"></span><button id="switch-person" hidden>切换人员</button><button id="logout" hidden>退出</button></div>
-  </header>
   <p id="notice" class="notice" role="status" hidden></p>
-  <section id="signin" class="panel" hidden>
+  <section id="signin" class="signin" hidden>
     <h2>选择工作区</h2><p id="signin-note">从飞书人员目录选择要进入的工作区。</p>
     <div id="signin-people" class="people"></div>
     <a class="button primary" id="signin-link" href="/api/video-production/oauth/start">使用飞书登录</a>
   </section>
   <div id="workspace" class="workspace" hidden>
-    <aside class="panel sidebar">
-      <div class="section-heading"><h2>我的项目</h2><button id="new-project" class="primary">新建</button></div>
+    <aside class="sidebar" aria-label="项目">
+      <div class="sidebar-head"><h2>我的项目</h2><button id="project-toggle" class="icon-button" aria-expanded="false" aria-controls="projects" aria-label="展开项目"><span data-icon="chevron"></span></button><button id="new-project" class="compact-button"><span data-icon="plus"></span>新建</button></div>
       <div id="projects" class="project-list"></div>
     </aside>
-    <div class="stack">
-      <section class="panel" id="editor" hidden>
-        <div class="section-heading"><div><p class="product" id="revision-label"></p><h2 id="project-title"></h2></div>
-          <button class="primary" id="save">保存脚本</button></div>
-        <details class="source"><summary>模板、原稿和重制要求</summary><p id="brief"></p><ul id="rules"></ul><pre id="source"></pre></details>
-        <div id="shots" class="shot-list"></div>
-        <div class="actions"><button id="add-shot">添加镜头</button><button id="history-button">版本对照与恢复</button></div>
-      </section>
-      <section class="panel" id="assets">
-        <div class="section-heading"><h2>素材库</h2><button id="reload-assets">刷新</button></div>
-        <div id="asset-folders" class="asset-folders" role="group" aria-label="素材归属"></div>
-        <p id="asset-location" class="asset-location"></p>
-        <form id="asset-upload" class="asset-form">
-          <label>选择图片或视频<input id="asset-file" type="file" required multiple accept=".jpg,.jpeg,.png,.mp4"></label>
-          <label>共享范围<select id="asset-visibility"></select></label>
-          <label class="check" id="basic-label" hidden><input id="asset-basic" type="checkbox"> N1 基础素材</label>
-          <button class="primary" type="submit" id="asset-upload-submit">上传</button>
-        </form>
+    <div class="studio-main">
+      <div id="work-tabs" class="work-tabs" role="tablist" aria-label="制作阶段">
+        <button id="tab-library" role="tab" aria-controls="assets" aria-selected="true" data-view="library"><span data-icon="library"></span>素材库</button>
+        <button id="tab-story" role="tab" aria-controls="story-view" aria-selected="false" tabindex="-1" data-view="story"><span data-icon="film"></span>分镜</button>
+        <button id="tab-render" role="tab" aria-controls="render-view" aria-selected="false" tabindex="-1" data-view="render"><span data-icon="play"></span>生成与任务</button>
+      </div>
+      <section id="assets" role="tabpanel" aria-labelledby="tab-library" class="workspace-view">
+        <div class="section-heading view-heading">
+          <div><p id="asset-location" class="breadcrumb"></p><h2 id="library-name">NeuroBuddie N1</h2></div>
+          <div class="actions"><button id="reload-assets" class="icon-button" aria-label="刷新素材"><span data-icon="refresh"></span></button><button id="open-upload" class="primary"><span data-icon="upload"></span>批量上传</button></div>
+        </div>
+        <div class="library-toolbar">
+          <div id="asset-folders" class="asset-folders" role="group" aria-label="素材归属"></div>
+          <span id="asset-count" class="muted"></span>
+        </div>
+        <button id="drop-assets" type="button" class="drop-zone"><span data-icon="upload"></span><span>拖放图片或视频到此处 <small>JPG、PNG、MP4</small></span></button>
         <section id="upload-batch" class="upload-batch" aria-label="上传队列" hidden>
-          <div class="section-heading"><strong id="upload-summary" role="status"></strong><button type="button" id="upload-retry" hidden>仅重试失败文件</button></div>
-          <ul id="upload-items"></ul>
+          <div class="section-heading">
+            <button type="button" id="upload-toggle" aria-expanded="false" aria-controls="upload-detail"><span data-icon="chevron"></span><strong id="upload-summary" role="status"></strong></button>
+            <label class="screenreader" for="upload-history">当前素材库的上传批次</label><select id="upload-history" hidden></select>
+          </div>
+          <div id="upload-detail" hidden><ul id="upload-items"></ul><button type="button" id="upload-retry" hidden>重试全部失败文件</button></div>
         </section>
+        <button type="button" id="upload-other" class="upload-other" hidden></button>
         <div id="asset-list" class="asset-list"></div>
       </section>
-      <section class="panel" id="generation" hidden>
-        <div class="section-heading"><div><h2>生成片段</h2><p class="muted">选择已保存的镜头后核对账号、数量与预算。</p></div><span id="live-state" class="status-pill"></span></div>
+      <section id="story-view" role="tabpanel" aria-labelledby="tab-story" class="workspace-view" hidden>
+        <div id="story-empty" class="empty-state"><span data-icon="film"></span><h2>还没有分镜项目</h2><button class="primary" data-new-project>从 N1 模板新建</button></div>
+        <div id="editor" hidden>
+          <div class="section-heading view-heading">
+            <div><p id="revision-label" class="breadcrumb"></p><h2 id="project-title"></h2></div>
+            <div class="actions"><button id="history-button"><span data-icon="history"></span>版本记录</button><button id="save" class="primary">保存脚本</button></div>
+          </div>
+          <div class="editor-layout">
+            <div class="shot-canvas">
+              <section class="stage" aria-label="镜头预览">
+                <div class="stage-heading"><h3 id="stage-title">镜头预览</h3><select id="stage-source" aria-label="预览来源" hidden></select></div>
+                <div class="stage-viewport" id="stage-screen">
+                  <div id="stage-empty" class="stage-empty"><span data-icon="play"></span><span id="stage-message"></span></div>
+                  <video id="stage-player" controls playsinline preload="metadata" hidden></video>
+                  <img id="stage-image" alt="" hidden>
+                </div>
+              </section>
+              <div class="section-heading filmstrip-heading"><h3>镜头 <span id="shot-count" class="muted"></span></h3><button id="add-shot" class="compact-button"><span data-icon="plus"></span>添加镜头</button></div>
+              <div id="shots" class="shot-list" aria-label="镜头列表"></div>
+            </div>
+            <aside class="inspector" aria-label="当前镜头编辑">
+              <div class="section-heading"><h3 id="shot-heading"></h3><button id="rewrite-shot" class="compact-button">重制此镜头</button></div>
+              <div id="shot-edit" class="shot-fields"></div>
+              <details class="source"><summary>模板、原稿和重制要求</summary><p id="brief"></p><ul id="rules"></ul><pre id="source"></pre></details>
+              <button type="button" id="delete-shot" class="text-danger">删除镜头</button>
+            </aside>
+          </div>
+        </div>
+      </section>
+      <section id="render-view" role="tabpanel" aria-labelledby="tab-render" class="workspace-view" hidden>
+        <div id="render-empty" class="empty-state"><span data-icon="play"></span><h2>先建立分镜项目</h2><button class="primary" data-new-project>从 N1 模板新建</button></div>
+        <div id="render-layout" class="render-layout" hidden>
+      <details id="generation" class="generation-panel" open>
+        <summary>生成片段</summary>
+        <div class="section-heading"><p class="muted">选择已保存的镜头后核对账号、数量与预算。</p><span id="live-state" class="status-pill"></span></div>
         <form id="generation-form">
           <div class="field-grid">
             <label>平台<select id="platform"></select></label><label>账号<select id="account"></select></label>
@@ -64,14 +102,27 @@
           <label id="transient-label" class="check"><input type="checkbox" id="transient"> 模拟一次状态回查超时</label>
           <div class="actions"><button type="submit" class="primary">查看报价与确认单</button></div>
         </form>
-      </section>
-      <section class="panel" id="job-panel" hidden>
+      </details>
+      <section id="job-panel" class="jobs-panel">
         <div class="section-heading"><h2>生成任务</h2><button id="reload-jobs">刷新任务列表</button></div>
         <div id="jobs" class="job-list"></div>
+      </section>
+        </div>
       </section>
     </div>
   </div>
 </main>
+<dialog id="upload-dialog">
+  <form id="asset-upload">
+    <div class="section-heading dialog-heading"><div><p class="breadcrumb" id="upload-destination"></p><h2>批量上传素材</h2></div><button type="button" data-close>关闭</button></div>
+    <input id="asset-file" type="file" hidden multiple accept=".jpg,.jpeg,.png,.mp4">
+    <button id="choose-upload-files" type="button" class="drop-zone"><span data-icon="upload"></span><span>选择文件 <small>也可拖放到此处</small></span></button>
+    <p id="upload-selection" class="muted" role="status"></p>
+    <div class="field-grid upload-options"><label>共享范围<select id="asset-visibility"></select></label>
+      <label class="check" id="basic-label" hidden><input id="asset-basic" type="checkbox"> N1 基础素材</label></div>
+    <button class="primary" type="submit" id="asset-upload-submit">开始上传</button>
+  </form>
+</dialog>
 <dialog id="people-dialog">
   <div class="section-heading"><h2>切换工作区</h2><button data-close>关闭</button></div>
   <p class="muted">切换后将显示所选人员的项目和可访问素材。</p>

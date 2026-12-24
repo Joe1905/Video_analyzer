@@ -37,6 +37,14 @@ def video_upload(name):
     return {"name":name, "mimeType":"video/mp4", "buffer":Path(FIXTURE).read_bytes()}
 
 
+def choose_upload(page, files, visibility):
+    page.locator("#open-upload").click()
+    assert page.locator("#asset-visibility").input_value() == visibility
+    assert not page.locator("#asset-file").is_visible()
+    page.locator("#asset-file").set_input_files(files)
+    page.locator("#asset-upload-submit").click()
+
+
 def call(session, path, status=200, body=None, method=None, data=None, headers=None):
     url = ORIGIN + auth.API + path
     response = session.request(method or ("POST" if body is not None or data else "GET"), url,
@@ -252,22 +260,33 @@ def accept_browser(token, second_token, evidence=None):
         page.locator("#new-brief").fill("仅更换开头")
         page.get_by_role("button", name="建立草稿").click()
         page.locator("#project-title").get_by_text("浏览器验收 · N1").wait_for()
-        page.locator("#shots article").first.get_by_role("button", name="重制此镜头").click()
+        page.get_by_role("button", name="镜头 2", exact=True).click()
+        assert page.locator("#shot-heading").inner_text() == "镜头 2"
+        assert page.locator("#shot-edit textarea").count() == 3
+        page.locator("#shot-edit").get_by_label("画面与动作").fill("顾客查看收据后走向取餐窗口。")
+        page.get_by_role("button", name="镜头 1", exact=True).click()
+        page.get_by_role("button", name="镜头 2", exact=True).click()
+        assert page.locator("#shot-edit").get_by_label("画面与动作").input_value() == "顾客查看收据后走向取餐窗口。"
+        page.locator("#save").click()
+        page.locator("#revision-label").get_by_text("版本 2").wait_for()
+        page.get_by_role("button", name="镜头 1", exact=True).click()
+        page.get_by_role("button", name="重制此镜头").click()
         page.locator("#rewrite-note").fill("保留取餐窗口，开头改成顾客看收据。")
         page.get_by_role("button", name="重制并保存版本").click()
-        page.locator("#revision-label").get_by_text("版本 2").wait_for()
-        page.get_by_role("button", name="版本对照与恢复").click()
+        page.locator("#revision-label").get_by_text("版本 3").wait_for()
+        page.get_by_role("button", name="版本记录").click()
         page.locator("#comparison article[data-changed=true]").first.wait_for()
         page.get_by_role("button", name="恢复为新版本").click()
-        page.locator("#revision-label").get_by_text("版本 3").wait_for()
+        page.locator("#revision-label").get_by_text("版本 4").wait_for()
         if evidence:
             page.evaluate("window.scrollTo(0, 0)")
             page.screenshot(path=evidence / "01-workbench.png")
-            page.locator("#shots article").first.screenshot(path=evidence / "02-storyboard.png")
+            page.locator("#story-view").screenshot(path=evidence / "02-storyboard.png")
+        page.locator("#tab-story").focus()
+        page.locator("#tab-story").press("ArrowLeft")
         product_tab = page.locator("#asset-folders").get_by_role("button", name="NeuroBuddie N1")
         private_tab = page.locator("#asset-folders").get_by_role("button", name="个人素材")
         assert product_tab.get_attribute("aria-pressed") == "true"
-        assert page.locator("#asset-visibility").input_value() == "shared"
         name = "浏览器测试图-产品素材长文件名-画面与参考说明-网格截断测试.png"
         retry_name = "浏览器待重试图.png"
         video_name = "浏览器测试视频.mp4"
@@ -282,8 +301,7 @@ def accept_browser(token, second_token, evidence=None):
                 route.continue_()
 
         page.route("**/api/video-production/assets?*", intermittent)
-        page.locator("#asset-file").set_input_files([image_upload(name), video_upload(video_name), image_upload(retry_name)])
-        page.locator("#asset-upload-submit").click()
+        choose_upload(page, [image_upload(name), video_upload(video_name), image_upload(retry_name)], "shared")
         page.locator("#upload-retry").wait_for()
         assert "共 3 个 · 成功 2 · 失败 1" in page.locator("#upload-summary").inner_text()
         assert "模拟网络暂时失联" in page.locator("#upload-items").inner_text()
@@ -296,20 +314,33 @@ def accept_browser(token, second_token, evidence=None):
         assert video_card.locator(".asset-play").is_visible()
         if evidence:
             page.locator("#assets").screenshot(path=evidence / "03-assets-batch.png")
+        page.locator("#upload-toggle").click()
+        assert not page.locator("#upload-detail").is_visible()
+        page.locator("#upload-toggle").click()
+        assert page.locator("#upload-detail").is_visible()
         private_tab.click()
-        assert page.locator("#asset-visibility").input_value() == "private"
-        page.locator("#upload-retry").click()
-        page.locator("#upload-summary").get_by_text("成功 3 · 失败 0", exact=False).wait_for()
-        assert len(activity) == 4 and activity[2] == activity[3]
-        assert all(p["product_id"] == [N1_PRODUCT] and p["visibility"] == ["shared"] for p in activity)
+        assert not page.locator("#upload-batch").is_visible()
+        assert "NeuroBuddie N1" in page.locator("#upload-other").inner_text()
         assert not asset.count() and not video_card.count()
-        page.locator("#asset-file").set_input_files([image_upload("个人测试图.png"), video_upload("个人测试视频.mp4")])
+        dropped = [image_upload("个人测试图.png"), video_upload("个人测试视频.mp4")]
+        page.locator("#drop-assets").evaluate("""(target, files) => {
+            const data = new DataTransfer();
+            for (const file of files) data.items.add(new File([Uint8Array.from(file.buffer)], file.name, {type:file.mimeType}));
+            target.dispatchEvent(new DragEvent("drop", {bubbles:true, cancelable:true, dataTransfer:data}));
+        }""", [{**file, "buffer":list(file["buffer"])} for file in dropped])
+        page.locator("#upload-dialog[open]").wait_for()
+        assert page.locator("#asset-visibility").input_value() == "private"
         page.locator("#asset-upload-submit").click()
         page.locator("#upload-summary").get_by_text("成功 2 · 失败 0", exact=False).wait_for()
         personal = page.locator("#asset-list .asset").filter(has_text="个人测试视频.mp4")
         personal.get_by_text("仅自己可见", exact=True).wait_for()
+        page.locator("#upload-other").click()
+        page.get_by_role("button", name="重试 " + retry_name, exact=True).click()
+        page.locator("#upload-summary").get_by_text("成功 3 · 失败 0", exact=False).wait_for()
+        product_attempts = [item for item in activity if item.get("product_id") == [N1_PRODUCT]]
+        assert len(product_attempts) == 4 and product_attempts[2] == product_attempts[3]
+        assert all(p["visibility"] == ["shared"] for p in product_attempts)
         page.unroute("**/api/video-production/assets?*", intermittent)
-        product_tab.click()
         video_card.get_by_role("button", name="预览 " + video_name, exact=True).click()
         page.wait_for_function("document.querySelector('#player').readyState >= 2")
         page.locator("#player").evaluate("video => video.play()")
@@ -317,6 +348,14 @@ def accept_browser(token, second_token, evidence=None):
         if evidence:
             page.screenshot(path=evidence / "04-asset-video.png")
         page.locator("#media-dialog [data-close]").click()
+        video_card.get_by_role("button", name="更多操作").click()
+        page.locator("#asset-actions-dialog").get_by_role("button", name="引用到当前项目").click()
+        page.locator("#tab-story").click()
+        page.wait_for_function("document.querySelector('#stage-player').readyState >= 2")
+        page.locator("#stage-player").evaluate("video => video.play()")
+        page.wait_for_function("document.querySelector('#stage-player').currentTime > 0")
+        page.locator("#tab-library").click()
+        assert page.locator("#stage-player").get_attribute("src") is None
         shared_page.goto(ORIGIN + auth.PAGE, wait_until="networkidle")
         peer_asset = shared_page.locator("#asset-list .asset").filter(has_text=name)
         peer_asset.get_by_role("button", name="更多操作").click()
@@ -328,7 +367,7 @@ def accept_browser(token, second_token, evidence=None):
         asset.get_by_role("button", name="更多操作").click()
         page.locator("#asset-actions-dialog").get_by_label("共享范围").select_option("preview")
         asset.locator(".status-pill").filter(has_text="可查阅共享").wait_for()
-        shared_page.get_by_role("button", name="刷新", exact=True).click()
+        shared_page.locator("#reload-assets").click()
         peer_asset.get_by_text("可查阅共享", exact=True).wait_for()
         assert not peer_asset.get_by_role("button", name="更多操作", exact=True).count()
         peer_asset.get_by_role("button", name="预览 " + name, exact=True).click()
@@ -340,13 +379,14 @@ def accept_browser(token, second_token, evidence=None):
         asset_id = asset.get_attribute("data-asset")
         cover_url = "**/api/video-production/assets/" + asset_id + "/thumbnail"
         page.route(cover_url, lambda route: route.abort())
-        page.get_by_role("button", name="刷新", exact=True).click()
+        page.locator("#reload-assets").click()
         asset.get_by_text("缩略图暂不可用").wait_for()
         page.unroute(cover_url)
-        page.get_by_role("button", name="刷新", exact=True).click()
+        page.locator("#reload-assets").click()
         asset.locator("img[data-loaded=true]").wait_for()
         teammate.close()
-        print("PASS browser product and personal mixed batches, partial retry, fixed scope, grid, real poster and enlarged previews")
+        print("PASS browser shot edit and recovery, inline player, drag-drop, isolated batch drawers and single-file retry")
+        page.locator("#tab-render").click()
         for platform in platforms.CONTRACTS:
             page.locator("#platform").select_option(platform)
             page.get_by_role("button", name="检查账号授权").click()
@@ -377,8 +417,10 @@ def accept_browser(token, second_token, evidence=None):
             page.locator("#media-dialog [data-close]").click()
             print("PASS browser", platform, "visual confirmation, original recovery, actual playback and download")
         page.set_viewport_size({"width": 390, "height": 844})
+        page.locator("#tab-library").click()
         assert page.evaluate("document.documentElement.scrollWidth <= innerWidth")
         assert page.locator("#asset-list").evaluate("grid => getComputedStyle(grid).gridTemplateColumns.split(' ').length") >= 2
+        assert page.locator(".studio-bar").evaluate("bar => getComputedStyle(bar).position") == "static"
         if evidence:
             page.locator("#assets").screenshot(path=evidence / "06-assets-mobile.png")
         assert not errors, errors
@@ -423,14 +465,13 @@ def accept_lan_directory(store):
             page.locator("#project-title").get_by_text(title).wait_for()
             detail = next(item for item in page.request.get(ORIGIN + auth.API + "/bootstrap").json()["projects"]
                           if item["title"] == title)
+            page.locator("#tab-library").click()
             folders = page.locator("#asset-folders")
             product_tab = folders.get_by_role("button", name="NeuroBuddie N1")
             private_tab = folders.get_by_role("button", name="个人素材")
             assert product_tab.get_attribute("aria-pressed") == "true"
             private_tab.click()
-            assert page.locator("#asset-visibility").input_value() == "private"
-            page.locator("#asset-file").set_input_files(image_upload(name))
-            page.locator("#asset-upload-submit").click()
+            choose_upload(page, image_upload(name), "private")
             asset = page.locator("#asset-list .asset").filter(has_text=name)
             asset.locator(".status-pill").filter(has_text="仅自己可见").wait_for()
             asset_id = next(item["id"] for item in page.request.get(ORIGIN + auth.API + "/assets").json()
@@ -486,8 +527,7 @@ def accept_lan_directory(store):
                     }, {once:true}));
                 };
             }""", stopped)
-            page.locator("#asset-file").set_input_files([image_upload(stopped[0]), video_upload(stopped[1])])
-            page.locator("#asset-upload-submit").click()
+            choose_upload(page, [image_upload(stopped[0]), video_upload(stopped[1])], "shared")
             page.wait_for_function("sessionStorage.getItem('test-uploads') === '1'")
             switch(first)
             assert not page.locator("#upload-batch").is_visible()
@@ -511,6 +551,86 @@ def accept_lan_directory(store):
                 conn.executemany("DELETE FROM sessions WHERE token=?", [(token,) for token in selected_tokens])
             for row in assets:
                 store.remove_blob(row)
+
+
+def cleanup_tenant(store, tenant):
+    with store.db() as conn:
+        rows = conn.execute("SELECT * FROM assets WHERE tenant=?", (tenant,)).fetchall()
+        conn.execute("DELETE FROM asset_uploads WHERE tenant=?", (tenant,))
+        conn.execute("DELETE FROM assets WHERE tenant=?", (tenant,))
+        for table, column in (("revisions", "project"), ("project_assets", "project")):
+            conn.execute(f"DELETE FROM {table} WHERE {column} IN (SELECT id FROM projects WHERE tenant=?)", (tenant,))
+        for table in ("projects", "plans", "jobs", "sessions"):
+            conn.execute(f"DELETE FROM {table} WHERE tenant=?", (tenant,))
+    for row in rows:
+        store.remove_blob(row)
+
+
+def capture_studio(store, media, evidence):
+    from playwright.sync_api import sync_playwright
+
+    media = media.resolve()
+    assert media.is_relative_to("/workspace/output")
+    samples = sorted(file for file in media.iterdir() if file.suffix.lower() in {".jpg", ".jpeg", ".png", ".mp4"})
+    portraits = [file.name for file in samples if file.suffix == ".mp4"]
+    assert len(samples) >= 4 and portraits
+    tenant = "visual-review-" + uuid.uuid4().hex
+    _, token = owner_session(store, tenant, "visual", "素材验收")
+    try:
+        with sync_playwright() as playwright:
+            browser = playwright.chromium.launch(headless=True, args=["--no-sandbox"])
+            context = browser.new_context(viewport={"width": 1440, "height": 930})
+            context.add_cookies([{"name":auth.SESSION, "value":token, "url":ORIGIN}])
+            page = context.new_page()
+            errors = []
+            page.on("pageerror", lambda error: errors.append(str(error)))
+            page.goto(ORIGIN + auth.PAGE, wait_until="networkidle")
+            page.get_by_role("heading", name="此处暂无素材").wait_for()
+            page.screenshot(path=evidence / "studio-desktop-empty.png")
+            page.set_viewport_size({"width":390, "height":844})
+            page.screenshot(path=evidence / "studio-mobile-empty.png")
+            page.set_viewport_size({"width":1440, "height":930})
+            page.locator("#tab-story").click()
+            page.get_by_role("heading", name="还没有分镜项目").wait_for()
+            page.get_by_role("button", name="从 N1 模板新建", exact=True).click()
+            page.locator("#title").fill("N1 取餐柜台短片")
+            page.locator("#new-brief").fill("西语顾客在美国餐厅取餐。保留真实英西播报与等待。")
+            page.get_by_role("button", name="建立草稿").click()
+            page.locator("#shot-heading").get_by_text("镜头 1", exact=True).wait_for()
+            page.locator("#tab-library").click()
+            page.locator("#open-upload").click()
+            page.locator("#asset-file").set_input_files([str(file) for file in samples])
+            page.screenshot(path=evidence / "studio-upload.png")
+            page.locator("#asset-upload-submit").click()
+            page.locator("#upload-summary").get_by_text(f"成功 {len(samples)} · 失败 0", exact=False).wait_for()
+            page.wait_for_function("(count) => document.querySelectorAll('#asset-list img[data-loaded=true]').length === count",
+                                   arg=len(samples))
+            page.locator("#upload-toggle").click()
+            page.screenshot(path=evidence / "studio-desktop-library.png")
+            video = page.locator("#asset-list .asset").filter(has_text=portraits[0])
+            video.get_by_role("button", name="更多操作").click()
+            page.locator("#asset-actions-dialog").get_by_role("button", name="引用到当前项目").click()
+            page.locator("#tab-story").click()
+            page.wait_for_function("document.querySelector('#stage-player').readyState >= 2")
+            page.locator("#stage-player").evaluate("video => { video.currentTime = 2; video.pause(); }")
+            page.wait_for_function("document.querySelector('#stage-player').seeking === false")
+            page.screenshot(path=evidence / "studio-desktop-story.png")
+            page.set_viewport_size({"width":390, "height":844})
+            page.screenshot(path=evidence / "studio-mobile-story.png")
+            page.locator("#tab-library").click()
+            assert page.evaluate("document.documentElement.scrollWidth <= innerWidth")
+            page.screenshot(path=evidence / "studio-mobile-library.png")
+            video.get_by_role("button", name="预览 " + portraits[0], exact=True).click()
+            page.wait_for_function("document.querySelector('#player').readyState >= 2")
+            assert page.locator("#player").evaluate("video => video.videoHeight > video.videoWidth")
+            page.locator("#player").evaluate("video => { video.currentTime = 2; video.pause(); }")
+            page.wait_for_function("document.querySelector('#player').seeking === false")
+            page.screenshot(path=evidence / "studio-mobile-player.png")
+            assert not errors, errors
+            browser.close()
+        print("PASS desktop and mobile real-media visual proof, empty and populated")
+    finally:
+        cleanup_tenant(store, tenant)
 
 
 def main():
@@ -542,20 +662,13 @@ def main():
         accept_api(store, alice, bob, outsider)
         accept_browser(token, second_token, evidence)
         accept_lan_directory(store)
+        if evidence and os.getenv("WORKBENCH_VISUAL_DIR"):
+            capture_studio(store, Path(os.environ["WORKBENCH_VISUAL_DIR"]), evidence)
         if evidence:
             print("EVIDENCE", evidence)
     finally:
-        with store.db() as conn:
-            rows = conn.execute("SELECT * FROM assets WHERE tenant=?", (acceptance_tenant,)).fetchall()
-            conn.execute("DELETE FROM asset_uploads WHERE tenant=?", (acceptance_tenant,))
-            conn.execute("DELETE FROM assets WHERE tenant=?", (acceptance_tenant,))
-            for table, column in (("revisions", "project"), ("project_assets", "project")):
-                conn.execute(f"DELETE FROM {table} WHERE {column} IN (SELECT id FROM projects WHERE tenant=?)",
-                             (acceptance_tenant,))
-            for table in ("projects", "plans", "jobs", "sessions"):
-                conn.execute(f"DELETE FROM {table} WHERE tenant IN (?, ?)", (acceptance_tenant, other_tenant))
-        for row in rows:
-            store.remove_blob(row)
+        cleanup_tenant(store, acceptance_tenant)
+        cleanup_tenant(store, other_tenant)
         config_path.write_text(json.dumps({**original, "mock_fixture": FIXTURE}), encoding="utf-8")
 
 
