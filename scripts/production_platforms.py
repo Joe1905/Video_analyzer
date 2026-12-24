@@ -27,6 +27,7 @@ CONTRACTS = {
              "note": "宿主机 CLI。Vidu 使用正常积分档，预览输出采用 H.264。"},
 }
 RATIOS = ["9:16", "16:9", "1:1"]
+OFFICIAL_WEB = {"libtv": "https://www.liblib.tv/", "jimeng": "https://jimeng.jianying.com/", "vidu": "https://www.vidu.cn/"}
 VIDU_PROFILE_HOMES = {"1": "."}
 KEY = re.compile(r"[a-f0-9]{32}\Z")
 REMOTE = re.compile(r"[A-Za-z0-9][A-Za-z0-9_.:-]{0,159}\Z")

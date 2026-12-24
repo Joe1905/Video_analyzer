@@ -164,8 +164,7 @@
       $("signin").hidden = false;
       $("signin-link").hidden = !auth.oauth;
       if (auth.selection) {
-        $("signin-note").textContent = auth.operator_entry ? "选择工作区后，可单独启用本次真实制作会话。"
-          : "选择飞书人员进入对应工作区。普通选人可使用模拟账号。";
+        $("signin-note").textContent = "选择飞书人员进入对应工作区。团队真实账号在生成时可选。";
         await loadPeople("signin-people");
       } else {
         $("signin-note").textContent = auth.oauth ? "使用飞书账号进入工作台。" : "当前地址未开放内网人员选择。";
@@ -178,13 +177,12 @@
     $("switch-person").hidden = !app.selection;
     $("logout").hidden = false;
     $("live-state").textContent = app.live ? "真实制作与模拟可选" : "当前仅模拟生成";
-    $("operator-enable").hidden = !app.operator_entry || app.operator;
     $("rewrite-mode").textContent = app.text_live ? "选择记录要求或对当前镜头发起一次 DeepSeek 改写。"
       : "把重制要求写入本镜头提示词。";
     $("rewrite-real-options").hidden = !app.text_live;
     options($("asset-visibility"), Object.entries(app.visibility));
     chooseAssetFolder(app.default_asset_product);
-    options($("platform"), Object.entries(app.platforms).map(([key, value]) => [key, value.label]));
+    options($("platform"), Object.entries(app.platforms).map(([key, value]) => [key, value.label]), app.live ? "jimeng" : "libtv");
     options($("ratio"), app.ratios, "9:16");
     platformChanged();
     drawProjects();
@@ -200,11 +198,6 @@
       showView("library");
     }
   }
-  $("operator-enable").onclick = () => run(async () => {
-    if (!window.confirm("为当前工作区单独开启一小时真实制作操作权限？每次调用仍需要确认。")) return;
-    await api("/operator", {});
-    location.reload();
-  }, $("operator-enable"));
   async function loadPeople(container) {
     const people = await api("/directory");
     $(container).replaceChildren(...people.map(person => {
@@ -225,13 +218,11 @@
     for (const id of ["projects", "shots", "shot-edit", "asset-list", "asset-folders", "asset-location", "asset-actions-name",
       "asset-actions-content", "scope", "reference-list", "jobs", "comparison",
       "project-title", "source-state", "source-description", "split-preview", "brief", "rules", "plan-summary",
-      "plan-prompts", "libtv-production-accounts"]) $(id).replaceChildren();
+      "plan-prompts", "libtv-authorization-note"]) $(id).replaceChildren();
     document.querySelectorAll("dialog[open]").forEach(dialog => dialog.close());
     sourcePreview = undefined;
     $("source-form").reset();
     $("rewrite-form").reset();
-    $("operator-enable").hidden = true;
-    $("libtv-production").hidden = true;
     $("asset-upload").reset();
     uploadFilesSelected = [];
     batches = [];
@@ -601,8 +592,10 @@
   function platformChanged() {
     const key = $("platform").value;
     const contract = app.platforms[key];
-    options($("account"), app.accounts.filter(item => item.platform === key).map(item =>
-      [item.id, item.label + (item.mode === "live" ? " · 真实授权" : "")]));
+    const accounts = app.accounts.filter(item => item.platform === key);
+    const preferred = accounts.find(item => item.mode === "live" && (!item.authorization || item.authorization === "connected")) || accounts.find(item => item.mode === "live");
+    options($("account"), accounts.map(item => [item.id, item.label + (item.mode === "live"
+      ? item.authorization && item.authorization !== "connected" ? " · 待核验制作授权" : " · 团队真实账号" : "")]), preferred?.id);
     options($("model"), contract.models);
     options($("duration"), contract.durations);
     options($("size"), contract.sizes, "720p");
@@ -620,8 +613,8 @@
     $("account-note").textContent = mock
       ? (app.fixture ? "模拟使用测试视频，预计 0 积分" : "模拟已启用，播放样片待配置")
       : "可核查当前授权。真实生成仍需确认单。";
-    if (provider === "libtv" && app.operator && !app.accounts.some(item => item.platform === provider && item.mode === "live")) {
-      $("account-note").textContent = "请在平台与账号中连接独立的 LibTV 制作授权。";
+    if (provider === "libtv" && current?.mode === "live" && current.authorization && current.authorization !== "connected") {
+      $("account-note").textContent = "请在平台与账号中对这个团队账号完成一次 LibTV 制作授权。";
     }
     $("transient-label").hidden = !mock;
   }
@@ -679,9 +672,7 @@
       return pick;
     }));
     $("platform-details").hidden = !current;
-    $("libtv-production").hidden = !app.operator || current?.id !== "libtv";
     if (!current) return;
-    if (!$("libtv-production").hidden) drawLibtvProduction();
     $("platform-name").textContent = current.label + " · " + current.method;
     $("platform-detail-note").textContent = "刷新只读取授权状态与可查询积分，不扣费。";
     $("platform-accounts").replaceChildren(...current.accounts.map(account => {
@@ -696,7 +687,7 @@
         && current.id !== "libtv";
       capability.append(node("strong", account.capability), node("small", ready ? "可制作 · 按确认单执行"
         : current.id === "libtv" ? "只读账号 · " + account.reason
-        : "当前会话不可制作 · " + (account.state === "connected" ? "使用受保护的操作入口" : account.reason)));
+        : account.reason));
       const points = node("div", undefined, "account-balance");
       const old = account.balance !== null && (account.stale || account.balance_at < account.checked_at || account.state !== "connected");
       points.append(node("small", old ? "上次余额" : "积分余额"), node("strong", account.balance === null
@@ -717,29 +708,28 @@
       });
       refresh.setAttribute("aria-label", "刷新 " + current.label + " " + account.label);
       refresh.className = "compact-button";
-      row.append(head, capability, points, time, refresh);
+      const controls = node("div", undefined, "actions");
+      controls.append(refresh);
+      if (current.id === "libtv") {
+        const slot = app.libtv_production.find(item => String(item.slot) === account.id.slice("libtv-".length));
+        if (slot) controls.append(button(slot.status === "unconnected" ? "制作授权" : "续授权", () => beginLibtv(slot)));
+      }
+      row.append(head, capability, points, time, controls);
       return row;
     }));
     if (!current.accounts.length) $("platform-accounts").append(node("p", "暂无真实账号配置", "muted"));
     $("platform-simulation").replaceChildren(node("strong", current.simulation.label),
       node("span", "受控模拟，不计入真实账号", "muted"));
   }
-  function drawLibtvProduction() {
-    $("libtv-production-accounts").replaceChildren(...app.libtv_production.map(account => {
-      const row = node("article", undefined, "platform-account");
-      const state = accountStates[account.status] || account.status;
-      row.append(node("strong", account.identity || "制作授权位 " + account.slot), node("span", state),
-        button(account.status === "unconnected" ? "在 LibTV 授权" : "在 LibTV 重新授权", async () => {
-          const result = await api("/libtv-production/" + account.slot + "/authorize", {});
-          location.assign(result.url);
-        }));
-      if (account.status !== "unconnected") row.append(button("核验授权", async () => {
-        const result = await api("/libtv-production/" + account.slot + "/refresh", {});
-        app.libtv_production = result.accounts;
-        drawLibtvProduction();
-      }));
-      return row;
-    }));
+  async function beginLibtv(account) {
+    const result = await api("/libtv-production/" + account.slot + "/authorize", {});
+    if (result.url) {
+      location.assign(result.url);
+      return;
+    }
+    $("libtv-authorization-note").textContent = result.detail;
+    $("libtv-authorization-link").href = result.official_url;
+    openDialog("libtv-authorization-dialog");
   }
   function drawRefs() {
     const contract = app?.platforms[$("platform").value];
@@ -834,6 +824,7 @@
     if (dirty) throw new Error("请先保存当前脚本，再重制此镜头");
     shotId = activeShot;
     $("rewrite-form").reset();
+    $("rewrite-real").checked = Boolean(app.text_live);
     rewriteModeChanged();
     openDialog("rewrite-dialog");
   }, $("rewrite-shot"));
@@ -1098,6 +1089,9 @@
     $("plan-prompts").textContent = spec.shots.map(shot => [shot.timing, shot.prompt, shot.visual, shot.dialogue].join("\n")).join("\n\n");
     $("budget").value = plan.price === null ? "" : String(plan.price);
     $("consent").checked = false;
+    $("plan-official").hidden = !plan.official_url;
+    if (plan.official_url) $("plan-official").href = plan.official_url;
+    else $("plan-official").removeAttribute("href");
     $("consent-label").textContent = spec.mode === "live"
       ? "我确认提交到第三方，按本次账号、镜头、素材、数量和预算计费"
       : "我确认模拟范围、账号、素材和数量";

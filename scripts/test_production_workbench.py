@@ -77,13 +77,13 @@ def accept_local_contracts(store):
     with TemporaryDirectory() as directory, patch.dict(os.environ, {"DEEPSEEK_API_KEY": "synthetic"}), patch(
             call_deepseek.__module__ + ".call_deepseek", return_value=completion) as text_call:
         workspace = Workbench(Path(directory))
-        operator = {"tenant": "fixture", "subject": "fixture", "verified": False, "operator": True}
+        operator = {"tenant": "fixture", "subject": "fixture", "verified": False, "team_live": True}
         original = workspace.create(operator, {"title": "验收", "brief": "测试文本重写"})
         first, *others = original["versions"][0]["shots"]
         body = {"base": 1, "shot": first["id"], "instruction": "改变画面", "mode": "deepseek",
                 "confirm": True, "output_tokens": 800}
         with patch.object(workspace, "config", return_value={"text_live": True}):
-            for user, request in (({**operator, "operator": False}, body), (operator, {**body, "confirm": False})):
+            for user, request in (({**operator, "team_live": False}, body), (operator, {**body, "confirm": False})):
                 try:
                     workspace.revise(user, original["id"], request, "rewrite")
                     raise AssertionError("unauthorized rewrite succeeded")
@@ -134,8 +134,9 @@ def accept_local_contracts(store):
 def accept_operator_jobs():
     with TemporaryDirectory() as directory:
         store = Workbench(Path(directory))
-        operator = {"tenant":"fixture", "subject":"fixture", "verified":False, "operator":True}
-        ordinary = {**operator, "operator":False}
+        operator = {"tenant":"fixture", "subject":"fixture", "verified":False, "team_live":True}
+        ordinary = {**operator, "team_live":False}
+        teammate = {**operator, "subject":"teammate"}
         config = {"live":True, "text_live":True}
         project = store.create(operator, {"title":"模拟真实协议验收"})
         shot = project["versions"][0]["shots"][0]["id"]
@@ -148,6 +149,7 @@ def accept_operator_jobs():
         with patch.object(store, "provider", side_effect=fake_provider) as provider, patch.object(store, "config", return_value=config):
             assert not store.can_manage(operator, {"asset_managers":{"fixture":["fixture"]}})
             assert all(account["mode"] == "mock" for account in store.accounts(ordinary, config).values())
+            assert store.accounts(operator, config) == store.accounts(teammate, config)
             plan = store.plan(operator, spec)
             assert plan["price"] == 70 and plan["can_submit"]
             for user, budget in ((ordinary, 70), (operator, 69)):
@@ -178,7 +180,7 @@ def accept_operator_jobs():
                 conn.execute("UPDATE jobs SET items=? WHERE id=?", (pack(entries), row["id"]))
             assert store.advance(operator, confirmed["id"])["items"][0]["state"] == "failed"
             assert sum(call.args[1] == "submit" for call in provider.call_args_list) == 2
-    print("PASS separate operator rights, explicit budget, batch idempotency and old jobs never submitted")
+    print("PASS shared account pool, explicit budget, batch idempotency and old jobs never submitted")
 
 
 def accept_source_draft():
@@ -260,7 +262,7 @@ def project(session, title):
 def accept_api(store, alice, bob, outsider):
     call(requests.Session(), "/bootstrap", 401)
     call(requests.Session(), "/platform-status", 401)
-    assert call(requests.Session(), "/auth").json() == {"oauth": False, "selection": True, "operator_entry": False}
+    assert call(requests.Session(), "/auth").json() == {"oauth": False, "selection": True}
     first, other = project(alice, "验收 · N1 取餐"), project(bob, "验收 · N1 柜台")
     route = "/projects/" + first["id"]
     call(bob, route, 404)
@@ -419,6 +421,8 @@ def accept_browser(token, second_token, evidence=None):
         page.locator("#revision-label").get_by_text("版本 2").wait_for()
         page.get_by_role("button", name="镜头 1", exact=True).click()
         page.get_by_role("button", name="重制此镜头").click()
+        if page.locator("#rewrite-real").is_visible():
+            page.locator("#rewrite-real").uncheck()
         page.locator("#rewrite-note").fill("保留取餐窗口，开头改成顾客看收据。")
         page.get_by_role("button", name="记录重制要求").click()
         page.locator("#revision-label").get_by_text("版本 3").wait_for()
@@ -537,6 +541,7 @@ def accept_browser(token, second_token, evidence=None):
         page.locator("#tab-render").click()
         for platform in platforms.CONTRACTS:
             page.locator("#platform").select_option(platform)
+            page.locator("#account").select_option("mock-" + platform)
             page.get_by_role("button", name="检查账号授权").click()
             page.locator("#account-note").get_by_text("模拟账号", exact=False).wait_for()
             page.locator("#transient").check()
@@ -610,8 +615,10 @@ def accept_lan_directory(store):
 
             select("#signin-people", first)
             boot_a = page.request.get(ORIGIN + auth.API + "/bootstrap").json()
-            assert boot_a["selection"] and not boot_a["manage"] and not boot_a["live"] and not boot_a["text_live"]
-            assert all(item["mode"] == "mock" for item in boot_a["accounts"])
+            assert boot_a["selection"] and not boot_a["manage"]
+            real_accounts = [item["id"] for item in boot_a["accounts"] if item["mode"] == "live"]
+            if store.config().get("live"):
+                assert {"real-jimeng-1", "real-jimeng-2", "real-vidu-1", "real-libtv-1", "real-libtv-2"} <= set(real_accounts)
             page.locator("#tab-platforms").click()
             page.locator("#platform-summary [data-platform=vidu]").wait_for()
             page.locator("#tab-library").click()
@@ -640,6 +647,8 @@ def accept_lan_directory(store):
                 page.wait_for_load_state("networkidle")
 
             switch(second)
+            boot_b = page.request.get(ORIGIN + auth.API + "/bootstrap").json()
+            assert [item["id"] for item in boot_b["accounts"] if item["mode"] == "live"] == real_accounts
             assert not page.get_by_role("button", name=title, exact=True).count()
             private_tab.click()
             assert not asset.count()
@@ -848,7 +857,6 @@ def accept_platform_accounts(store, evidence):
                 page.locator(f"#platform-summary [data-platform={identifier}]").click()
                 if evidence:
                     page.screenshot(path=evidence / f"studio-platform-{identifier}.png")
-            assert all(account["mode"] == "mock" for account in page.request.get(ORIGIN + auth.API + "/bootstrap").json()["accounts"])
             headers = {"Origin":ORIGIN, "X-Workbench-Context":page.request.get(ORIGIN + auth.API + "/bootstrap").json()["context"]}
             response = page.request.post(ORIGIN + auth.API + "/account-status", data={"account":"jimeng-1"}, headers=headers)
             assert response.status == 403

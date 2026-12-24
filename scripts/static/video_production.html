@@ -12,7 +12,7 @@
   <div class="studio-brand"><span class="studio-mark" data-icon="film"></span><h1>视频制作工作台</h1></div>
   <div class="studio-account">
     <details class="vp-nav"><summary><span data-icon="menu"></span>应用</summary><nav class="app-nav" aria-label="主导航"></nav></details>
-    <div class="identity"><span id="identity"></span><button class="bar-action" id="operator-enable" hidden>启用真实制作</button><button class="bar-action" id="switch-person" hidden>切换人员</button><button class="bar-action" id="logout" hidden>退出</button></div>
+    <div class="identity"><span id="identity"></span><button class="bar-action" id="switch-person" hidden>切换人员</button><button class="bar-action" id="logout" hidden>退出</button></div>
   </div>
 </header>
 <main>
@@ -120,10 +120,6 @@
       <section id="platform-view" role="tabpanel" aria-labelledby="tab-platforms" class="workspace-view" hidden>
         <div class="section-heading view-heading"><div><p class="breadcrumb">只读接入状态</p><h2>平台与账号</h2></div></div>
         <p id="platform-status-message" class="muted" role="status"></p>
-        <section id="libtv-production" class="platform-details" hidden>
-          <h3>LibTV 制作授权</h3><p class="muted">在 LibTV 官方页面单独授权。只有平台提供免费且可核对的报价时才能确认制作。</p>
-          <div id="libtv-production-accounts" class="platform-accounts"></div>
-        </section>
         <div id="platform-summary" class="platform-summary" role="group" aria-label="平台接入概要"></div>
         <section id="platform-details" class="platform-details" hidden>
           <div class="section-heading"><div><h3 id="platform-name"></h3><p id="platform-detail-note" class="muted"></p></div><span class="muted">北京时间</span></div>
@@ -158,6 +154,11 @@
     <label>原稿（可选）<textarea id="new-source" maxlength="16000" placeholder="留空使用 N1 带货短视频模板"></textarea></label>
     <button type="submit" class="primary">建立草稿</button>
   </form>
+</dialog>
+<dialog id="libtv-authorization-dialog">
+  <div class="section-heading"><h2>LibTV 团队制作授权</h2><button type="button" data-close>关闭</button></div>
+  <p id="libtv-authorization-note"></p>
+  <a id="libtv-authorization-link" class="button" target="_blank" rel="noopener noreferrer">前往 LibTV 官方工作台</a>
 </dialog>
 <dialog id="source-dialog">
   <form id="source-form">
@@ -200,6 +201,7 @@
   <form id="confirm-form">
     <div class="section-heading"><h2>确认生成</h2><button type="button" data-close>关闭</button></div>
     <div id="plan-summary"></div><details><summary>查看将使用的镜头提示词</summary><pre id="plan-prompts"></pre></details>
+    <a id="plan-official" class="button" target="_blank" rel="noopener noreferrer" hidden>在官方平台核价并确认</a>
     <label>本次积分预算<input type="number" id="budget" min="0" max="1000000" step="any" required></label>
     <label class="check"><input id="consent" type="checkbox" required> <span id="consent-label">我确认平台、账号、数量、素材、镜头范围和积分预算</span></label>
     <button type="submit" class="primary" id="confirm-submit">确认提交</button>

@@ -9,7 +9,7 @@ from http.cookies import CookieError, SimpleCookie
 from urllib.parse import urlencode, urlsplit
 
 import requests
-from libtv_accounts import OPERATOR_ORIGIN, _operator
+from libtv_accounts import _operator
 
 PAGE = "/video-production"
 API = "/api/video-production"
@@ -63,7 +63,7 @@ def issue_session(db, tenant, subject, name, age=8 * 3600, verified=True):
 def authenticate(db, handler):
     token = current_token(handler)
     with db() as conn:
-        row = conn.execute("SELECT tenant, subject, name, verified, operator_until FROM sessions WHERE token=? AND expires>?",
+        row = conn.execute("SELECT tenant, subject, name, verified FROM sessions WHERE token=? AND expires>?",
                            (digest(token), time.time())).fetchone() if token else None
     if not row:
         raise WorkbenchError("请选择要进入的工作区", 401)
@@ -75,17 +75,7 @@ def authenticate(db, handler):
     current = digest(token)
     if context and not secrets.compare_digest(context.encode(), current.encode()):
         raise WorkbenchError("工作区已切换，请重新载入页面", 409)
-    operator_until = user.pop("operator_until") or 0
-    operator = _operator(handler) and operator_until > time.time()
-    return {**user, "context": current, "operator": operator}
-
-
-def enable_operator(db, handler, user):
-    if not _operator(handler) or handler.headers.get("Origin") != OPERATOR_ORIGIN:
-        raise WorkbenchError("请通过受保护的本机操作入口启用真实制作", 403)
-    with db() as conn:
-        conn.execute("UPDATE sessions SET operator_until=MIN(expires, ?) WHERE token=?",
-                     (time.time() + 3600, user["context"]))
+    return {**user, "context": current}
 
 
 def current_token(handler):

@@ -181,8 +181,6 @@ class Workbench:
                     init.executescript(TABLES)
                     if "verified" not in {row[1] for row in init.execute("PRAGMA table_info(sessions)")}:
                         init.execute("ALTER TABLE sessions ADD COLUMN verified INTEGER DEFAULT 0")
-                    if "operator_until" not in {row[1] for row in init.execute("PRAGMA table_info(sessions)")}:
-                        init.execute("ALTER TABLE sessions ADD COLUMN operator_until REAL")
                     init.execute("BEGIN IMMEDIATE")
                     if "product_id" not in {row[1] for row in init.execute("PRAGMA table_info(assets)")}:
                         init.execute("ALTER TABLE assets ADD COLUMN product_id TEXT")
@@ -225,7 +223,7 @@ class Workbench:
     @staticmethod
     def text_allowed(user, config):
         owners = config.get("text_owners", {}).get(user["tenant"], [])
-        return config.get("text_live") is True and (user.get("operator") is True or
+        return config.get("text_live") is True and (user.get("team_live") is True or
                 user.get("verified") is True and isinstance(owners, list) and user["subject"] in owners)
 
     def project(self, conn, user, key):
@@ -366,7 +364,7 @@ class Workbench:
     def rewrite(self, user, project, target, note, body):
         config = self.config()
         if not self.text_allowed(user, config):
-            raise WorkbenchError("请从受保护的操作员入口启用真实改写", 403)
+            raise WorkbenchError("当前工作区未启用真实改写", 403)
         limit = body.get("output_tokens")
         if body.get("confirm") is not True or type(limit) is not int or not 512 <= limit <= 1600:
             raise WorkbenchError("请确认一次计费改写及 512 至 1600 个输出 token 的预算")
@@ -613,24 +611,23 @@ class Workbench:
         for platform in platforms.CONTRACTS:
             key = "mock-" + platform
             accounts[key] = {"id": key, "binding": key, "platform": platform, "mode": "mock", "label": "模拟账号"}
-        if user.get("operator") and config.get("live") is True:
+        if user.get("team_live") and config.get("live") is True:
             for provider, homes in (("jimeng", platforms.PROFILE_HOMES), ("vidu", platforms.VIDU_PROFILE_HOMES)):
                 for profile in homes:
                     key = f"real-{provider}-{profile}"
                     accounts[key] = {"id": key, "binding": auth.digest(key)[:32], "platform": provider, "mode": "live",
                                      "profile": profile, "label": f"账号 {int(profile):02d}"}
             for slot in self.libtv_production.public_accounts():
-                if slot["status"] != "connected":
-                    continue
                 number = slot["slot"]
                 key = f"real-libtv-{number}"
                 try:
                     binding = self.libtv_production.pin(number)
                 except PoolError:
-                    continue
+                    binding = None
                 settings = config.get("libtv_production", {}).get(str(number), {})
                 accounts[key] = {**settings, "id": key, "binding": binding, "platform": "libtv", "mode": "live",
-                                 "profile": "generation", "slot": number, "label": slot["identity"]}
+                                 "profile": "generation", "slot": number, "label": f"账号 {number:02d}",
+                                 "authorization": slot["status"]}
         for record in config.get("accounts", []) if user.get("verified") else ():
             if (not isinstance(record, dict) or record.get("tenant") != user["tenant"]
                     or user["subject"] not in record.get("owners", [])):
@@ -660,6 +657,8 @@ class Workbench:
 
     def provider(self, account, action, *args, **kwargs):
         if account["platform"] == "libtv" and account.get("slot"):
+            if action == "quote" and account["binding"] is None:
+                return {"state": account["authorization"], "detail": "该 LibTV 账号需要完成一次团队制作授权"}
             try:
                 asyncio.run(self.libtv_production.refresh(account["slot"]))
                 tokens = self.libtv_production.tokens_for_binding(account["binding"])
@@ -676,11 +675,10 @@ class Workbench:
                 "asset_products": ASSET_PRODUCTS, "default_asset_product": N1_PRODUCT,
                 "live": config.get("live") is True and any(item["mode"] == "live" for item in accounts.values()),
                 "text_live": self.text_allowed(user, config),
-                "operator": user.get("operator") is True,
-                "libtv_production": self.libtv_production.public_accounts() if user.get("operator") else [],
+                "libtv_production": self.libtv_production.public_accounts() if user.get("team_live") else [],
                 "context": user["context"], "selection": not user["verified"],
                 "fixture": self.fixture(config) is not None,
-                "accounts": [{key: item.get(key) for key in ("id", "label", "mode", "platform")}
+                "accounts": [{key: item.get(key) for key in ("id", "label", "mode", "platform", "authorization")}
                              for item in accounts.values()],
                 "template": TEMPLATE_VERSION}
 
@@ -756,6 +754,7 @@ class Workbench:
         enough = price is not None and (balance is None or balance >= price)
         return {"id": key, "spec": self.public_spec(spec), "quantity": quantity, "price": price, "balance": balance,
                 "reason": quote_reason if price is None else "该账号可查询的积分余额不足" if not enough else None,
+                "official_url": platforms.OFFICIAL_WEB.get(platform) if mode == "live" and price is None else None,
                 "can_submit": mode == "mock" or config.get("live") is True and enough}
 
     @staticmethod
@@ -1058,15 +1057,14 @@ def handle(handler, parsed, workbench, serve_file, render, directory):
         query = parse_qs(parsed.query, keep_blank_values=True, max_num_fields=12)
         params = {key: values[0] for key, values in query.items()}
         lan = os.getenv("WEB_PORT") == "4003" and auth.is_lan(handler)
-        operator_entry = lan and _operator(handler)
         if method == "GET" and path == "/auth":
-            respond(handler, 200, {"oauth": bool(oauth), "selection": lan, "operator_entry": operator_entry})
+            respond(handler, 200, {"oauth": bool(oauth), "selection": lan})
             return True
         production = workbench.libtv_production
         if method == "GET" and parsed.path == production.callback:
-            browser = auth.cookie_value(handler, LIBTV_FLOW_COOKIE) if operator_entry else ""
+            browser = auth.cookie_value(handler, LIBTV_FLOW_COOKIE) if lan else ""
             if not browser:
-                raise WorkbenchError("请在发起授权的操作员浏览器中完成 LibTV 授权", 403)
+                raise WorkbenchError("请在发起授权的浏览器中完成 LibTV 授权", 403)
             try:
                 asyncio.run(production.complete(browser, parsed.query))
                 callback_status = "connected"
@@ -1102,6 +1100,7 @@ def handle(handler, parsed, workbench, serve_file, render, directory):
                                                          auth.lan_cookie("", 0)))
             return True
         user = auth.authenticate(workbench.db, handler)
+        user["team_live"] = lan
         if method == "POST":
             auth.ensure_origin(handler, config.get("oauth"), lan=not user["verified"])
             if not user["verified"] and handler.headers.get("X-Workbench-Context") != user["context"]:
@@ -1128,7 +1127,6 @@ def handle(handler, parsed, workbench, serve_file, render, directory):
                 raise WorkbenchError("找不到该内容", 404)
             if path == "/bootstrap":
                 result = workbench.bootstrap(user, config)
-                result["operator_entry"] = operator_entry
             elif path == "/platform-status":
                 result = workbench.platform_status.snapshot(config)
             elif path == "/assets":
@@ -1159,15 +1157,14 @@ def handle(handler, parsed, workbench, serve_file, render, directory):
                     return True
                 if path == "/projects":
                     result = workbench.create(user, body)
-                elif path == "/operator":
-                    if not operator_entry:
-                        raise WorkbenchError("普通内网选人仅决定工作区", 403)
-                    auth.enable_operator(workbench.db, handler, user)
-                    result = {"ok": True}
                 elif (route := re.fullmatch(r"/libtv-production/([12])/(authorize|refresh)", path)):
-                    if not operator_entry or not user["operator"]:
-                        raise WorkbenchError("请先通过受保护入口启用本次操作会话", 403)
+                    if not lan:
+                        raise WorkbenchError("请从开发版内网工作台进入", 403)
                     if route[2] == "authorize":
+                        if not _operator(handler):
+                            respond(handler, 200, {"official_url": platforms.OFFICIAL_WEB["libtv"],
+                                "detail": "LibTV 拒绝内网 HTTP OAuth 回调。可先在 LibTV 官方页面核价，并由本人确认。"})
+                            return True
                         browser = auth.secrets.token_urlsafe(32)
                         try:
                             url = asyncio.run(production.begin(int(route[1]), browser, restart=True))
