@@ -473,25 +473,27 @@ def accept_lan_directory(store):
             asset.get_by_role("button", name="预览 " + name, exact=True).click()
             page.wait_for_function("document.querySelector('#image-preview').naturalWidth === 720")
             page.locator("#media-dialog [data-close]").click()
-            held = []
-
-            def hold_first(route):
-                if parse_qs(urlsplit(route.request.url).query).get("name", [""])[0] in stopped:
-                    held.append(route)
-                else:
-                    route.continue_()
-
-            page.route("**/api/video-production/assets?*", hold_first)
+            page.evaluate("""(files) => {
+                const send = window.fetch.bind(window);
+                window.fetch = (url, options) => {
+                    const name = new URL(url, location.href).searchParams.get("name");
+                    if (!files.includes(name)) return send(url, options);
+                    const count = Number(sessionStorage.getItem("test-uploads") || "0") + 1;
+                    sessionStorage.setItem("test-uploads", count);
+                    return new Promise((_, reject) => options.signal.addEventListener("abort", () => {
+                        sessionStorage.setItem("test-upload-aborted", "1");
+                        reject(new DOMException("测试上传已取消", "AbortError"));
+                    }, {once:true}));
+                };
+            }""", stopped)
             page.locator("#asset-file").set_input_files([image_upload(stopped[0]), video_upload(stopped[1])])
-            with page.expect_request(lambda request: stopped[0] in request.url):
-                page.locator("#asset-upload-submit").click()
-            page.locator("#upload-items li[data-state=uploading]").wait_for()
-            assert len(held) == 1
+            page.locator("#asset-upload-submit").click()
+            page.wait_for_function("sessionStorage.getItem('test-uploads') === '1'")
             switch(first)
             assert not page.locator("#upload-batch").is_visible()
-            assert len(held) == 1
+            assert page.evaluate("sessionStorage.getItem('test-uploads')") == "1"
+            assert page.evaluate("sessionStorage.getItem('test-upload-aborted')") == "1"
             assert all(item["name"] not in stopped for item in page.request.get(ORIGIN + auth.API + "/assets").json())
-            page.unroute("**/api/video-production/assets?*", hold_first)
             print("PASS ordinary LAN browser A/B, asset moves, shared and private scopes, stale requests, and queued switch")
         finally:
             context.close()
