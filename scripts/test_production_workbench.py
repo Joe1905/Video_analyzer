@@ -194,6 +194,7 @@ def accept_browser(token, second_token, evidence=None):
         page.get_by_role("button", name="恢复为新版本").click()
         page.locator("#revision-label").get_by_text("版本 3").wait_for()
         if evidence:
+            page.evaluate("window.scrollTo(0, 0)")
             page.screenshot(path=evidence / "01-workbench.png")
             page.locator("#shots article").first.screenshot(path=evidence / "02-storyboard.png")
         image = io.BytesIO()
@@ -218,9 +219,9 @@ def accept_browser(token, second_token, evidence=None):
         peer_asset.get_by_role("button", name="预览").click()
         shared_page.wait_for_function("document.querySelector('#image-preview').naturalWidth === 480")
         shared_page.locator("#media-dialog [data-close]").click()
-        teammate.close()
         if evidence:
-            page.locator("#assets").screenshot(path=evidence / "03-assets.png")
+            shared_page.locator("#assets").screenshot(path=evidence / "03-assets.png")
+        teammate.close()
         print("PASS browser asset upload, N1 default, reference, scope change and preview restriction")
         for platform in platforms.CONTRACTS:
             page.locator("#platform").select_option(platform)
@@ -243,6 +244,7 @@ def accept_browser(token, second_token, evidence=None):
             page.locator("#player").evaluate("video => video.play()")
             page.wait_for_function("document.querySelector('#player').currentTime > 0")
             if evidence and platform == "vidu":
+                page.wait_for_function("document.querySelector('#player').currentTime >= 1")
                 page.locator("#player").evaluate("video => { video.pause(); }")
                 page.screenshot(path=evidence / "04-player.png")
             with page.expect_download() as download:
