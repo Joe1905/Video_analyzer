@@ -324,7 +324,7 @@ class Workbench:
                 replay = provenance.get("replay")
                 if replay and replay["source_hash"] != auth.digest(project["source"]):
                     continue
-                result.append({"id":item["fingerprint"][:12], "created":item["created"], "topic":provenance.get("topic"),
+                result.append({"id":item["fingerprint"][:12], "created":provenance.get("created"), "topic":provenance.get("topic"),
                                "segment":provenance.get("segment"), "replay":replay})
             return result
 
@@ -682,6 +682,8 @@ class Workbench:
                             raise
                         number = len(used) + 1
                         conn.execute("INSERT INTO happywan_repairs VALUES (?, ?, ?, ?, ?, 'started', NULL)", (*repair_key, number, batch))
+                        conn.execute("INSERT OR IGNORE INTO happywan_runs VALUES (?, ?, ?, ?, ?, ?)",
+                                     (*repair_key, time.time(), pack(provenance), original_response))
                         conn.execute("UPDATE happywan_runs SET original=COALESCE(original,?) WHERE project=? AND base=? AND fingerprint=?",
                                      (original_response, *repair_key))
                         conn.execute("INSERT OR REPLACE INTO happywan_failed VALUES (?, ?, ?, ?)", (*repair_key, raw))

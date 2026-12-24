@@ -322,6 +322,8 @@ def accept_ai_and_projects(origin, store, alice, bob, video, calls):
     attempts = call(path + "/happywan-failures")
     assert attempts[0]["replay"]["topic"] == body["topic"]
     call(path + "/happywan-failures", status=404, owner=bob)
+    with store.db() as conn:
+        conn.execute("DELETE FROM happywan_runs WHERE project=?", (project["id"],))
     request = attempts[0]["replay"] | {"review_token":failed["token"], "ai_repair":consent}
     preview = call(path + "/happywan", request)["happywan_review"]
     assert preview["preview"] and preview["ai"]["used"] == 1
@@ -333,6 +335,9 @@ def accept_ai_and_projects(origin, store, alice, bob, video, calls):
     assert result["head"] == 2 and result["source"] == "保留原稿"
     prompt = result["versions"][0]["happywan"]["parts"][0]["text"]
     assert "「A」" in prompt and "「B」" in prompt and "「C」" in prompt and "「D」" in prompt
+    with store.db() as conn:
+        raw = conn.execute("SELECT original FROM happywan_runs WHERE project=? AND base=1", (project["id"],)).fetchone()[0]
+        assert json.loads(raw)["parts"][0]["timeline"][2]["voice"]["language"] == "西语"
     revision = call(path + "/happywan", body | {"base":2, "segment":1, "instruction":"修订配对占位",
                                                "ai_repair":consent})["happywan_review"]
     assert revision["preview"] and revision["ai"]["used"] == 1 and call(path)["head"] == 2
