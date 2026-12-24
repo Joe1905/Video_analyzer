@@ -452,7 +452,7 @@ def accept_browser(store, token, second_token, evidence=None):
         page.locator("#project-title").get_by_text("浏览器验收 · N1").wait_for()
         seed_legacy(store, created.value.json())
         page.get_by_role("button", name="浏览器验收 · N1", exact=True).click()
-        page.locator("#legacy-editor summary").click()
+        page.locator("#legacy-editor > summary").click()
         page.get_by_role("button", name="镜头 2", exact=True).click()
         assert page.locator("#shot-heading").inner_text() == "镜头 2"
         assert page.locator("#shot-edit textarea").count() == 3
@@ -808,7 +808,7 @@ def capture_studio(store, media, evidence):
             page.locator("#project-title").get_by_text("N1 取餐柜台短片").wait_for()
             seed_legacy(store, created.value.json())
             page.get_by_role("button", name="N1 取餐柜台短片", exact=True).click()
-            page.locator("#legacy-editor summary").click()
+            page.locator("#legacy-editor > summary").click()
             page.locator("#shot-heading").get_by_text("镜头 1", exact=True).wait_for()
             page.locator("#tab-library").click()
             page.locator("#open-upload").click()
