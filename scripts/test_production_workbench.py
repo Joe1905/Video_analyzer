@@ -696,6 +696,9 @@ def accept_platform_accounts(store, evidence):
                     print("READ_ONLY", identifier, account["label"], result["state"], result["balance"], result["checked_at"])
                     page.get_by_role("button", name=f'刷新 {platform["label"]} {account["label"]}', exact=True).wait_for()
                 assert page.locator("#platform-simulation").is_visible()
+            for platform in snapshots:
+                identifier = platform["id"]
+                page.locator(f"#platform-summary [data-platform={identifier}]").click()
                 if evidence:
                     page.screenshot(path=evidence / f"studio-platform-{identifier}.png")
             assert all(account["mode"] == "mock" for account in page.request.get(ORIGIN + auth.API + "/bootstrap").json()["accounts"])
@@ -744,10 +747,10 @@ def main():
         accept_api(store, alice, bob, outsider)
         accept_browser(token, second_token, evidence)
         accept_lan_directory(store)
-        if evidence and os.getenv("WORKBENCH_VISUAL_DIR"):
-            capture_studio(store, Path(os.environ["WORKBENCH_VISUAL_DIR"]), evidence)
         if os.getenv("WORKBENCH_PLATFORM_PROOF") == "1":
             accept_platform_accounts(store, evidence)
+        if evidence and os.getenv("WORKBENCH_VISUAL_DIR"):
+            capture_studio(store, Path(os.environ["WORKBENCH_VISUAL_DIR"]), evidence)
         if evidence:
             print("EVIDENCE", evidence)
     finally:

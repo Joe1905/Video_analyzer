@@ -84,6 +84,7 @@ class PlatformStatus:
                            "configured":sum(account["configured"] for account in accounts),
                            "connected":sum(account["state"] == "connected" for account in accounts),
                            "unconnected":sum(account["state"] == "unconnected" for account in accounts),
+                           "unknown":sum(account["state"] == "unknown" for account in accounts),
                            "simulation":{"label":"模拟账号", "mode":"mock", "state":"mock"}})
         return result
 

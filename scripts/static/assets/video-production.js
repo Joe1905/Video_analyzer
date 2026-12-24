@@ -620,12 +620,14 @@
     $("platform-at-a-glance").replaceChildren(...platformDirectory.map(platform => {
       const launch = button("", () => { platformFocus = platform.id; showView("platforms", true); });
       launch.title = platform.label + " " + platform.method + " 接入详情";
-      launch.append(node("span", platform.label), node("small", platform.connected + "/" + platform.configured + " 已连接"));
+      launch.append(node("span", platform.label), node("small", platform.unknown === platform.configured && platform.unknown
+        ? platform.unknown + " 待核验" : platform.connected + "/" + platform.configured + " 已连接"));
       return launch;
     }));
     $("platform-summary").replaceChildren(...platformDirectory.map(platform => {
       const pick = button("", () => {
         platformFocus = platform.id;
+        $("platform-status-message").textContent = "";
         drawPlatformStatus();
         $("platform-summary").querySelector('[aria-pressed="true"]')?.focus();
       });
@@ -634,8 +636,10 @@
       pick.setAttribute("aria-pressed", String(platform === current));
       const name = node("span", undefined, "platform-card-name");
       name.append(node("strong", platform.label), node("span", platform.method, "status-pill"));
+      const pending = [platform.unconnected ? platform.unconnected + " 未授权" : "",
+        platform.unknown ? platform.unknown + " 待核验" : ""].filter(Boolean);
       pick.append(name, node("span", platform.connected + " / " + platform.configured + " 已连接", "platform-count"),
-        node("small", platform.unconnected ? platform.unconnected + " 未授权" : "真实账号"));
+        node("small", pending.join(" · ") || "真实账号"));
       return pick;
     }));
     $("platform-details").hidden = !current;
@@ -665,7 +669,7 @@
         await loadPlatformStatus();
         if (view === "platforms" && platformFocus === account.platform) {
           $("platform-status-message").textContent = result.cached ? "刚核验过该账号，已显示最新记录。"
-            : account.label + " · " + accountStates[result.state];
+            : current.label + " " + account.label + " · " + accountStates[result.state];
           $("platform-accounts").querySelector('[data-account="' + account.id + '"] button')?.focus();
         }
       });
