@@ -33,9 +33,9 @@ docker-compose -p short-video-analyzer-dev -f docker-compose.yml -f docker-compo
 
 ## 团队平台授权
 
-即梦和 Vidu 复用服务器现有团队授权。LibTV 在「平台与账号 → LibTV」点击对应账号的「制作授权」或「续授权」。首次授权者下载一次性助手并在自己的电脑运行 `py libtv_team_authorize.py`（macOS/Linux 使用 `python3 libtv_team_authorize.py`），粘贴工作台显示的十分钟连接码。助手打开 LibTV 官方同意页。若该账号位已有只读身份，请在官方页用同一账号登录。授权完成后返回普通工作台，所有内网选人会话复用该团队账号。无需 SSH，临时本机回调只在授权时监听，访问工作台始终用 4003 内网地址。
+即梦和 Vidu 复用服务器现有团队授权。LibTV 在「平台与账号 → LibTV」点击对应账号的「制作授权」或「续授权」，由浏览器打开官方同意页。使用该账号位已有的 LibTV 身份完成一次授权后，服务器保存团队凭据，所有内网工作区即可使用。
 
-LibTV 注册接口返回 `invalid_redirect_uri` 拒绝局域网 HTTP 回调，公开元数据未提供设备码授权。助手使用官方接受的 OAuth 原生回调 `http://127.0.0.1:44013`。一次性回调按状态校验，PKCE verifier、OAuth 客户端配置、访问令牌和刷新令牌留在服务端。下载助手需要先在 4003 选人。
+LibTV 拒绝当前内网 HTTP 回调，公开元数据未提供设备码授权。启用服务端授权需要负责人提供可从浏览器访问、有可信证书且被 LibTV 接受的 HTTPS 域名。在 `runtime.json` 中设置 `libtv_oauth_origin` 为该 HTTPS 源，反代 `/api/video-production/libtv-production/start` 及以 `/api/video-production/libtv-production/oauth/` 开头的回调到 `127.0.0.1:4003`，保留配置域名作为 `Host`，覆盖 `X-Forwarded-Proto` 为 `https`，关闭这两条路由的访问日志。开发版校验实际代理对端、一次性状态、HTTPS 浏览器 Cookie 和 PKCE。现有工作台与素材路由继续走内网。
 
 在项目的「脚本」选「选题或原稿」直接写作，或选「参考视频」使用素材库中可使用的视频。符合当前素材版本的已有分析会复用。首次理解使用现有 `VISION_API_KEY` 和视频理解配置，需单独确认视频调用。文本写作需确认一次文本调用与 token 上限。结果保存为当前项目的新版本，每段可复制或下载 Markdown。超出 45 秒的提示词分段从 0 秒开始。可单独修订某段，其他段保留。原稿仍可编辑和复用。已有镜头在「旧版分镜」折叠区，仍可编辑，并可从「版本记录」恢复。
 

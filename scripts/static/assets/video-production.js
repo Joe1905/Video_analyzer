@@ -191,8 +191,10 @@
     const libtv = new URLSearchParams(location.search).get("libtv");
     if (libtv) {
       showView("platforms");
-      message(libtv === "connected" ? "已保存 LibTV 制作授权，可检查授权和报价能力。"
-        : "LibTV 制作授权未完成，请核对官方授权页面后重试。", libtv !== "connected");
+      const feedback = {connected:"已保存 LibTV 团队制作授权，可检查授权和报价能力。",
+        redirect_unavailable:"LibTV 无法登记当前 HTTPS 回调，请由管理员核对域名、代理和官方允许的回调地址。",
+        unavailable:"LibTV 制作授权未完成，请在同一浏览器使用该账号位原账号重试。"};
+      message(feedback[libtv] || feedback.unavailable, libtv !== "connected");
       history.replaceState(null, "", location.pathname);
     } else {
       showView("library");
@@ -910,14 +912,14 @@
   }
   async function beginLibtv(account) {
     const result = await api("/libtv-production/" + account.slot + "/authorize", {});
-    $("libtv-authorization-note").textContent = "LibTV 要求在授权者本机完成官方浏览器回调。下载并运行助手，粘贴连接码，再在自动打开的官方页面同意授权。完成一次后，团队成员直接使用账号。";
-    $("libtv-authorization-code").value = result.connection_code;
-    $("libtv-authorization-helper").href = result.helper;
+    if (result.url) {
+      location.assign(result.url);
+      return;
+    }
+    $("libtv-authorization-note").textContent = result.detail;
     $("libtv-authorization-link").href = result.official_url;
     openDialog("libtv-authorization-dialog");
   }
-  $("libtv-authorization-code").onclick = event => event.target.select();
-  $("libtv-authorization-dialog").onclose = () => { $("libtv-authorization-code").value = ""; };
   function drawRefs() {
     const contract = app?.platforms[$("platform").value];
     if (!contract) return;

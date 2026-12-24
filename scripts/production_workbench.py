@@ -4,6 +4,7 @@ import asyncio
 import json
 import os
 import re
+import ssl
 import shutil
 import sqlite3
 import subprocess
@@ -13,7 +14,7 @@ import time
 import uuid
 from contextlib import closing, contextmanager
 from pathlib import Path
-from urllib.parse import parse_qs
+from urllib.parse import parse_qs, urlencode, urlsplit
 
 from production_auth import API, PAGE, SESSION, STATE, WorkbenchError
 import production_auth as auth
@@ -50,7 +51,8 @@ ASSET_PRODUCTS = {N1_PRODUCT: "NeuroBuddie N1"}
 ASSET_TYPES = {"jpg": "image", "jpeg": "image", "png": "image", "mp4": "video"}
 MAX_UPLOAD = 50 * 1024 * 1024
 LIBTV_PRODUCTION = API + "/libtv-production"
-LIBTV_NATIVE_ORIGIN = "http://127.0.0.1:44013"
+LIBTV_BROWSER = "video_production_libtv"
+LAN_WORKBENCH = "http://192.168.1.254:4003" + PAGE
 LIBTV_SCOPES = (READ_SCOPE, "libtv:project:read", "libtv:task:write")
 TABLES = """
 CREATE TABLE IF NOT EXISTS sessions(token TEXT PRIMARY KEY, tenant TEXT, subject TEXT, name TEXT, expires REAL,
@@ -172,7 +174,6 @@ class Workbench:
         self.root = data_dir / "production-workbench"
         self.pool = pool
         self.libtv_production = LibTVAccounts(self.root / "libtv-production", page=LIBTV_PRODUCTION, scopes=LIBTV_SCOPES,
-                                             origin=LIBTV_NATIVE_ORIGIN,
                                              expected_subject=pool.subject_for_slot if pool else None)
         self.initialize_lock = threading.Lock()
         self.asset_lock = threading.RLock()
@@ -871,40 +872,38 @@ class Workbench:
             return {"state": "mock", "detail": "受控模拟，不调用平台"}
         return self.provider(account, "status", refresh=True)
 
-    def libtv_handoff(self, slot):
+    def libtv_handoff(self, slot, config):
+        origin = libtv_https_origin(config)
+        if not origin:
+            return {"official_url": platforms.OFFICIAL_WEB["libtv"],
+                    "detail": "LibTV 不接受当前内网 HTTP 回调。团队授权等待管理员提供并核验 LibTV 接受的 HTTPS 回调域名和反代。已有授权仍可用。"}
         code = auth.secrets.token_urlsafe(32)
         with self.db() as conn:
             conn.execute("DELETE FROM libtv_handoffs WHERE expires<=?", (time.time(),))
             conn.execute("INSERT INTO libtv_handoffs(token,slot,expires) VALUES (?,?,?)",
                          (auth.digest(code), slot, time.time() + 600))
-        return {"connection_code": code, "helper": LIBTV_PRODUCTION + "/helper",
-                "official_url": platforms.OFFICIAL_WEB["libtv"]}
+        return {"url": origin + LIBTV_PRODUCTION + "/start?" + urlencode({"ticket": code})}
 
-    def libtv_native(self, action, body):
-        code = body.get("connection_code")
+    def libtv_bridge(self, action, code, origin, query=""):
         if not isinstance(code, str) or not re.fullmatch(r"[A-Za-z0-9_-]{43}", code):
-            raise WorkbenchError("连接码无效，请回到工作台重新发起授权", 400)
+            raise WorkbenchError("授权会话无效，请回到工作台重新发起", 400)
         token = auth.digest(code)
-        if action == "complete":
-            query = body.get("callback")
-            if not isinstance(query, str) or not 1 <= len(query) <= 6144:
-                raise WorkbenchError("LibTV 回调参数不完整", 400)
+        if action == "complete" and not 1 <= len(query) <= 6144:
+            raise WorkbenchError("LibTV 回调参数不完整", 400)
         with self.db() as conn:
             if action == "start":
-                cursor = conn.execute("UPDATE libtv_handoffs SET started=1 WHERE token=? AND expires>? RETURNING slot",
+                cursor = conn.execute("UPDATE libtv_handoffs SET started=1 WHERE token=? AND expires>? AND started=0 RETURNING slot",
                                       (token, time.time()))
             else:
                 cursor = conn.execute("DELETE FROM libtv_handoffs WHERE token=? AND expires>? AND started=1 RETURNING slot",
                                       (token, time.time()))
             rows = cursor.fetchall()
         if not rows:
-            raise WorkbenchError("连接码已使用或过期，请回到工作台重新发起授权", 409)
+            raise WorkbenchError("授权会话已使用或过期，请回到工作台重新发起", 409)
         try:
             if action == "start":
-                url = asyncio.run(self.libtv_production.begin(rows[0]["slot"], token))
-                return {"url": url, "callback_path": self.libtv_production.callback}
+                return asyncio.run(self.libtv_production.begin(rows[0]["slot"], token, origin=origin))
             asyncio.run(self.libtv_production.complete(token, query))
-            return {"ok": True}
         except PoolError:
             raise
         except Exception as exc:
@@ -1310,6 +1309,24 @@ def request_json(handler, length):
     return value
 
 
+def libtv_https_origin(config):
+    origin = config.get("libtv_oauth_origin")
+    if not isinstance(origin, str):
+        return ""
+    url = urlsplit(origin)
+    if (url.scheme != "https" or not re.fullmatch(r"[a-z0-9][a-z0-9.-]*\.[a-z]{2,}", url.netloc)
+            or url.path or url.query or url.fragment):
+        return ""
+    return origin
+
+
+def is_libtv_bridge(handler, origin):
+    if not origin or handler.headers.get_all("Host") != [urlsplit(origin).netloc]:
+        return False
+    return (isinstance(getattr(handler, "connection", None), ssl.SSLSocket) or
+            handler.client_address[0] in {"127.0.0.1", "::1"} and handler.headers.get_all("X-Forwarded-Proto") == ["https"])
+
+
 def handle(handler, parsed, workbench, serve_file, render, directory):
     if parsed.path == PAGE and handler.command in {"GET", "HEAD"}:
         respond(handler, 200, render(), html=True)
@@ -1327,10 +1344,27 @@ def handle(handler, parsed, workbench, serve_file, render, directory):
         if method == "GET" and path == "/auth":
             respond(handler, 200, {"oauth": bool(oauth), "selection": lan})
             return True
-        if method == "POST" and (native := re.fullmatch(r"/libtv-production/native/(start|complete)", path)):
-            if not lan or handler.headers.get("Origin") or handler.headers.get_all("X-Workbench-LibTV-Native") != ["1"]:
-                raise WorkbenchError("请使用本机授权助手连接内网工作台", 403)
-            respond(handler, 200, workbench.libtv_native(native[1], request_json(handler, request_length(handler))))
+        callback = workbench.libtv_production.callback
+        if method == "GET" and parsed.path in {LIBTV_PRODUCTION + "/start", callback}:
+            origin = libtv_https_origin(config)
+            if os.getenv("WEB_PORT") != "4003" or not is_libtv_bridge(handler, origin):
+                raise WorkbenchError("请通过已配置的 LibTV HTTPS 服务端回调入口授权", 403)
+            if parsed.path.endswith("/start"):
+                ticket = params.get("ticket") if len(query.get("ticket", [])) == 1 else None
+                try:
+                    destination = workbench.libtv_bridge("start", ticket, origin)
+                except (PoolError, WorkbenchError):
+                    respond(handler, 303, location=LAN_WORKBENCH + "?libtv=redirect_unavailable")
+                    return True
+                respond(handler, 303, location=destination, cookies=(auth.cookie(LIBTV_BROWSER, ticket, 600, callback),))
+            else:
+                try:
+                    workbench.libtv_bridge("complete", auth.cookie_value(handler, LIBTV_BROWSER), origin, parsed.query)
+                    status = "connected"
+                except (PoolError, WorkbenchError):
+                    status = "unavailable"
+                respond(handler, 303, location=LAN_WORKBENCH + "?libtv=" + status,
+                        cookies=(auth.cookie(LIBTV_BROWSER, "", 0, callback),))
             return True
         if lan and method == "GET" and path == "/directory":
             respond(handler, 200, [{key: entry[key] for key in ("id", "name", "avatarUrl")}
@@ -1386,10 +1420,6 @@ def handle(handler, parsed, workbench, serve_file, render, directory):
                 raise WorkbenchError("找不到该内容", 404)
             if path == "/bootstrap":
                 result = workbench.bootstrap(user, config)
-            elif path == "/libtv-production/helper" and lan:
-                file = Path(__file__).with_name("libtv_team_authorize.py")
-                serve_file(handler, file, "text/plain", file.name, file.stat().st_size, download=True, cache_control="private, no-store")
-                return True
             elif path == "/platform-status":
                 result = workbench.platform_status.snapshot(config)
             elif path == "/assets":
@@ -1424,7 +1454,7 @@ def handle(handler, parsed, workbench, serve_file, render, directory):
                     if not lan:
                         raise WorkbenchError("请从开发版内网工作台进入", 403)
                     if route[2] == "authorize":
-                        result = workbench.libtv_handoff(int(route[1]))
+                        result = workbench.libtv_handoff(int(route[1]), config)
                     else:
                         asyncio.run(workbench.libtv_production.refresh(int(route[1])))
                         result = {"accounts": workbench.libtv_production.public_accounts()}

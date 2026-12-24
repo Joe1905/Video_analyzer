@@ -193,30 +193,33 @@ def accept_operator_jobs():
     print("PASS shared account pool, explicit budget, batch idempotency and old jobs never submitted")
 
 
-def accept_libtv_native():
+def accept_libtv_https():
     with TemporaryDirectory() as directory:
         workspace = Workbench(Path(directory))
-        code = workspace.libtv_handoff(2)["connection_code"]
+        origin = "https://approved-video.example"
+        unconfigured = workspace.libtv_handoff(2, {})
+        assert "url" not in unconfigured and unconfigured["official_url"].startswith("https://www.liblib.tv")
+        incoming = workspace.libtv_handoff(2, {"libtv_oauth_origin": origin})["url"]
+        code = parse_qs(urlsplit(incoming).query)["ticket"][0]
         callback = "state=fixture-state&code=fixture-code"
         with patch.object(workspace.libtv_production, "begin", AsyncMock(return_value="https://mcp.liblib.tv/authorize")) as start, \
              patch.object(workspace.libtv_production, "complete", AsyncMock()) as complete:
-            payload = {"connection_code":code, "callback":callback}
             try:
-                workspace.libtv_native("complete", payload)
+                workspace.libtv_bridge("complete", code, origin, callback)
                 raise AssertionError("Completion before start unexpectedly succeeded")
             except WorkbenchError as error:
                 assert error.status == 409
-            result = workspace.libtv_native("start", {"connection_code":code})
-            assert result["url"] == "https://mcp.liblib.tv/authorize"
-            start.assert_awaited_once_with(2, auth.digest(code))
-            assert workspace.libtv_native("complete", payload) == {"ok":True}
+            result = workspace.libtv_bridge("start", code, origin)
+            assert result == "https://mcp.liblib.tv/authorize"
+            start.assert_awaited_once_with(2, auth.digest(code), origin=origin)
+            workspace.libtv_bridge("complete", code, origin, callback)
             complete.assert_awaited_once_with(auth.digest(code), callback)
             try:
-                workspace.libtv_native("complete", payload)
+                workspace.libtv_bridge("complete", code, origin, callback)
                 raise AssertionError("Callback replay unexpectedly succeeded")
             except WorkbenchError as error:
                 assert error.status == 409
-    print("PASS LibTV unauthenticated handoff rejected, account fixed and callback consumed once")
+    print("PASS LibTV HTTPS handoff, unavailable-domain message, account binding and callback replay")
 
 
 def accept_source_draft():
@@ -959,7 +962,7 @@ def main():
         accept_asset_migration()
         accept_local_contracts(store)
         accept_operator_jobs()
-        accept_libtv_native()
+        accept_libtv_https()
         accept_source_draft()
         accept_platform_totals()
         accept_api(store, alice, bob, outsider)

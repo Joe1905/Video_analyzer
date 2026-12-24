@@ -194,7 +194,8 @@ class LibTVAccounts:
         self.scopes = tuple(scopes)
         self.origin = origin
         self.expected_subject = expected_subject
-        self.callback = f"{page}/oauth/{issuer_hash(ISSUER)}/callback"
+        self.redirect_path = page + "/oauth/{issuer_hash}/callback"
+        self.callback = self.redirect_path.format(issuer_hash=issuer_hash(ISSUER))
         self.steps = OAuthSteps()
         self.context = StepContext(
             server_url=MCP_URL,
@@ -204,7 +205,7 @@ class LibTVAccounts:
                 issuer=ISSUER,
                 resource=MCP_URL,
                 scopes=list(self.scopes),
-                redirect_uri=origin + page + "/oauth/{issuer_hash}/callback",
+                redirect_uri=origin + self.redirect_path,
                 token_timeout=12,
             ),
         )
@@ -267,7 +268,8 @@ class LibTVAccounts:
                 })
             return result
 
-    async def begin(self, slot, browser, *, restart=False):
+    async def begin(self, slot, browser, *, restart=False, origin=None):
+        origin = origin or self.origin
         with self.slot_locks[slot]:
             with self.lock:
                 account = self._read().get(str(slot))
@@ -289,15 +291,16 @@ class LibTVAccounts:
             ):
                 raise PoolError("LibTV 官方 OAuth 元数据已变更，暂不能发起授权", HTTPStatus.BAD_GATEWAY)
             existing = Tokens.model_validate(account["tokens"]).client if account and account["tokens"] else None
-            if self.origin != OPERATOR_ORIGIN:
-                existing = None  # Older production clients may have registered a different loopback URI.
+            if origin != OPERATOR_ORIGIN:
+                existing = None  # A registered client is reusable only with its original redirect URI.
             if existing and existing.client_secret_expires_at and existing.client_secret_expires_at <= time.time():
                 existing = None
-            context = replace(self.context, reusable_client=existing)
+            settings = replace(self.context.settings, redirect_uri=origin + self.redirect_path)
+            context = replace(self.context, settings=settings, reusable_client=existing)
             client = await self.steps.get_client(context, discovery, list(self.scopes))
             pending = await self.steps.start_authorization(context, discovery, client, list(self.scopes))
             with self.lock:
-                self.pending[slot] = (browser, pending)
+                self.pending[slot] = (browser, pending, context, origin)
             return pending.url
 
     def cancel(self, slot, browser):
@@ -326,10 +329,10 @@ class LibTVAccounts:
                 if self._active_pending(slot) is not current:
                     raise PoolError("此授权链接已失效，请返回账号池重新发起", stage="callback", kind="browser_or_state")
                 del self.pending[slot]
-            _, pending = current
+            _, pending, context, origin = current
             try:
                 tokens = await self.steps.finish_authorization(
-                    self.context, pending, self.origin + self.callback + "?" + callback_query
+                    context, pending, origin + self.callback + "?" + callback_query
                 )
             except AuthorizationFailedError as exc:
                 if exc.reason not in TOKEN_REFUSALS:
