@@ -132,10 +132,6 @@ def source_shots(source, salt):
     return script_value(shots)
 
 
-def template_shot(shot):
-    return any(shot["visual"] == part[1] and shot["dialogue"] == part[2] for part in DEFAULT_SHOTS)
-
-
 def asset_product(value):
     if value is None or value == "":
         return None
@@ -227,8 +223,10 @@ class Workbench:
         return user.get("verified") is True and isinstance(matches, list) and user["subject"] in matches
 
     @staticmethod
-    def paid(user):
-        return user.get("operator") is True or user.get("verified") is True
+    def text_allowed(user, config):
+        owners = config.get("text_owners", {}).get(user["tenant"], [])
+        return config.get("text_live") is True and (user.get("operator") is True or
+                user.get("verified") is True and isinstance(owners, list) and user["subject"] in owners)
 
     def project(self, conn, user, key):
         row = conn.execute("SELECT * FROM projects WHERE id=? AND tenant=? AND owner=?",
@@ -367,7 +365,7 @@ class Workbench:
 
     def rewrite(self, user, project, target, note, body):
         config = self.config()
-        if config.get("text_live") is not True or not self.paid(user):
+        if not self.text_allowed(user, config):
             raise WorkbenchError("请从受保护的操作员入口启用真实改写", 403)
         limit = body.get("output_tokens")
         if body.get("confirm") is not True or type(limit) is not int or not 512 <= limit <= 1600:
@@ -676,8 +674,8 @@ class Workbench:
         return {"name": user["name"], "projects": self.projects(user), "platforms": platforms.CONTRACTS,
                 "ratios": platforms.RATIOS, "visibility": VISIBILITY, "manage": self.can_manage(user, config),
                 "asset_products": ASSET_PRODUCTS, "default_asset_product": N1_PRODUCT,
-                "live": self.paid(user) and config.get("live") is True,
-                "text_live": self.paid(user) and config.get("text_live") is True,
+                "live": config.get("live") is True and any(item["mode"] == "live" for item in accounts.values()),
+                "text_live": self.text_allowed(user, config),
                 "operator": user.get("operator") is True,
                 "libtv_production": self.libtv_production.public_accounts() if user.get("operator") else [],
                 "context": user["context"], "selection": not user["verified"],
@@ -717,7 +715,7 @@ class Workbench:
             project = self.project(conn, user, body.get("project"))
             if body.get("revision") != project["head"]:
                 raise WorkbenchError("请先加载并保存最新脚本", 409)
-            row = conn.execute("SELECT script, source_hash FROM revisions WHERE project=? AND number=?",
+            row = conn.execute("SELECT script FROM revisions WHERE project=? AND number=?",
                                (project["id"], project["head"])).fetchone()
             shots = json.loads(row["script"])
             selected = body.get("shots")
@@ -726,10 +724,6 @@ class Workbench:
                 raise WorkbenchError("请选择至少一个有效镜头")
             shots = [shot for shot in shots if shot["id"] in selected]
             source_hash = auth.digest(project["source"])
-            custom_source = project["source"] != SOURCE_FILE.read_text(encoding="utf-8")
-            if (row["source_hash"] and row["source_hash"] != source_hash
-                    or custom_source and any(template_shot(shot) for shot in shots)):
-                raise WorkbenchError("所选分镜仍为模板镜头或原稿已更新，请先从原稿拆分镜或编辑镜头画面和对白", 409)
             refs = self.refs(conn, user, body.get("refs", []), platform, config)
         if len(shots) * spec["count"] > 6:
             raise WorkbenchError("每次最多提交 6 个独立片段")

@@ -318,11 +318,10 @@
     const changed = splitHash && !split;
     $("source-state").textContent = split ? "当前分镜从原稿拆出" : changed ? "原稿已更新" : detail.custom_source ? "原稿与当前分镜独立" : "N1 模板分镜";
     $("source-description").textContent = split ? "可逐镜修改画面、对白和生成提示词。" : changed
-      ? "当前分镜基于旧原稿，请重新拆分镜。" : detail.custom_source
-      ? "当前版本可能仍含模板镜头。可从原稿拆分镜，也可手动编辑。" : "使用 N1 示例内容，可编辑或换成自己的原稿。";
+      ? "当前分镜基于较早的原稿。" : detail.custom_source
+      ? "当前分镜可能含 N1 模板内容，可手动编辑。" : "使用 N1 示例内容，可编辑或换成自己的原稿。";
     $("generation-source-note").hidden = !changed && (!detail.custom_source || split);
-    $("generation-source-note").textContent = changed ? "原稿有更新，请返回分镜重新拆镜。"
-      : "此版本尚未应用原稿拆镜。请先核对所选镜头的画面和对白。";
+    $("generation-source-note").textContent = "请在确认单核对实际提交的画面、对白和提示词。";
     drawProjects();
     drawShots();
     drawScope();

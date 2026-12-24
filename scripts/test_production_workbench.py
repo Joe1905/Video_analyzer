@@ -182,11 +182,7 @@ def accept_source_draft():
         shot = original["versions"][0]["shots"][0]["id"]
         plan = {"project":key, "revision":1, "account":"mock-jimeng", "model":"Seedance_2.5",
                 "ratio":"9:16", "size":"720p", "duration":5, "count":1, "shots":[shot]}
-        try:
-            store.plan(user, plan)
-            raise AssertionError("untouched template accepted")
-        except WorkbenchError as error:
-            assert error.status == 409
+        assert store.plan(user, plan)["can_submit"]
         text = "镜头1：走向吧台并抬头查看指示牌。\n字幕：这里是哪里？\n\n镜头2：从侧面拍下关门和整理桌面的动作。"
         saved = store.source(user, key, {**context, "source":text}, "source")
         context["source_hash"] = saved["source_hash"]
@@ -199,12 +195,8 @@ def accept_source_draft():
         assert store.plan(user, {**plan, "revision":2, "shots":[preview["shots"][0]["id"]]})["can_submit"]
         changed = store.source(user, key, {"base":2, "source_hash":saved["source_hash"], "source":text + "\n补充镜头说明"}, "source")
         assert changed["head"] == 2
-        try:
-            store.plan(user, {**plan, "revision":2, "shots":[preview["shots"][0]["id"]]})
-            raise AssertionError("old split accepted after source changed")
-        except WorkbenchError as error:
-            assert error.status == 409
-    print("PASS source edit, free split preview, reversible version and unprocessed-template guard")
+        assert store.plan(user, {**plan, "revision":2, "shots":[preview["shots"][0]["id"]]})["can_submit"]
+    print("PASS source editing, reversible history and optional split preview")
 
 
 def accept_platform_totals():
@@ -414,7 +406,7 @@ def accept_browser(token, second_token, evidence=None):
         page.get_by_role("button", name="镜头 1", exact=True).click()
         page.get_by_role("button", name="重制此镜头").click()
         page.locator("#rewrite-note").fill("保留取餐窗口，开头改成顾客看收据。")
-        page.get_by_role("button", name="重制并保存版本").click()
+        page.get_by_role("button", name="记录重制要求").click()
         page.locator("#revision-label").get_by_text("版本 3").wait_for()
         page.get_by_role("button", name="版本记录").click()
         page.locator("#comparison article[data-changed=true]").first.wait_for()
@@ -880,10 +872,11 @@ def main():
     other_tenant = acceptance_tenant + "-other"
     config_path = store.root / "runtime.json"
     original = store.config()
-    assert not original.get("live") and not original.get("text_live") and not original.get("oauth")
+    assert not original.get("oauth"), "This suite exercises the 4003 LAN test sessions"
     with store.db():
         pass
-    config = {**original, "mock_fixture": FIXTURE, "asset_managers": {acceptance_tenant: ["alice"]}}
+    config = {**original, "mock_fixture": FIXTURE,
+              "asset_managers": {**original.get("asset_managers", {}), acceptance_tenant: ["alice"]}}
     temp = config_path.with_suffix(".acceptance")
     temp.touch(mode=0o600, exist_ok=False)
     temp.write_text(json.dumps(config), encoding="utf-8")
@@ -913,7 +906,9 @@ def main():
     finally:
         cleanup_tenant(store, acceptance_tenant)
         cleanup_tenant(store, other_tenant)
-        config_path.write_text(json.dumps({**original, "mock_fixture": FIXTURE}), encoding="utf-8")
+        temp.touch(mode=0o600, exist_ok=False)
+        temp.write_text(json.dumps(original), encoding="utf-8")
+        temp.replace(config_path)
 
 
 if __name__ == "__main__":
