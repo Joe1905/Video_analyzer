@@ -19,6 +19,8 @@ LOGIN_SECONDS = 240
 _login_guard = threading.Lock()
 _logins = {}
 PENDING = "pending-login"
+PRICE_UNAVAILABLE = "LibTV CLI 不提供可核验的单次报价，工作台无法确认预算并提交。"
+PERSONAL_ONLY = "个人空间已登录。供他人使用该账号需 LibTV 书面同意。"
 
 
 def active_config(directory):
@@ -58,6 +60,8 @@ def finish_login(login, executable, directory, env, stage):
         login["state"] = "team_required"
         if status.get("team_scope"):
             login["state"] = activate_team(executable, directory, env, status, login["expected_team"])
+        elif not login["expected_team"] and has_only_personal_space(executable, pending, env):
+            login["state"] = "personal_connected"
     except (OSError, subprocess.TimeoutExpired):
         login["state"] = "verification_required" if (directory / PENDING / "credentials.json").is_file() else "ended"
     finally:
@@ -181,6 +185,36 @@ def pending_account(executable, pending, env):
     return account_state(executable, pending, {**env, "LIBTV_CONFIG_DIR":str(pending)})
 
 
+def listed_accounts(result):
+    for row in rows(result.stdout):
+        data = row.get("data", row)
+        entries = data.get("accounts", []) if isinstance(data, dict) else data
+        if isinstance(entries, list):
+            yield from (entry for entry in entries if isinstance(entry, dict))
+
+
+def only_personal_space(entries):
+    return len(entries) == 1 and str(entries[0].get("accountType")) == "1" and not team_id(entries[0])
+
+
+def has_only_personal_space(executable, pending, env):
+    credentials = pending / "credentials.json"
+    if not credentials.is_file() or credentials.is_symlink() or credentials.stat().st_mode & 0o077:
+        return False
+    result = invoke(executable, pending, {**env, "LIBTV_CONFIG_DIR":str(pending)}, ["account", "list"])
+    return result.returncode == 0 and only_personal_space(list(listed_accounts(result)))
+
+
+def observed_account(message, executable, directory, env):
+    status = account_state(executable, directory, env)
+    pending = directory / PENDING
+    if status.get("team_scope") or not (pending / "credentials.json").is_file():
+        return status
+    if not message.get("team_id") and has_only_personal_space(executable, pending, env):
+        return {"state":"personal_connected", "pending_login":True, "detail":PERSONAL_ONLY}
+    return {"state":"team_required", "pending_login":True, "detail":"LibTV 登录已保留，请从安全入口查看可用空间"}
+
+
 def activate_team(executable, directory, env, status, wanted):
     current_config = active_config(directory)
     previous = current_config / "credentials.json"
@@ -221,23 +255,22 @@ def pending_teams(message, executable, directory, env):
     result = invoke(executable, pending, private_env, ["account", "list"])
     if result.returncode:
         return {"state":"verification_required", "detail":"登录成果已保留，暂时无法查询 LibTV 团队列表"}
+    entries = list(listed_accounts(result))
+    if message["action"] == "login_teams" and not message.get("team_id") and only_personal_space(entries):
+        return {"state":"personal_connected", "detail":PERSONAL_ONLY + PRICE_UNAVAILABLE}
     allowed = {}
-    for row in rows(result.stdout):
-        data = row.get("data", row)
-        entries = data.get("accounts", []) if isinstance(data, dict) else data
-        for entry in entries if isinstance(entries, list) else ():
-            if not isinstance(entry, dict) or not team_id(entry):
-                continue
-            account = str(entry.get("accountId", ""))
-            if not re.fullmatch(r"[1-9][0-9]{0,23}", account):
-                continue
-            if message.get("team_id") and str(message["team_id"]) != team_id(entry):
-                continue
-            value = hashlib.sha256(f"{owner}:{account}:{team_id(entry)}".encode()).hexdigest()[:32]
-            label = str(entry.get("accountName") or "")[:60]
-            if not label or re.search(r"@|\b\d{7,}\b", label):
-                label = f"团队选项 {len(allowed) + 1}"
-            allowed[value] = (account, team_id(entry), label)
+    for entry in entries:
+        team = team_id(entry)
+        account = str(entry.get("accountId", ""))
+        if not team or not re.fullmatch(r"[1-9][0-9]{0,23}", account):
+            continue
+        if message.get("team_id") and str(message["team_id"]) != team:
+            continue
+        value = hashlib.sha256(f"{owner}:{account}:{team}".encode()).hexdigest()[:32]
+        label = str(entry.get("accountName") or "")[:60]
+        if not label or re.search(r"@|\b\d{7,}\b", label):
+            label = f"团队选项 {len(allowed) + 1}"
+        allowed[value] = (account, team, label)
     if message["action"] == "login_teams":
         return {"state":"team_required", "teams":[{"id":key, "label":data[2]} for key, data in allowed.items()]}
     selected = allowed.get(message.get("team"))
@@ -273,17 +306,14 @@ def run(message, home, data_dir):
                     return {"state":"ended"}
                 return {"state":login["state"]}
         if action in {"observe", "status"}:
-            status = account_state(executable, directory, env)
+            status = observed_account(message, executable, directory, env)
             status.pop("team_id", None)
-            if (directory / PENDING / "credentials.json").is_file():
-                status["pending_login"] = True
-                if not status.get("team_scope"):
-                    status.update(state="team_required", detail="LibTV 登录已保留，请在安全入口确认团队空间")
             return status
         if action == "quote":
-            status = account_state(executable, directory, env)
-            detail = ("当前官方 CLI 无可核对的生成报价命令。请在 LibTV 官方页面核对费用。"
-                      if status.get("team_scope") else status["detail"])
+            status = observed_account(message, executable, directory, env)
+            detail = PRICE_UNAVAILABLE if status.get("team_scope") else status["detail"]
+            if status["state"] == "personal_connected":
+                detail += PRICE_UNAVAILABLE
             return {"state":status["state"], "credits":None, "detail":detail}
         if action in {"submit", "poll", "recover"}:
             return cli_task(message, executable, directory, env, home, data_dir)

@@ -258,15 +258,32 @@ def accept_libtv_retained_login():
             assert libtv_cli.run({**message,"action":"observe"}, home, home)["state"] == "connected"
             assert libtv_cli.run({"profile":"2","action":"observe"}, home, home)["state"] == "unconnected"
 
+        executable, personal, env = libtv_cli.environment(home, "2")
+        pending = personal / libtv_cli.PENDING
+        pending.mkdir(mode=0o700)
+        (pending / "credentials.json").touch(mode=0o600)
+        (pending / "owner.json").write_text('{"owner":"' + "a" * 64 + '"}', encoding="utf-8")
+        entries = SimpleNamespace(returncode=0, stdout=b'{"accounts":[{"accountId":9,"accountType":1,"isActive":true}]}', stderr=b"")
+        with patch.object(libtv_cli, "invoke", return_value=entries) as official:
+            profile = {**message, "profile":"2"}
+            assert libtv_cli.run({**profile, "action":"observe"}, home, home)["state"] == "personal_connected"
+            assert libtv_cli.run({**profile, "action":"login_teams"}, home, home)["state"] == "personal_connected"
+            quote = libtv_cli.run({**profile, "action":"quote"}, home, home)
+            assert quote["credits"] is None and libtv_cli.PRICE_UNAVAILABLE in quote["detail"]
+            assert libtv_cli.run({**profile, "action":"observe", "team_id":"41"}, home, home)["state"] == "team_required"
+            assert all(call.args[-1] == ["account", "list"] for call in official.call_args_list)
+            assert (pending / "credentials.json").exists() and not (personal / "active-profile").exists()
+
         status = Workbench(home).platform_status
-        with patch.object(platforms, "call", side_effect=[{"state":"unconnected"},{"state":"connected"}]) as provider:
+        with patch.object(platforms, "call", side_effect=[{"state":"unconnected"},{"state":"personal_connected"}]) as provider:
             status.refresh("libtv-cli-1", {})
             assert status.refresh("libtv-cli-1", {})["state"] == "unconnected"
             assert provider.call_count == 1
             status.refresh("libtv-cli-1", {}, force=True)
         libtv = next(item for item in status.snapshot({}) if item["id"] == "libtv")
         assert (libtv["connected"], libtv["total"]) == (1, 2)
-    print("PASS LibTV callback retention, private team binding, profile isolation and 1/2 status sync")
+        assert libtv["accounts"][0]["generation"] is False
+    print("PASS LibTV team binding, personal login without team, no unverifiable charges, and 1/2 status sync")
 
 
 def accept_source_draft():

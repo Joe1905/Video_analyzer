@@ -11,11 +11,12 @@ from jimeng_preflight import PROFILE_HOMES
 
 
 CONNECTIONS = {
-    "libtv": ("CLI", "核验 CLI 登录与报价能力", "团队账号以独立 CLI 凭据为准"),
+    "libtv": ("CLI", "只读核验", "LibTV CLI 未提供可核验的单次报价，工作台不能提交"),
     "jimeng": ("CLI", "可查询余额和报价", "当前账号仅提供只读核验"),
     "vidu": ("CLI", "可查询余额和报价", "当前账号仅提供只读核验"),
 }
-STATES = {"connected", "expired", "unconnected", "disconnected", "unknown", "team_required"}
+CONNECTED = {"connected", "personal_connected"}
+STATES = CONNECTED | {"expired", "unconnected", "disconnected", "unknown", "team_required"}
 REFRESH_INTERVAL = 12
 STALE_AFTER = 900
 
@@ -62,13 +63,16 @@ class PlatformStatus:
         if pending:
             state = "unconnected"
             balance = balance_at = None
+        generation = platform != "libtv" and state == "connected"
+        if state == "personal_connected":
+            reason = "个人空间仅可由本人按官方权限使用。CLI 无可核验的单次报价，请本人前往官网核价制作。"
         return {"id":key, "label":f"账号 {profile.zfill(2)}", "platform":platform, "method":method,
                 "mode":"real", "configured":not pending, "state":state, "balance":balance,
                 "checked_at":checked, "balance_at":balance_at, "attempted_at":attempt,
                 "stale":bool(checked and (state == "disconnected" or time.time() - checked > STALE_AFTER)),
                 "capability":capability if state == "connected" or platform == "libtv" else "余额与报价待核验",
-                "generation":False, "reason":"账号未授权" if state == "unconnected" else
-                "官网登录已保留，请从安全入口确认团队空间" if state == "team_required" else
+                "generation":generation, "reason":"账号未授权，请先登录授权" if state == "unconnected" else
+                "官网登录已保留，请从安全入口查看可用空间" if state == "team_required" else
                 "授权已过期" if state == "expired" else "接口断连，暂无法核验" if state == "disconnected" else reason}
 
     def snapshot(self, config):
@@ -82,7 +86,7 @@ class PlatformStatus:
             result.append({"id":platform, "label":platforms.CONTRACTS[platform]["label"], "method":method,
                            "accounts":accounts, "total":len(accounts),
                            "configured":sum(account["configured"] for account in accounts),
-                           "connected":sum(account["state"] == "connected" for account in accounts),
+                           "connected":sum(account["state"] in CONNECTED for account in accounts),
                            "unconnected":sum(account["state"] == "unconnected" for account in accounts),
                            "unknown":sum(account["state"] == "unknown" for account in accounts),
                            "simulation":{"label":"模拟账号", "mode":"mock", "state":"mock"}})
@@ -107,8 +111,10 @@ class PlatformStatus:
             if pending:
                 result = {"state":"unconnected"}
             else:
-                result = platforms.call(self.root, self.pool, {"platform":platform, "profile":profile,
-                                                               "transport":"cli"}, "observe")
+                account = {"platform":platform, "profile":profile, "transport":"cli"}
+                if platform == "libtv":
+                    account["team_id"] = config.get("libtv_cli", {}).get(profile, {}).get("team_id")
+                result = platforms.call(self.root, self.pool, account, "observe")
             state = result.get("state")
             state = state if state in STATES else "disconnected"
             attempt = time.time()

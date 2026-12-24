@@ -882,7 +882,7 @@ class Workbench:
 
         def poll():
             result = command("login_state")
-            if result.get("state") in {"connected", "team_required", "verification_required", "wrong_team"}:
+            if result.get("state") in {"connected", "personal_connected", "team_required", "verification_required", "wrong_team"}:
                 self.platform_status.refresh(f"libtv-cli-{slot}", self.config(), force=True)
             return result
 

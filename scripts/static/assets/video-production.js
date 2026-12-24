@@ -1,6 +1,7 @@
 (() => {
   "use strict";
   const base = "/api/video-production";
+  const libtvHome = "https://www.libtv.com/";
   const $ = id => document.getElementById(id);
   const fields = {timing:"时间", visual:"画面与动作", dialogue:"对白与字幕", prompt:"生成提示词"};
   const statuses = {queued:"排队", confirmed:"已确认，等待提交", running:"进行中", checking:"正在回查", submitting:"正在提交", succeeded:"已完成",
@@ -515,13 +516,13 @@
     } else {
       const input = node("textarea");
       input.value = text;
-      document.body.append(input);
+      (document.querySelector("dialog[open]") || document.body).append(input);
       input.select();
       const copied = document.execCommand("copy");
       input.remove();
       if (!copied) throw new Error("复制失败，请选择提示词正文后复制");
     }
-    message("已复制本段提示词");
+    message("已复制提示词");
   }
   function downloadPrompt(text, index) {
     const url = URL.createObjectURL(new Blob([text], {type:"text/markdown;charset=utf-8"}));
@@ -776,9 +777,10 @@
     const key = $("platform").value;
     const contract = app.platforms[key];
     const accounts = app.accounts.filter(item => item.platform === key);
-    const preferred = accounts.find(item => item.mode === "live" && (!item.authorization || item.authorization === "connected")) || accounts.find(item => item.mode === "live");
+    const signedIn = item => !item.authorization || ["connected", "personal_connected"].includes(item.authorization);
+    const preferred = accounts.find(item => item.mode === "live" && signedIn(item)) || accounts.find(item => item.mode === "live");
     options($("account"), accounts.map(item => [item.id, item.label + (item.mode === "live"
-      ? item.authorization && item.authorization !== "connected" ? " · 待核验制作授权" : " · 团队真实账号" : "")]), preferred?.id);
+      ? key === "libtv" ? " · 工作台不可生成" : " · 团队真实账号" : "")]), preferred?.id);
     options($("model"), contract.models);
     modelChanged();
     options($("size"), contract.sizes, "720p");
@@ -800,8 +802,9 @@
     $("account-note").textContent = mock
       ? (app.fixture ? "模拟使用测试视频，预计 0 积分" : "模拟已启用，播放样片待配置")
       : "可核查当前授权。真实生成仍需确认单。";
-    if (provider === "libtv" && current?.mode === "live" && current.authorization && current.authorization !== "connected") {
-      $("account-note").textContent = "请在平台与账号中对这个团队账号完成一次 LibTV 制作授权。";
+    if (provider === "libtv" && current?.mode === "live") {
+      const status = platformDirectory.find(item => item.id === provider)?.accounts.find(item => "real-libtv-" + item.id.split("-").at(-1) === current.id);
+      $("account-note").textContent = status?.reason || "LibTV CLI 目前无法核验报价，请本人到官网核对费用。";
     }
     $("transient-label").hidden = !mock;
   }
@@ -809,7 +812,8 @@
     platformFocus = $("platform").value;
     showView("platforms", true);
   };
-  const accountStates = {connected:"授权有效", expired:"授权过期", unconnected:"未授权", disconnected:"接口断连", unknown:"待核验", team_required:"已登录 · 待绑定团队"};
+  const accountStates = {connected:"授权有效", personal_connected:"已登录 · 个人空间",
+    expired:"授权过期", unconnected:"未授权", disconnected:"接口断连", unknown:"待核验", team_required:"已登录 · 待核验空间"};
   const timeLabel = value => value ? new Date(value * 1000).toLocaleString("zh-CN", {
     hour12:false, timeZone:"Asia/Shanghai",
   }) : "尚未核验";
@@ -871,10 +875,9 @@
       state.dataset.state = account.state;
       head.append(node("strong", account.label), state);
       const capability = node("div", undefined, "account-capability");
-      const ready = app.live && account.state === "connected" && app.accounts.some(item => item.id === "real-" + account.id)
-        && current.id !== "libtv";
-      capability.append(node("strong", account.capability), node("small", ready ? "可制作 · 按确认单执行"
-        : account.reason));
+      const ready = app.live && account.generation && app.accounts.some(item => item.id === "real-" + account.id);
+      capability.append(node("strong", ready ? "可生成" : "不可生成"),
+        node("small", ready ? "按确认单提交" : account.generation ? "当前工作区未开放真实制作" : account.reason));
       const points = node("div", undefined, "account-balance");
       const old = account.balance !== null && (account.stale || account.balance_at < account.checked_at || account.state !== "connected");
       points.append(node("small", old ? "上次余额" : "积分余额"), node("strong", account.balance === null
@@ -902,7 +905,16 @@
       refresh.className = "compact-button";
       const controls = node("div", undefined, "actions");
       controls.append(refresh);
-      if (slot) controls.append(button(account.state === "connected" ? "续授权" : account.state === "team_required" ? "确认团队" : "登录授权", () => beginLibtv(slot)));
+      if (slot && account.state !== "personal_connected") {
+        controls.append(button(account.state === "connected" ? "续授权" : account.state === "team_required" ? "查看可用空间" : "登录授权", () => beginLibtv(slot)));
+      }
+      if (slot && ["connected", "personal_connected"].includes(account.state)) {
+        const official = node("a", "前往 LibTV 官网", "button");
+        official.href = libtvHome;
+        official.target = "_blank";
+        official.rel = "noopener noreferrer";
+        controls.append(official);
+      }
       row.append(head, capability, points, time, controls);
       return row;
     }));
@@ -1365,6 +1377,7 @@
     $("budget").value = plan.price === null ? "" : String(plan.price);
     $("consent").checked = false;
     $("plan-official").hidden = !plan.official_url;
+    $("plan-copy-prompts").hidden = !plan.official_url || spec.platform !== "libtv";
     if (plan.official_url) $("plan-official").href = plan.official_url;
     else $("plan-official").removeAttribute("href");
     $("consent-label").textContent = spec.mode === "live"
@@ -1373,6 +1386,8 @@
     $("confirm-submit").disabled = !plan.can_submit;
     openDialog("confirm-dialog");
   }
+  $("plan-copy-prompts").onclick = () => run(() => copyPrompt(plan.spec.shots
+    .map(shot => shot.raw ? shot.prompt : [shot.prompt, shot.visual, shot.dialogue].join("\n")).join("\n\n")), $("plan-copy-prompts"));
   onForm("confirm-form", async () => {
     if (!plan?.can_submit) return;
     const job = await api("/jobs", {plan:plan.id, budget:Number($("budget").value), confirm:$("consent").checked});

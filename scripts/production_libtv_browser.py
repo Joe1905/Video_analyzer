@@ -200,6 +200,7 @@ rfb.addEventListener('connect', () => {{
 rfb.addEventListener('disconnect', async () => {{
   const response = await fetch('{prefix}status'); const data = await response.json();
   const labels = {{connected:'团队 CLI 账号已登录，返回账号页可看到最新状态。', team_required:'登录成果已保留，请返回账号页确认团队。',
+    personal_connected:'个人空间已登录并保存。请返回账号页查看制作状态。',
     wrong_team:'登录成果已保留，当前团队不匹配，请返回核对。',
     verification_required:'登录成果已保留，暂时未能核验团队，请返回账号页重试。',
     callback_without_credentials:'官网流程已结束，CLI 未收到可保存的凭据。'}};
