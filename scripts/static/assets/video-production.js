@@ -14,6 +14,7 @@
   let happywanTarget, happywanVideo = "", happywanRefs = [];
   let studioRefs = [], studioDraft, studioEpoch = 0;
   let platformDirectory = [], platformFocus = "libtv";
+  let libtvAuthorizationSlot;
   const folderBatch = new Map();
   let requests = new AbortController();
   const selectionKey = "video-production.selection-change";
@@ -216,7 +217,7 @@
     for (const id of ["projects", "shots", "shot-edit", "asset-list", "asset-folders", "asset-location", "asset-actions-name",
       "asset-actions-content", "scope", "reference-list", "jobs", "comparison",
       "project-title", "brief", "rules", "plan-summary", "plan-prompts", "happywan-results", "happywan-refs",
-      "happywan-video", "libtv-authorization-note"]) $(id).replaceChildren();
+      "happywan-video", "libtv-authorization-note", "libtv-team"]) $(id).replaceChildren();
     document.querySelectorAll("dialog[open]").forEach(dialog => dialog.close());
     $("happywan-form").reset();
     $("happywan-revision-form").reset();
@@ -232,6 +233,7 @@
     activeBatch = undefined;
     folderBatch.clear();
     platformDirectory = [];
+    libtvAuthorizationSlot = undefined;
     platformFocus = "libtv";
     for (const id of ["platform-at-a-glance", "platform-summary", "platform-accounts", "platform-simulation"]) $(id).replaceChildren();
     $("platform-details").hidden = true;
@@ -807,7 +809,7 @@
     platformFocus = $("platform").value;
     showView("platforms", true);
   };
-  const accountStates = {connected:"授权有效", expired:"授权过期", unconnected:"未授权", disconnected:"接口断连", unknown:"待核验"};
+  const accountStates = {connected:"授权有效", expired:"授权过期", unconnected:"未授权", disconnected:"接口断连", unknown:"待核验", team_required:"已登录 · 待绑定团队"};
   const timeLabel = value => value ? new Date(value * 1000).toLocaleString("zh-CN", {
     hour12:false, timeZone:"Asia/Shanghai",
   }) : "尚未核验";
@@ -900,7 +902,7 @@
       refresh.className = "compact-button";
       const controls = node("div", undefined, "actions");
       controls.append(refresh);
-      if (slot) controls.append(button(account.state === "connected" ? "续授权" : "登录授权", () => beginLibtv(slot)));
+      if (slot) controls.append(button(account.state === "connected" ? "续授权" : account.state === "team_required" ? "确认团队" : "登录授权", () => beginLibtv(slot)));
       row.append(head, capability, points, time, controls);
       return row;
     }));
@@ -910,15 +912,41 @@
   }
   async function beginLibtv(slot) {
     const result = await api("/libtv-production/" + slot + "/authorize", {});
-    $("libtv-authorization-note").textContent = result.detail || "这个窗口仅供当前授权会话使用。请本人在 LibTV 官网页面完成手机号或团队邮箱登录。";
+    libtvAuthorizationSlot = slot;
+    const teams = result.teams || [];
+    const choosingTeam = result.state === "team_required" || result.state === "verification_required";
+    $("libtv-authorization-note").textContent = result.detail || (choosingTeam
+      ? (teams.length ? "官网登录已保留。请确认本账号位使用的 LibTV 团队空间。" : "官网登录已保留，账号暂未返回可用团队。请确认你已获对应团队权限，再重新查询。")
+      : "这个窗口仅供当前授权会话使用。请本人在 LibTV 官网页面完成手机号或团队邮箱登录。");
     const guide = $("libtv-authorization-forward");
-    guide.hidden = Boolean(result.window);
-    guide.textContent = result.window ? "" : "ssh -N -o ExitOnForwardFailure=yes -L 127.0.0.1:44003:127.0.0.1:4003 openclaw@192.168.1.254";
+    guide.hidden = !result.secure_entry;
+    guide.textContent = result.secure_entry ? "ssh -N -o ExitOnForwardFailure=yes -L 127.0.0.1:44003:127.0.0.1:4003 openclaw@192.168.1.254" : "";
     const link = $("libtv-authorization-link");
-    link.href = result.window || result.secure_entry;
+    if (result.window || result.secure_entry) link.href = result.window || result.secure_entry;
+    else link.removeAttribute("href");
+    link.hidden = !(result.window || result.secure_entry);
     link.textContent = result.window ? "打开独立登录窗口" : "打开本机安全入口";
-    openDialog("libtv-authorization-dialog");
+    $("libtv-team-field").hidden = !teams.length;
+    $("libtv-team-confirm").hidden = !teams.length;
+    $("libtv-team-confirm").disabled = true;
+    $("libtv-team-retry").hidden = !choosingTeam;
+    options($("libtv-team"), [["", "请选择团队"], ...teams.map(item => [item.id, item.label])], "");
+    if (!$("libtv-authorization-dialog").open) openDialog("libtv-authorization-dialog");
   }
+  $("libtv-team").onchange = () => { $("libtv-team-confirm").disabled = !$("libtv-team").value; };
+  $("libtv-team-retry").onclick = () => run(() => beginLibtv(libtvAuthorizationSlot), $("libtv-team-retry"));
+  $("libtv-team-confirm").onclick = () => run(async () => {
+    if (!$("libtv-team").value) return;
+    const result = await api("/libtv-production/" + libtvAuthorizationSlot + "/bind-team", {team:$("libtv-team").value});
+    if (result.state === "connected") {
+      $("libtv-authorization-dialog").close();
+      app.accounts = (await api("/bootstrap")).accounts;
+      await loadPlatformStatus();
+      message("LibTV 团队已确认，账号状态已同步");
+      return;
+    }
+    $("libtv-authorization-note").textContent = result.detail || "团队暂未核验，原授权和本次登录均已保留。";
+  }, $("libtv-team-confirm"));
   function drawRefs() {
     const contract = app?.platforms[$("platform").value];
     if (!contract) return;

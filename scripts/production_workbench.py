@@ -872,18 +872,44 @@ class Workbench:
     def libtv_login(self, user, slot, config):
         account = self.account(user, f"real-libtv-{slot}", config)
         owner, key = user["context"], uid()
+        principal = auth.digest(pack(self.principal(user)))
+        pending = self.libtv_teams(user, slot, config)
+        if pending.get("state") != "unconnected":
+            return pending
 
         def command(action):
-            return self.provider(account, action, job=key)
+            return self.provider(account, action, job=key, owner=principal)
+
+        def poll():
+            result = command("login_state")
+            if result.get("state") in {"connected", "team_required", "verification_required", "wrong_team"}:
+                self.platform_status.refresh(f"libtv-cli-{slot}", self.config(), force=True)
+            return result
 
         def session_active():
             with self.db() as conn:
                 return conn.execute("SELECT 1 FROM sessions WHERE token=? AND expires>?", (owner, time.time())).fetchone() is not None
 
-        return self.libtv_browser.start(owner, key, lambda: command("login_begin"), lambda: command("login_state"),
-                                        lambda: command("login_cancel"), session_active)
+        return {"window":self.libtv_browser.start(owner, key, lambda: command("login_begin"), poll,
+                                                   lambda: command("login_cancel"), session_active)}
+
+    def libtv_teams(self, user, slot, config, selected=None):
+        account = self.account(user, f"real-libtv-{slot}", config)
+        owner = auth.digest(pack(self.principal(user)))
+        result = self.provider(account, "login_teams" if selected is None else "login_bind", owner=owner, team=selected)
+        if result.get("error") == "pending_owner":
+            raise WorkbenchError("该次登录已保留，请由发起授权的工作区确认团队", 403)
+        if result.get("error") in {"invalid_team", "invalid_account"}:
+            raise WorkbenchError("团队选项已更新，请重新核对", 409)
+        if not result.get("state"):
+            raise WorkbenchError("暂时无法核对 LibTV 登录状态，请稍后重试", 502)
+        if selected is not None:
+            self.platform_status.refresh(f"libtv-cli-{slot}", config, force=True)
+        return result
 
     def bootstrap(self, user, config):
+        if user.get("team_live"):
+            self.platform_status.refresh_libtv(config)
         accounts = self.accounts(user, config)
         return {"name": user["name"], "projects": self.projects(user), "platforms": platforms.CONTRACTS,
                 "ratios": platforms.RATIOS, "visibility": VISIBILITY, "manage": self.can_manage(user, config),
@@ -1397,6 +1423,8 @@ def handle(handler, parsed, workbench, serve_file, render, directory):
             if path == "/bootstrap":
                 result = workbench.bootstrap(user, config)
             elif path == "/platform-status":
+                if lan:
+                    workbench.platform_status.refresh_libtv(config)
                 result = workbench.platform_status.snapshot(config)
             elif path == "/assets":
                 result = workbench.assets(user)
@@ -1426,11 +1454,15 @@ def handle(handler, parsed, workbench, serve_file, render, directory):
                     return True
                 if path == "/projects":
                     result = workbench.create(user, body)
-                elif (route := re.fullmatch(r"/libtv-production/([12])/authorize", path)):
+                elif (route := re.fullmatch(r"/libtv-production/([12])/(authorize|bind-team)", path)):
                     if not lan:
                         raise WorkbenchError("请从开发版内网工作台进入", 403)
-                    if _operator(handler):
-                        result = {"window":workbench.libtv_login(user, route[1], config)}
+                    if route[2] == "bind-team":
+                        if not _operator(handler):
+                            raise WorkbenchError("团队绑定仅能从安全入口完成", 403)
+                        result = workbench.libtv_teams(user, route[1], config, check_id(body.get("team")))
+                    elif _operator(handler):
+                        result = workbench.libtv_login(user, route[1], config)
                     else:
                         result = {"secure_entry":libtv_browser.ORIGIN + PAGE + "#libtv-accounts",
                                   "detail":"首次本人登录请从自己电脑的已授权 SSH 转发入口打开隔离浏览器。请在 LibTV 官网填写手机号或团队邮箱。另一台电脑需要在那台电脑建立转发，团队使用平时仍在当前内网入口。"}

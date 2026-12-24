@@ -120,7 +120,8 @@ class LoginBrowser:
         try:
             while time.monotonic() < record["expires"] and session_active():
                 result = poll_cli()
-                if result.get("state") in {"connected", "ended", "team_required", "wrong_team"}:
+                if result.get("state") in {"connected", "ended", "team_required", "wrong_team",
+                                           "verification_required", "callback_without_credentials"}:
                     record["status"] = result["state"]
                     break
                 if any(process.poll() is not None for process in record["processes"]):
@@ -188,7 +189,7 @@ def viewer(record):
     key = json.dumps(record["password"])
     return f'''<!DOCTYPE html><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
 <title>LibTV 独立登录窗口</title><style>body{{background:#172027;color:#fff;margin:0;font:14px system-ui}}header{{padding:9px}}#screen{{height:calc(100dvh - 43px)}}button{{margin-left:14px}}</style>
-<header><span id="state">请在 LibTV 官网页面使用手机号或团队邮箱。窗口将在约 3 分钟后关闭。</span><button id="cancel">取消登录</button></header><div id="screen"></div>
+<header><span id="state">请在 LibTV 官网页面使用手机号或团队邮箱。窗口将在约 3 分钟后关闭。</span><button id="cancel">取消登录</button> <a id="return" href="/video-production#libtv-accounts" style="color:white" hidden>回账号页</a></header><div id="screen"></div>
 <script type="module">
 import RFB from "{prefix}core/rfb.js";
 const rfb = new RFB(document.querySelector('#screen'), 'ws://' + location.host + '{prefix}websockify', {{credentials:{{password:{key}}}}});
@@ -198,9 +199,13 @@ rfb.addEventListener('connect', () => {{
 }});
 rfb.addEventListener('disconnect', async () => {{
   const response = await fetch('{prefix}status'); const data = await response.json();
-  const labels = {{connected:'团队 CLI 账号已登录，可关闭并返回工作台刷新。', team_required:'该次登录没有选择有效团队账号，未保存凭据。',
-    wrong_team:'授权账号与已配置的团队不一致，未替换凭据。'}};
+  const labels = {{connected:'团队 CLI 账号已登录，返回账号页可看到最新状态。', team_required:'登录成果已保留，请返回账号页确认团队。',
+    wrong_team:'登录成果已保留，当前团队不匹配，请返回核对。',
+    verification_required:'登录成果已保留，暂时未能核验团队，请返回账号页重试。',
+    callback_without_credentials:'官网流程已结束，CLI 未收到可保存的凭据。'}};
   document.querySelector('#state').textContent = labels[data.state] || '登录窗口已结束。请返回工作台刷新对应账号。';
+  document.querySelector('#return').hidden = false;
+  document.querySelector('#cancel').hidden = true;
 }});
 document.querySelector('#cancel').onclick = async () => {{ await fetch('{prefix}cancel', {{method:'POST'}}); rfb.disconnect(); }};
 </script>'''

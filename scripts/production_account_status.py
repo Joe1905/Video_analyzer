@@ -15,7 +15,7 @@ CONNECTIONS = {
     "jimeng": ("CLI", "可查询余额和报价", "当前账号仅提供只读核验"),
     "vidu": ("CLI", "可查询余额和报价", "当前账号仅提供只读核验"),
 }
-STATES = {"connected", "expired", "unconnected", "disconnected", "unknown"}
+STATES = {"connected", "expired", "unconnected", "disconnected", "unknown", "team_required"}
 REFRESH_INTERVAL = 12
 STALE_AFTER = 900
 
@@ -68,6 +68,7 @@ class PlatformStatus:
                 "stale":bool(checked and (state == "disconnected" or time.time() - checked > STALE_AFTER)),
                 "capability":capability if state == "connected" or platform == "libtv" else "余额与报价待核验",
                 "generation":False, "reason":"账号未授权" if state == "unconnected" else
+                "官网登录已保留，请从安全入口确认团队空间" if state == "team_required" else
                 "授权已过期" if state == "expired" else "接口断连，暂无法核验" if state == "disconnected" else reason}
 
     def snapshot(self, config):
@@ -87,7 +88,11 @@ class PlatformStatus:
                            "simulation":{"label":"模拟账号", "mode":"mock", "state":"mock"}})
         return result
 
-    def refresh(self, key, config):
+    def refresh_libtv(self, config):
+        for profile in ("1", "2"):
+            self.refresh(f"libtv-cli-{profile}", config)
+
+    def refresh(self, key, config, *, force=False):
         if not re.fullmatch(r"(libtv-cli|jimeng|vidu)-[0-9]+", key):
             raise WorkbenchError("找不到该账号", 404)
         with self.lock:
@@ -96,7 +101,7 @@ class PlatformStatus:
                 raise WorkbenchError("找不到该账号", 404)
             with self.db() as conn:
                 saved = conn.execute("SELECT * FROM platform_account_status WHERE id=?", (key,)).fetchone()
-            if saved and time.time() - saved["attempted_at"] < REFRESH_INTERVAL:
+            if not force and saved and time.time() - saved["attempted_at"] < REFRESH_INTERVAL:
                 return {**self._view(key, entry, saved), "cached":True}
             platform, profile, pending, _ = entry
             if pending:

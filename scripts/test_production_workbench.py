@@ -218,6 +218,57 @@ def accept_libtv_cli_status():
     print("PASS LibTV CLI isolated accounts, empty-slot status, team selection and unknown fee guard")
 
 
+def accept_libtv_retained_login():
+    import production_libtv_cli as libtv_cli
+
+    with TemporaryDirectory() as directory:
+        home = Path(directory)
+        executable, slot, env = libtv_cli.environment(home, "1")
+        executable.parent.mkdir(parents=True, exist_ok=True)
+        executable.touch()
+        stage = TemporaryDirectory(dir=slot)
+        staged = Path(stage.name)
+        (staged / "credentials.json").write_text("isolated fixture", encoding="utf-8")
+        process = SimpleNamespace(wait=lambda timeout: 0, poll=lambda: 0)
+        login = {"process":process, "owner":"a" * 64, "expected_team":"", "state":"waiting"}
+        has_team = False
+
+        def cli(path, config, settings, args):
+            nonlocal has_team
+            if args == ["account", "list"]:
+                output = {"data":{"accounts":[{"accountId":7,"teamId":41,"accountName":"隔离团队"}]}}
+            elif args == ["account", "use", "7"]:
+                has_team = True
+                output = {"ok":True}
+            else:
+                assert args == ["account", "info"]
+                output = {"data":{"activeAccount":{"accountId":7,"teamId":41 if has_team else 0}}}
+            return SimpleNamespace(returncode=0, stdout=json.dumps(output).encode(), stderr=b"")
+
+        message = {"profile":"1", "owner":"a" * 64}
+        with patch.object(libtv_cli, "invoke", side_effect=cli):
+            libtv_cli.finish_login(login, executable, slot, env, stage)
+            assert login["state"] == "team_required" and not staged.exists()
+            assert (slot / libtv_cli.PENDING / "credentials.json").stat().st_mode & 0o077 == 0
+            assert libtv_cli.run({**message,"action":"observe"}, home, home)["state"] == "team_required"
+            assert libtv_cli.run({**message,"action":"login_teams","owner":"b"*64}, home, home)["error"] == "pending_owner"
+            options = libtv_cli.run({**message,"action":"login_teams"}, home, home)
+            assert options["teams"][0]["label"] == "隔离团队"
+            assert libtv_cli.run({**message,"action":"login_bind","team":options["teams"][0]["id"]}, home, home)["state"] == "connected"
+            assert libtv_cli.run({**message,"action":"observe"}, home, home)["state"] == "connected"
+            assert libtv_cli.run({"profile":"2","action":"observe"}, home, home)["state"] == "unconnected"
+
+        status = Workbench(home).platform_status
+        with patch.object(platforms, "call", side_effect=[{"state":"unconnected"},{"state":"connected"}]) as provider:
+            status.refresh("libtv-cli-1", {})
+            assert status.refresh("libtv-cli-1", {})["state"] == "unconnected"
+            assert provider.call_count == 1
+            status.refresh("libtv-cli-1", {}, force=True)
+        libtv = next(item for item in status.snapshot({}) if item["id"] == "libtv")
+        assert (libtv["connected"], libtv["total"]) == (1, 2)
+    print("PASS LibTV callback retention, private team binding, profile isolation and 1/2 status sync")
+
+
 def accept_source_draft():
     with TemporaryDirectory() as directory:
         store = Workbench(Path(directory))
@@ -959,6 +1010,7 @@ def main():
         accept_local_contracts(store)
         accept_operator_jobs()
         accept_libtv_cli_status()
+        accept_libtv_retained_login()
         accept_source_draft()
         accept_platform_totals()
         accept_api(store, alice, bob, outsider)

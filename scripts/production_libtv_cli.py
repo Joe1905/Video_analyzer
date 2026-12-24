@@ -1,6 +1,7 @@
 """Private host runner for the two development LibTV CLI account slots."""
 
 import json
+import hashlib
 import os
 from pathlib import Path
 import re
@@ -17,6 +18,20 @@ SLOTS = ("1", "2")
 LOGIN_SECONDS = 240
 _login_guard = threading.Lock()
 _logins = {}
+PENDING = "pending-login"
+
+
+def active_config(directory):
+    pointer = directory / "active-profile"
+    if not pointer.is_file() or pointer.is_symlink():
+        return directory
+    name = pointer.read_text(encoding="ascii").strip()
+    if not re.fullmatch(r"grant-[a-f0-9]{32}", name):
+        raise OSError("invalid active profile pointer")
+    path = directory / name
+    if path.is_symlink() or not path.is_dir() or path.stat().st_mode & 0o077:
+        raise OSError("invalid private active profile")
+    return path
 
 
 def finish_login(login, executable, directory, env, stage):
@@ -25,23 +40,26 @@ def finish_login(login, executable, directory, env, stage):
         if process.wait(timeout=LOGIN_SECONDS) != 0:
             login["state"] = "ended"
             return
-        staged = Path(stage.name) / "credentials.json"
-        status = account_state(executable, staged.parent, env)
-        if status["state"] != "connected" or not status.get("team_scope"):
-            login["state"] = "team_required"
+        staged = Path(stage.name)
+        credentials = staged / "credentials.json"
+        if not credentials.is_file() or credentials.is_symlink():
+            login["state"] = "callback_without_credentials"
             return
-        wanted = login.get("expected_team")
-        previous = directory / "credentials.json"
-        if previous.exists():
-            current = account_state(executable, directory, {**env, "LIBTV_CONFIG_DIR":str(directory)})
-            wanted = current.get("team_id") or wanted
-        if wanted and wanted != status.get("team_id"):
-            login["state"] = "wrong_team"
+        credentials.chmod(0o600)
+        with (staged / "owner.json").open("x", encoding="utf-8") as stream:
+            json.dump({"owner": login["owner"]}, stream)
+        pending = directory / PENDING
+        staged.rename(pending)
+        # A provider login is retained before any network or team verification.
+        status = pending_account(executable, pending, env)
+        if status["state"] != "connected":
+            login["state"] = "verification_required"
             return
-        staged.replace(previous)
-        login["state"] = "connected"
+        login["state"] = "team_required"
+        if status.get("team_scope"):
+            login["state"] = activate_team(executable, directory, env, status, login["expected_team"])
     except (OSError, subprocess.TimeoutExpired):
-        login["state"] = "ended"
+        login["state"] = "verification_required" if (directory / PENDING / "credentials.json").is_file() else "ended"
     finally:
         if process.poll() is None:
             process.terminate()
@@ -54,9 +72,13 @@ def finish_login(login, executable, directory, env, stage):
 
 def start_login(message, executable, directory, env):
     profile, key = message["profile"], message.get("job")
-    if not isinstance(key, str) or not re.fullmatch(r"[a-f0-9]{32}", key):
+    owner = message.get("owner")
+    if (not isinstance(key, str) or not re.fullmatch(r"[a-f0-9]{32}", key)
+            or not isinstance(owner, str) or not re.fullmatch(r"[a-f0-9]{64}", owner)):
         return {"error":"invalid_login"}
     with _login_guard:
+        if (directory / PENDING / "credentials.json").is_file():
+            return {"error":"login_pending"}
         original = _logins.get(profile)
         if original and original["state"] == "waiting":
             return {"error":"login_busy"}
@@ -68,7 +90,7 @@ def start_login(message, executable, directory, env):
         except OSError:
             stage.cleanup()
             raise
-        login = {"process":process, "key":key, "state":"waiting", "expected_team":str(message.get("team_id") or "")}
+        login = {"process":process, "key":key, "owner":owner, "state":"waiting", "expected_team":str(message.get("team_id") or "")}
         _logins[profile] = login
     threading.Thread(target=finish_login, args=(login, executable, directory, private_env, stage), daemon=True).start()
 
@@ -99,7 +121,7 @@ def environment(home, profile):
     if not executable.is_file():
         executable = home / ".local/bin/libtv"
     env = {name: value for name, value in os.environ.items() if not name.startswith("LIBTV_")}
-    env.update(HOME=str(home), LIBTV_CONFIG_DIR=str(config))
+    env.update(HOME=str(home), LIBTV_CONFIG_DIR=str(active_config(config)))
     return executable, config, env
 
 
@@ -129,6 +151,7 @@ def rows(raw):
 
 
 def account_state(executable, directory, env):
+    directory = Path(env.get("LIBTV_CONFIG_DIR", directory))
     credentials = directory / "credentials.json"
     if not executable.is_file():
         return {"state":"unavailable", "detail":"宿主机 LibTV CLI 不可用"}
@@ -137,16 +160,96 @@ def account_state(executable, directory, env):
     if credentials.is_symlink() or credentials.stat().st_mode & 0o077:
         return {"state":"unavailable", "detail":"CLI 凭据文件需要仅账号所有者访问"}
     result = invoke(executable, directory, env, ["account", "info"])
-    active = next((item for item in rows(result.stdout) if isinstance(item.get("activeAccount"), dict)), None)
+    items = [item.get("data", item) for item in rows(result.stdout)]
+    active = next((item for item in items if isinstance(item, dict) and isinstance(item.get("activeAccount"), dict)), None)
     if result.returncode == 0 and active:
-        team = str(active.get("teamId", ""))
-        team_scope = team.isascii() and team.isdigit() and int(team) > 0
-        return {"state":"connected", "team_scope":team_scope, "team_id":team if team_scope else None,
-                "detail":"LibTV CLI 团队账户登录有效" if team_scope else "LibTV CLI 已登录，团队制作须核验有效团队空间"}
+        team = team_id(active) or team_id(active["activeAccount"])
+        return {"state":"connected", "team_scope":bool(team), "team_id":team,
+                "detail":"LibTV CLI 团队账户登录有效" if team else "LibTV CLI 已登录，团队制作须核验有效团队空间"}
     output = (result.stderr + result.stdout)[:16384].decode("utf-8", errors="replace")
     if re.search(r"401|AUTH_|expired|未登录|过期|失效", output, re.I):
         return {"state":"expired", "detail":"LibTV CLI 登录已失效"}
     return {"state":"disconnected", "detail":"LibTV CLI 暂时无法核验账号"}
+
+
+def team_id(value):
+    team = str(value.get("teamId", ""))
+    return team if re.fullmatch(r"[1-9][0-9]{0,23}", team) else None
+
+
+def pending_account(executable, pending, env):
+    return account_state(executable, pending, {**env, "LIBTV_CONFIG_DIR":str(pending)})
+
+
+def activate_team(executable, directory, env, status, wanted):
+    current_config = active_config(directory)
+    previous = current_config / "credentials.json"
+    if previous.exists():
+        current = account_state(executable, current_config, {**env, "LIBTV_CONFIG_DIR":str(current_config)})
+        if not current.get("team_id") and not wanted:
+            return "wrong_team"
+        if current.get("team_id") and current["team_id"] != status.get("team_id"):
+            return "wrong_team"
+    if not status.get("team_id") or wanted and wanted != status["team_id"]:
+        return "wrong_team"
+    pending = directory / PENDING
+    target = directory / ("grant-" + os.urandom(16).hex())
+    with tempfile.NamedTemporaryFile(dir=directory, mode="w", encoding="ascii", delete=False) as pointer:
+        pointer.write(target.name + "\n")
+    temporary = Path(pointer.name)
+    try:
+        pending.rename(target)
+        try:
+            temporary.replace(directory / "active-profile")
+        except OSError:
+            target.rename(pending)
+            raise
+    finally:
+        temporary.unlink(missing_ok=True)
+    return "connected"
+
+
+def pending_teams(message, executable, directory, env):
+    pending = directory / PENDING
+    credentials = pending / "credentials.json"
+    if not credentials.is_file():
+        return {"state":"unconnected"}
+    owner = json.loads((pending / "owner.json").read_text(encoding="utf-8"))["owner"]
+    if message.get("owner") != owner:
+        return {"error":"pending_owner"}
+    private_env = {**env, "LIBTV_CONFIG_DIR":str(pending)}
+    result = invoke(executable, pending, private_env, ["account", "list"])
+    if result.returncode:
+        return {"state":"verification_required", "detail":"登录成果已保留，暂时无法查询 LibTV 团队列表"}
+    allowed = {}
+    for row in rows(result.stdout):
+        data = row.get("data", row)
+        entries = data.get("accounts", []) if isinstance(data, dict) else data
+        for entry in entries if isinstance(entries, list) else ():
+            if not isinstance(entry, dict) or not team_id(entry):
+                continue
+            account = str(entry.get("accountId", ""))
+            if not re.fullmatch(r"[1-9][0-9]{0,23}", account):
+                continue
+            if message.get("team_id") and str(message["team_id"]) != team_id(entry):
+                continue
+            value = hashlib.sha256(f"{owner}:{account}:{team_id(entry)}".encode()).hexdigest()[:32]
+            label = str(entry.get("accountName") or "")[:60]
+            if not label or re.search(r"@|\b\d{7,}\b", label):
+                label = f"团队选项 {len(allowed) + 1}"
+            allowed[value] = (account, team_id(entry), label)
+    if message["action"] == "login_teams":
+        return {"state":"team_required", "teams":[{"id":key, "label":data[2]} for key, data in allowed.items()]}
+    selected = allowed.get(message.get("team"))
+    if not selected:
+        return {"error":"invalid_team"}
+    changed = invoke(executable, pending, private_env, ["account", "use", selected[0]])
+    if changed.returncode:
+        return {"state":"verification_required", "detail":"LibTV 团队切换未完成，已保留登录，可重试"}
+    active = pending_account(executable, pending, env)
+    if active.get("team_id") != selected[1]:
+        return {"state":"verification_required", "detail":"LibTV 尚未确认选定团队，已保留登录"}
+    return {"state":activate_team(executable, directory, env, active, str(message.get("team_id") or ""))}
 
 
 def run(message, home, data_dir):
@@ -157,6 +260,9 @@ def run(message, home, data_dir):
         executable, directory, env = environment(home, profile)
         if action == "login_begin":
             return start_login(message, executable, directory, env)
+        if action in {"login_teams", "login_bind"}:
+            with _login_guard:
+                return pending_teams(message, executable, directory, env)
         if action in {"login_state", "login_cancel"}:
             with _login_guard:
                 login = _logins.get(profile)
@@ -169,6 +275,10 @@ def run(message, home, data_dir):
         if action in {"observe", "status"}:
             status = account_state(executable, directory, env)
             status.pop("team_id", None)
+            if (directory / PENDING / "credentials.json").is_file():
+                status["pending_login"] = True
+                if not status.get("team_scope"):
+                    status.update(state="team_required", detail="LibTV 登录已保留，请在安全入口确认团队空间")
             return status
         if action == "quote":
             status = account_state(executable, directory, env)
@@ -178,7 +288,7 @@ def run(message, home, data_dir):
         if action in {"submit", "poll", "recover"}:
             return cli_task(message, executable, directory, env, home, data_dir)
         return {"error":"invalid_action"}
-    except (OSError, subprocess.TimeoutExpired):
+    except (OSError, ValueError, KeyError, subprocess.TimeoutExpired):
         return {"state":"disconnected", "detail":"LibTV CLI 响应超时或宿主通道暂不可用"}
 
 
