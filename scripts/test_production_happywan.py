@@ -294,7 +294,7 @@ def accept_browser(origin, video, evidence):
         prompt = page.locator(".happywan-part pre").first
         expect(prompt).to_contain_text("【连续时间轴】")
         page.get_by_role("button", name="复制本段").click()
-        expect(page.locator("#notice")).to_have_text("已复制本段提示词")
+        expect(page.locator("#notice")).to_have_text("已复制提示词")
         assert page.evaluate("navigator.clipboard.readText()").replace("\r\n", "\n") == prompt.inner_text()
         with page.expect_download() as saved:
             page.get_by_role("button", name="保存本段").click()
@@ -307,6 +307,26 @@ def accept_browser(origin, video, evidence):
         page.locator("#happywan-consent").check()
         page.locator("#happywan-submit").click()
         expect(page.locator("#revision-label")).to_have_text("版本 3")
+        page.locator("#happywan-mode").select_option("topic")
+        page.locator("#happywan-topic").fill("浏览器超出占位")
+        page.locator("#happywan-consent").check()
+        page.locator("#happywan-submit").click()
+        recovery = page.locator("#happywan-failure-dialog")
+        expect(recovery).to_be_visible()
+        expect(recovery.locator("#happywan-failure-note")).to_contain_text("需")
+        expect(page.locator("#revision-label")).to_have_text("版本 3")
+        if evidence:
+            recovery.screenshot(path=evidence / "04-recoverable-response.png")
+        recovery.get_by_role("button", name="关闭").click()
+        page.locator("#happywan-consent").uncheck()
+        with page.expect_request(lambda request: request.url.endswith("/happywan")) as request:
+            page.locator("#happywan-recover").click()
+        assert request.value.post_data_json["recover_only"] is True
+        expect(recovery).to_be_visible()
+        recovery.locator("#happywan-failure-content").fill(pack({"parts":[duplex()]}))
+        recovery.get_by_role("button", name="重新校验并保存新版本（不计费）").click()
+        expect(recovery).to_be_hidden()
+        expect(page.locator("#revision-label")).to_have_text("版本 4")
         page.set_viewport_size({"width": 390, "height": 844})
         assert page.evaluate("document.documentElement.scrollWidth <= innerWidth")
         if evidence:
@@ -337,6 +357,8 @@ def main():
         parts = [duplex()]
         if "缺失占位" in prompt:
             parts = []
+        elif "浏览器超出占位" in prompt:
+            parts[0]["timeline"][0]["voice"]["estimated_words"] = 120
         elif "只改占位描述" in prompt:
             revised = part(ending="接点占位", cut="transition")
             revised["goal"] = "已经修订的占位。"
