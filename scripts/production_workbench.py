@@ -893,7 +893,7 @@ class Workbench:
                 busy = any(item["state"] in {"submitting", "checking"} for item in items)
                 candidates = [
                     item for item in items if item["state"] in {"running", "query_error", "unknown"}
-                    and (item["remote"] or spec["platform"] == "libtv" and item["state"] == "unknown")]
+                    and (item["remote"] or item["state"] == "unknown")]
                 if candidates and not busy and self.worker_slots.acquire(blocking=False):
                     item = candidates[0]
                     claim = uid()
@@ -958,7 +958,15 @@ class Workbench:
                         return
                 response = self.provider(account, action, payload, refs, job=item["id"])
         else:
-            response = self.provider(account, action, remote=item["remote"], job=item["id"])
+            remote = item["remote"]
+            if not remote and spec["platform"] != "libtv":
+                recorded = self.provider(account, "recover", job=item["id"])
+                remote = recorded.get("remote")
+                if not remote:
+                    result.update(state="unknown", message="未收到平台任务号，请按原确认单时间核对平台记录")
+                    return
+                result["remote"] = remote
+            response = self.provider(account, action, remote=remote, job=item["id"])
         if response.get("remote"):
             result["remote"] = response["remote"]
         if action == "submit":
@@ -966,7 +974,7 @@ class Workbench:
                 result.update(state="failed", message="宿主机未开启真实生成")
                 return
             result.update(state="running" if result.get("remote") else "unknown", message=
-                          "已接单，可续查原任务" if result.get("remote") else "提交状态未知，保留原任务编号供核对")
+                          "已接单，可续查原任务" if result.get("remote") else "平台接单状态待核对，可尝试回查原任务")
         elif response.get("state") == "succeeded":
             if spec["platform"] == "libtv":
                 platforms.fetch_libtv_media(response.get("media", ""), self.root / "results" / f"{item['id']}.mp4",

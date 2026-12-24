@@ -6,6 +6,7 @@ import math
 import os
 import re
 import subprocess
+import tempfile
 from urllib.parse import urlsplit
 
 from jimeng_preflight import CLI_RELEASE, PROFILE_HOMES, SOCKET_FILE, STATE_ROOT
@@ -163,7 +164,7 @@ def host_request(message, home, data_dir):
     """JSON RPC over the existing mode-0600 socket. Never accepts arbitrary CLI arguments."""
     try:
         platform, action, profile = (message[key] for key in ("platform", "action", "profile"))
-        if action not in {"observe", "status", "quote", "submit", "poll"}:
+        if action not in {"observe", "status", "quote", "submit", "poll", "recover"}:
             raise PlatformError("invalid_action")
         if platform == "jimeng" and profile in PROFILE_HOMES:
             executable = home / CLI_RELEASE
@@ -175,6 +176,18 @@ def host_request(message, home, data_dir):
             raise PlatformError("invalid_account")
         if action in {"observe", "status"}:
             return observe_cli(platform, profile, executable, account_home)
+        job = message.get("job")
+        claims = data_dir / SOCKET_FILE.parent / "workbench-submit-claims"
+        if action == "recover":
+            if not valid_id(job):
+                raise PlatformError("invalid_task")
+            receipt = claims / (job + ".json")
+            if not receipt.is_file() or receipt.is_symlink():
+                return {"state": "unknown"}
+            stored = json.loads(receipt.read_text(encoding="utf-8"))
+            if stored.get("platform") != platform or stored.get("profile") != profile:
+                raise PlatformError("invalid_account")
+            return {"remote": stored["remote"]}
         # A separate host switch protects commands with external side effects.
         if action == "submit" and not (home / ".local/state/production-workbench/live-enabled").is_file():
             raise PlatformError("host_live_disabled")
@@ -198,26 +211,25 @@ def host_request(message, home, data_dir):
             prompt = message.get("spec", {}).get("prompt")
             if not isinstance(prompt, str) or not 1 <= len(prompt) <= 10000 or "\x00" in prompt:
                 raise PlatformError("invalid_prompt")
-            if not valid_id(message.get("job")) or spec["count"] != 1:
+            if not valid_id(job) or spec["count"] != 1:
                 raise PlatformError("invalid_task")
             spec["prompt"] = prompt
         output = None
         remote = message.get("remote", [])
         if action == "poll":
             if (not isinstance(remote, list) or len(remote) != (2 if platform == "jimeng" else 1)
-                    or not all(remote_id(value) == value for value in remote) or not valid_id(message.get("job"))):
+                    or not all(remote_id(value) == value for value in remote) or not valid_id(job)):
                 raise PlatformError("invalid_task")
-            folder = data_dir / SOCKET_FILE.parent / "workbench-results" / message["job"]
+            folder = data_dir / SOCKET_FILE.parent / "workbench-results" / job
             folder.mkdir(mode=0o700, parents=True, exist_ok=True)
             output = folder / "result.mp4"
             if result_file(output):
                 return {"state": "succeeded"}
         args = cli_args(platform, action, spec, files, remote, output)
         if action == "submit":
-            claims = data_dir / SOCKET_FILE.parent / "workbench-submit-claims"
             claims.mkdir(mode=0o700, parents=True, exist_ok=True)
             try:
-                (claims / message["job"]).touch(mode=0o600, exist_ok=False)
+                (claims / job).touch(mode=0o600, exist_ok=False)
             except FileExistsError:
                 raise PlatformError("already_attempted") from None
         result = subprocess.run([str(executable), *args], cwd=account_home, env=cli_environment(account_home),
@@ -231,6 +243,18 @@ def host_request(message, home, data_dir):
         if not isinstance(payload, dict):
             raise PlatformError("invalid_response")
         value = unpack(platform, action, payload)
+        if action == "submit" and value.get("remote"):
+            # Save the provider's original identifier before replying to the web process.
+            fd, temporary = tempfile.mkstemp(dir=claims)
+            try:
+                with os.fdopen(fd, "w", encoding="utf-8") as stream:
+                    json.dump({"platform": platform, "profile": profile, **value}, stream)
+                os.replace(temporary, claims / (job + ".json"))
+            finally:
+                try:
+                    os.unlink(temporary)
+                except FileNotFoundError:
+                    pass
         if result.returncode and not value.get("remote") and value.get("state") != "failed":
             raise PlatformError("upstream_failure")
         return value

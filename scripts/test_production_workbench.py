@@ -114,6 +114,20 @@ def accept_local_contracts(store):
             assert platforms.host_request({"platform": name, "profile": "1", "action": "submit"}, home, home) == {
                 "error": "host_live_disabled"
             }
+        marker = home / ".local/state/production-workbench/live-enabled"
+        marker.parent.mkdir(parents=True)
+        marker.touch()
+        job = uuid.uuid4().hex
+        payload = {"platform":"jimeng", "profile":"1", "action":"submit", "job":job,
+                   "spec":{"model":"Seedance_2.6_flash", "ratio":"9:16", "size":"720p", "duration":5,
+                           "count":1, "prompt":"隔离协议样例"}}
+        finished = SimpleNamespace(returncode=0, stdout=b'{"status":"running","data":{"thread_id":"thread","run_id":"run"}}')
+        with patch.object(platforms.subprocess, "run", return_value=finished) as run:
+            assert platforms.host_request(payload, home, home) == {"remote":["thread", "run"]}
+            assert platforms.host_request(payload, home, home) == {"error":"already_attempted"}
+            assert platforms.host_request({**payload, "action":"recover"}, home, home) == {"remote":["thread", "run"]}
+            assert platforms.host_request({**payload, "action":"recover", "profile":"2"}, home, home) == {"error":"invalid_account"}
+            assert run.call_count == 1
     print("PASS secure OAuth settings, controlled text-rewrite response and host spend guard")
 
 

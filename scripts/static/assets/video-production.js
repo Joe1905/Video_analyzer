@@ -224,8 +224,14 @@
     $("identity").textContent = "";
     for (const id of ["projects", "shots", "shot-edit", "asset-list", "asset-folders", "asset-location", "asset-actions-name",
       "asset-actions-content", "scope", "reference-list", "jobs", "comparison",
-      "project-title", "source", "brief", "rules", "plan-summary", "plan-prompts"]) $(id).replaceChildren();
+      "project-title", "source-state", "source-description", "split-preview", "brief", "rules", "plan-summary",
+      "plan-prompts", "libtv-production-accounts"]) $(id).replaceChildren();
     document.querySelectorAll("dialog[open]").forEach(dialog => dialog.close());
+    sourcePreview = undefined;
+    $("source-form").reset();
+    $("rewrite-form").reset();
+    $("operator-enable").hidden = true;
+    $("libtv-production").hidden = true;
     $("asset-upload").reset();
     uploadFilesSelected = [];
     batches = [];
