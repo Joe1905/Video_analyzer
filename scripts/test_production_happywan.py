@@ -214,9 +214,16 @@ def accept_vidu_studio(store):
             raise AssertionError("An unauthorized project or image was usable")
         except WorkbenchError as error:
             assert error.status == 404
-    result = store.plan(alice, {**params, "studio":params})
+    result = store.plan(alice, {**params, "studio":{**params, "preview_hash":preview["preview_hash"]}})
     assert result["price"] == 0 and result["can_submit"] is True
     assert result["spec"]["schedule_mode"] == "nopeak" and result["spec"]["shots"][0]["prompt"] == preview["job"]["prompt"]
+    with store.db() as conn:
+        conn.execute("UPDATE assets SET blob=? WHERE id=?", (uid(), second))
+    try:
+        store.plan(alice, {**params, "studio":{**params, "preview_hash":preview["preview_hash"]}})
+        raise AssertionError("A replaced image passed offline-preview validation")
+    except WorkbenchError as error:
+        assert error.status == 409
     print("PASS Vidu Studio ordered bindings, offline preview, source preservation, Q4 confirmation and asset permissions")
 
 

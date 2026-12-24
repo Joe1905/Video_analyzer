@@ -970,7 +970,7 @@ class Workbench:
                 raise WorkbenchError("项目版本已更新，请刷新后重新预演", 409)
             refs = self.refs(conn, user, body.get("refs", []), "vidu", config, spec["model"])
             result = vidu_studio.job_draft(project, body, spec, refs)
-        return {"job":result["job"], "ready":result["ready"]}
+        return {key: result[key] for key in ("job", "ready", "preview_hash")}
 
     def plan(self, user, body):
         config = self.config()
@@ -991,6 +991,8 @@ class Workbench:
                         or studio.get("source_hash") != source_hash):
                     raise WorkbenchError("请重新核对 Vidu Q4 作业单和项目版本", 409)
                 result = vidu_studio.job_draft(project, studio, spec, refs)
+                if studio.get("preview_hash") != result["preview_hash"]:
+                    raise WorkbenchError("作业单或绑定素材已更新，请重新离线预演", 409)
                 shots = [result["shot"]]
             else:
                 row = conn.execute("SELECT script FROM revisions WHERE project=? AND number=?",
@@ -1025,6 +1027,8 @@ class Workbench:
             value = self.provider(account, "quote", spec, refs)
             quote = platforms.quote_value(value.get("credits"))
             quote_reason = value.get("detail") or "平台未返回可核对的免费报价"
+            if spec["schedule_mode"] == "nopeak" and quote is not None and quote != 0:
+                quote, quote_reason = None, "普通闲时未返回零积分报价，请在官方页面核对额度档"
             if platform != "libtv":
                 state = self.provider(account, "status")
                 balance = platforms.quote_value(state.get("balance"))

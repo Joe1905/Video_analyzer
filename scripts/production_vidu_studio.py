@@ -5,6 +5,7 @@ The workbench constructs its own job documents and uses its installed Vidu CLI.
 """
 
 import re
+import json
 from pathlib import Path
 
 from production_auth import WorkbenchError, digest
@@ -42,4 +43,5 @@ def job_draft(project, controls, spec, refs):
            "schedule_mode":spec["schedule_mode"], "prompt":prompt}
     shot = {"id":digest(f"{project['id']}:{project['head']}:studio:{group.strip()}:{prompt}")[:32],
             "timing":group.strip(), "prompt":prompt, "visual":"", "dialogue":"", "raw":True}
-    return {"job":job, "shot":shot, "ready":bool(images)}
+    fingerprint = digest(json.dumps([job, [ref["blob"] for ref in refs]], ensure_ascii=False, sort_keys=True))
+    return {"job":job, "shot":shot, "ready":bool(images), "preview_hash":fingerprint}

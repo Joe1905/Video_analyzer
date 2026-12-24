@@ -1316,7 +1316,8 @@
     if (!studioDraft?.ready) return;
     const {settings} = studioDraft;
     const request = {...settings, account:$("studio-account").value,
-      studio:{group:settings.group, prompt:settings.prompt, source_hash:settings.source_hash}};
+      studio:{group:settings.group, prompt:settings.prompt, source_hash:settings.source_hash,
+        preview_hash:studioDraft.preview_hash}};
     const value = await api("/plans", request);
     if (project?.id === settings.project && studioDraft?.settings === settings) showPlan(value);
   }, $("studio-quote"));
