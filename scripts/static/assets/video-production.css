@@ -76,6 +76,11 @@ main { max-width: 1760px; margin: 0 auto; }
 .project-button { justify-content: start; text-align: left; width: 100%; background: transparent; border-color: transparent; }
 .project-button span { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .project-button[aria-current="true"] { background: #fffdf7; border-color: #e1d4c6; color: #7e3728; font-weight: 690; }
+.platform-at-a-glance { margin-top: 12px; display: grid; gap: 2px; border-top: 1px solid var(--rule); padding-top: 7px; }
+.platform-at-a-glance:empty { display: none; }
+.platform-at-a-glance button { display: flex; justify-content: space-between; gap: 4px; font-size: 12px; padding: 4px 6px; min-height: 28px; background: transparent; border-color: transparent; }
+.platform-at-a-glance button:hover { background: var(--paper); }
+.platform-at-a-glance small { font-size: 10px; color: var(--subtle); white-space: nowrap; }
 .studio-main { min-width: 0; }
 .work-tabs {
   display: flex; gap: clamp(10px, 3vw, 28px); padding: 0 clamp(14px, 2.3vw, 34px); min-height: 48px; border-bottom: 1px solid var(--rule);
@@ -185,6 +190,26 @@ fieldset { border: 1px solid var(--rule); border-radius: 7px; padding: 5px 8px 8
 .job, .comparison article { padding: 8px; border-radius: 7px; background: var(--surface); min-width: 0; }
 .item { display: flex; align-items: center; justify-content: space-between; gap: 6px; flex-wrap: wrap; padding: 7px 0; border-top: 1px solid var(--rule); overflow-wrap: anywhere; }
 .job > p { margin-bottom: 5px; }
+.generation-account { display: flex; align-items: center; justify-content: space-between; gap: 5px; flex-wrap: wrap; font-size: 12px; padding: 5px 7px; border-radius: 6px; background: var(--surface); }
+
+.platform-summary { display: grid; grid-template-columns: repeat(3,minmax(0,1fr)); gap: 10px; margin-top: 8px; }
+button.platform-card { display: grid; justify-content: stretch; justify-items: start; gap: 4px; padding: 11px; align-content: start; text-align: left; min-width: 0; }
+.platform-card[aria-pressed="true"] { background: var(--accent-soft); border-color: #d1a390; }
+.platform-card-name { display: flex; flex-wrap: wrap; align-items: center; gap: 4px 7px; }
+.platform-card-name strong { font-size: 16px; }
+.platform-count { font-weight: 700; font-variant-numeric: tabular-nums; }
+.platform-card small { color: var(--subtle); font-size: 11px; }
+.platform-details { margin-top: 16px; padding: 12px; border: 1px solid var(--rule); border-radius: var(--radius); background: var(--paper); }
+.platform-accounts { display: grid; margin-top: 7px; }
+.platform-account { display: grid; grid-template-columns: minmax(94px, .85fr) minmax(135px, 1.2fr) minmax(85px, .7fr) minmax(120px,1fr) auto; gap: 7px 12px; align-items: center; padding: 10px 1px; border-top: 1px solid var(--rule); }
+.platform-account-name, .account-capability, .account-balance, .account-time { display: grid; justify-items: start; gap: 2px; min-width: 0; }
+.platform-account small { color: var(--subtle); font-size: 11px; }
+.account-time { font-variant-numeric: tabular-nums; font-size: 12px; }
+.account-state { padding: 1px 5px; background: var(--surface); color: var(--subtle); border-radius: 4px; font-size: 11px; }
+.account-state[data-state="connected"] { background: #e5ebe0; color: #3c5738; }
+.account-state[data-state="expired"] { background: #f0e8d6; color: #745a31; }
+.account-state[data-state="disconnected"] { background: var(--accent-soft); color: #8f2f1f; }
+.platform-simulation { display: flex; align-items: center; gap: 8px; flex-wrap: wrap; padding: 7px; background: var(--surface); border-radius: 6px; font-size: 12px; }
 
 dialog { border: 1px solid var(--rule); border-radius: 12px; width: min(620px, calc(100% - 20px)); max-height: 89dvh; padding: 15px; color: var(--ink); background: var(--paper); }
 dialog::backdrop { background: #1c1d19a3; }
@@ -218,15 +243,19 @@ dialog .notice { margin: 7px 0; }
   #project-toggle[aria-expanded="true"] .icon { transform: rotate(180deg); }
   .sidebar:not(.is-open) .project-list { display: none; }
   .sidebar.is-open .project-list { grid-template-columns: repeat(auto-fit, minmax(128px, 1fr)); padding-top: 6px; }
+  .platform-at-a-glance { grid-template-columns: repeat(3,minmax(0,1fr)); margin-top: 4px; padding-top: 3px; }
+  .platform-at-a-glance button { flex-wrap: wrap; gap: 1px 4px; min-height: 27px; padding: 2px 4px; }
   .editor-layout, .render-layout { grid-template-columns: minmax(0,1fr); }
   .stage-viewport { height: clamp(205px, 57vw, 360px); }
   .asset-list { grid-template-columns: repeat(auto-fill, minmax(min(100%, 151px), 1fr)); gap: 11px 9px; }
   .work-tabs button { min-height: 44px; }
-  .work-tabs { min-height: 44px; }
+  .work-tabs { min-height: 44px; overflow-x: auto; scrollbar-width: none; }
   .signin { margin-inline: 12px; }
   .vp-nav .app-nav { position: static; width: 100%; margin-top: 5px; box-shadow: none; grid-template-columns: repeat(3,minmax(0,1fr)); }
   .studio-account:has(.vp-nav[open]) { flex-basis: 100%; flex-wrap: wrap; }
   .vp-nav[open] { order: 2; width: 100%; }
+  .platform-account { grid-template-columns: repeat(2,minmax(0,1fr)); align-items: start; }
+  .platform-account button { justify-self: start; }
 }
 @media (max-width: 480px) {
   .studio-bar { gap: 6px 8px; }
@@ -242,6 +271,12 @@ dialog .notice { margin: 7px 0; }
   .view-heading .actions { gap: 4px; }
   .view-heading .actions button { min-height: 33px; padding: 4px 7px; font-size: 12px; }
   .view-heading .actions .icon-button { width: 31px; min-width: 31px; }
+  .work-tabs { gap: 10px; }
+  .work-tabs button { font-size: 12px; gap: 4px; }
+  .work-tabs .icon { width: 14px; height: 14px; }
+  .platform-summary { gap: 5px; }
+  button.platform-card { padding: 7px; font-size: 12px; }
+  .platform-card-name strong { font-size: 14px; }
   .drop-zone { gap: 5px; padding-inline: 6px; font-size: 12px; }
   .asset-play { width: 34px; height: 34px; }
   .comparison .columns { grid-template-columns: minmax(0,1fr); }

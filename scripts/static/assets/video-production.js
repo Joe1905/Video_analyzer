@@ -11,6 +11,7 @@
   let assetFolder = "", uploadTarget = "", uploadFilesSelected = [];
   let view = "library", activeShot = "", stageChoice = "";
   let batches = [], activeBatch;
+  let platformDirectory = [], platformFocus = "libtv";
   const folderBatch = new Map();
   let requests = new AbortController();
   const selectionKey = "video-production.selection-change";
@@ -28,6 +29,7 @@
     chevron:"m6 9 6 6 6-6",
     history:"M4 12a8 8 0 1 1 2.5 5.8M4 6v6h6m2-5v5l3 2",
     dots:"M4 12h1m6.5 0h1m6.5 0h1",
+    link:"M10 13a3.5 3.5 0 0 0 5 0l3-3a3.5 3.5 0 0 0-5-5l-1.5 1.5m2.5 4.5a3.5 3.5 0 0 0-5 0l-3 3a3.5 3.5 0 0 0 5 5l1.5-1.5",
   };
 
   function node(tag, text, className) {
@@ -122,7 +124,7 @@
   function canLeave() {
     return !dirty || window.confirm("当前有未保存的脚本编辑，确定放弃？");
   }
-  const panes = {library:"assets", story:"story-view", render:"render-view"};
+  const panes = {library:"assets", story:"story-view", render:"render-view", platforms:"platform-view"};
   function showView(next, scroll = false) {
     view = next;
     for (const control of $("work-tabs").querySelectorAll("[role=tab]")) {
@@ -133,6 +135,10 @@
     }
     if (view === "story") drawStage();
     else clearStage();
+    if (view === "platforms") {
+      if (platformDirectory.length) drawPlatformStatus();
+      else run(loadPlatformStatus);
+    }
     if (scroll) window.scrollTo(0, 0);
   }
   const workTabs = [...$("work-tabs").querySelectorAll("[role=tab]")];
@@ -177,7 +183,7 @@
     options($("ratio"), app.ratios, "9:16");
     platformChanged();
     drawProjects();
-    await refreshAssets();
+    await Promise.all([refreshAssets(), loadPlatformStatus()]);
     if (app.projects.length) await loadProject(app.projects[0].id);
     showView("library");
   }
@@ -207,6 +213,10 @@
     batches = [];
     activeBatch = undefined;
     folderBatch.clear();
+    platformDirectory = [];
+    platformFocus = "libtv";
+    for (const id of ["platform-at-a-glance", "platform-summary", "platform-accounts", "platform-simulation"]) $(id).replaceChildren();
+    $("platform-details").hidden = true;
     drawUploadBatch();
     clearStage();
     app = project = plan = undefined;
@@ -569,11 +579,104 @@
     drawRefs();
   }
   function accountChanged() {
-    const mock = $("account").value.startsWith("mock-");
+    const current = app.accounts.find(account => account.id === $("account").value);
+    const mock = current?.mode === "mock";
+    const provider = $("platform").value;
+    const method = platformDirectory.find(platform => platform.id === provider)?.method;
+    $("generation-account-summary").textContent = [app.platforms[provider].label, method, current?.label,
+      mock ? "模拟模式" : "真实模式"].filter(Boolean).join(" · ");
     $("account-note").textContent = mock
       ? (app.fixture ? "模拟使用测试视频，预计 0 积分" : "模拟已启用，播放样片待配置")
       : "可核查当前授权。真实生成仍需确认单。";
     $("transient-label").hidden = !mock;
+  }
+  $("view-platform-status").onclick = () => {
+    platformFocus = $("platform").value;
+    showView("platforms", true);
+  };
+  const accountStates = {connected:"授权有效", expired:"授权过期", unconnected:"未授权", disconnected:"接口断连", unknown:"待核验"};
+  const timeLabel = value => value ? new Date(value * 1000).toLocaleString("zh-CN", {
+    hour12:false, timeZone:"Asia/Shanghai",
+  }) : "尚未核验";
+
+  async function loadPlatformStatus() {
+    const workspace = app;
+    if (!platformDirectory.length) $("platform-status-message").textContent = "正在读取平台状态";
+    try {
+      const result = await api("/platform-status");
+      if (switching || app !== workspace) return;
+      platformDirectory = result;
+      $("platform-status-message").textContent = "";
+      drawPlatformStatus();
+      accountChanged();
+    } catch (error) {
+      if (switching || error.name === "AbortError") return;
+      $("platform-status-message").textContent = "平台状态暂不可用";
+    }
+  }
+
+  function drawPlatformStatus() {
+    const current = platformDirectory.find(platform => platform.id === platformFocus);
+    $("platform-at-a-glance").replaceChildren(...platformDirectory.map(platform => {
+      const launch = button("", () => { platformFocus = platform.id; showView("platforms", true); });
+      launch.title = platform.label + " " + platform.method + " 接入详情";
+      launch.append(node("span", platform.label), node("small", platform.connected + "/" + platform.configured + " 已连接"));
+      return launch;
+    }));
+    $("platform-summary").replaceChildren(...platformDirectory.map(platform => {
+      const pick = button("", () => {
+        platformFocus = platform.id;
+        drawPlatformStatus();
+        $("platform-summary").querySelector('[aria-pressed="true"]')?.focus();
+      });
+      pick.className = "platform-card";
+      pick.dataset.platform = platform.id;
+      pick.setAttribute("aria-pressed", String(platform === current));
+      const name = node("span", undefined, "platform-card-name");
+      name.append(node("strong", platform.label), node("span", platform.method, "status-pill"));
+      pick.append(name, node("span", platform.connected + " / " + platform.configured + " 已连接", "platform-count"),
+        node("small", platform.unconnected ? platform.unconnected + " 未授权" : "真实账号"));
+      return pick;
+    }));
+    $("platform-details").hidden = !current;
+    if (!current) return;
+    $("platform-name").textContent = current.label + " · " + current.method;
+    $("platform-detail-note").textContent = "刷新只读取授权状态与可查询积分，不扣费。";
+    $("platform-accounts").replaceChildren(...current.accounts.map(account => {
+      const row = node("article", undefined, "platform-account");
+      row.dataset.account = account.id;
+      const head = node("div", undefined, "platform-account-name");
+      const state = node("span", accountStates[account.state], "account-state");
+      state.dataset.state = account.state;
+      head.append(node("strong", account.label), state);
+      const capability = node("div", undefined, "account-capability");
+      capability.append(node("strong", account.capability), node("small", "生成关闭 · " + account.reason));
+      const points = node("div", undefined, "account-balance");
+      const old = account.balance !== null && (account.stale || account.balance_at < account.checked_at || account.state !== "connected");
+      points.append(node("small", old ? "上次余额" : "积分余额"), node("strong", account.balance === null
+        ? "未知" : new Intl.NumberFormat("zh-CN").format(account.balance) + " 积分"));
+      if (old) points.append(node("small", timeLabel(account.balance_at)));
+      const time = node("div", undefined, "account-time");
+      time.append(node("small", account.stale ? "上次核验 · 旧数据" : "上次核验"), node("span", timeLabel(account.checked_at)));
+      if (account.attempted_at && account.state === "disconnected") time.append(node("small", "最近尝试 " + timeLabel(account.attempted_at)));
+      const refresh = button("刷新状态", async () => {
+        const result = await api("/platform-status/" + account.id + "/refresh", {});
+        if (switching) return;
+        await loadPlatformStatus();
+        if (view === "platforms" && platformFocus === account.platform) {
+          $("platform-status-message").textContent = result.cached ? "刚核验过该账号，已显示最新记录。"
+            : account.label + " · " + accountStates[result.state];
+          $("platform-accounts").querySelector('[data-account="' + account.id + '"] button')?.focus();
+        }
+      });
+      refresh.setAttribute("aria-label", "刷新 " + current.label + " " + account.label);
+      refresh.className = "compact-button";
+      row.append(head, capability, points, time, refresh);
+      return row;
+    }));
+    if (!current.accounts.length) $("platform-accounts").append(node("p", "暂无真实账号配置", "muted"));
+    $("platform-simulation").replaceChildren(node("strong", current.simulation.label),
+      node("span", "受控模拟，不计入真实账号", "muted"));
   }
   function drawRefs() {
     const contract = app?.platforms[$("platform").value];

@@ -16,6 +16,7 @@ from urllib.parse import parse_qs
 from production_auth import API, PAGE, SESSION, STATE, WorkbenchError
 import production_auth as auth
 import production_platforms as platforms
+from production_account_status import PlatformStatus
 
 
 TEMPLATE_VERSION = "N1-v1.0-20261224"
@@ -59,6 +60,8 @@ CREATE TABLE IF NOT EXISTS assets(id TEXT PRIMARY KEY, tenant TEXT, owner TEXT, 
 CREATE INDEX IF NOT EXISTS asset_tenant ON assets(tenant, created);
 CREATE TABLE IF NOT EXISTS asset_uploads(tenant TEXT, owner TEXT, upload_id TEXT, asset TEXT,
                                        PRIMARY KEY(tenant, owner, upload_id));
+CREATE TABLE IF NOT EXISTS platform_account_status(id TEXT PRIMARY KEY, state TEXT, balance NUMERIC, checked_at REAL,
+                                                  balance_at REAL, attempted_at REAL NOT NULL);
 CREATE TABLE IF NOT EXISTS project_assets(project TEXT, asset TEXT, created REAL, PRIMARY KEY(project, asset));
 CREATE TABLE IF NOT EXISTS plans(id TEXT PRIMARY KEY, tenant TEXT, owner TEXT, spec TEXT, expires REAL);
 CREATE TABLE IF NOT EXISTS jobs(id TEXT PRIMARY KEY, tenant TEXT, owner TEXT, project TEXT, spec TEXT,
@@ -125,6 +128,7 @@ class Workbench:
         self.thumbnail_lock = threading.Lock()
         self.worker_slots = threading.BoundedSemaphore(2)
         self.initialized = False
+        self.platform_status = PlatformStatus(self.root, self.db, pool)
 
     @contextmanager
     def db(self):
@@ -518,7 +522,8 @@ class Workbench:
                     or user["subject"] not in record.get("owners", [])):
                 continue
             platform, key, profile, binding = (record.get(name) for name in ("platform", "id", "profile", "binding"))
-            profiles = {"libtv": {"1", "2", "generation"}, "jimeng": {"1", "2"}, "vidu": {"1"}}
+            profiles = {"libtv": {"1", "2", "generation"}, "jimeng": platforms.PROFILE_HOMES,
+                        "vidu": platforms.VIDU_PROFILE_HOMES}
             if (not isinstance(key, str) or not re.fullmatch(r"[a-z0-9][a-z0-9-]{0,63}", key)
                     or key.startswith("mock-") or not isinstance(binding, str) or not platforms.valid_id(binding)
                     or platform not in profiles or profile not in profiles[platform]):
@@ -903,6 +908,7 @@ def handle(handler, parsed, workbench, serve_file, render, directory):
         asset = re.fullmatch(r"/assets/([a-f0-9]{32})(?:/(thumbnail|preview|original|download|replace|visibility|product|delete))?", path)
         project = re.fullmatch(r"/projects/([a-f0-9]{32})(?:/(save|rewrite|restore|jobs|assets))?", path)
         job = re.fullmatch(r"/jobs/([a-f0-9]{32})(?:/(advance|media/([a-f0-9]{32})))?", path)
+        observation = re.fullmatch(r"/platform-status/([a-z]+-[0-9]+)/refresh", path)
         if method in {"GET", "HEAD"}:
             if asset and asset[2] in {"thumbnail", "preview", "original", "download"}:
                 if asset[2] == "thumbnail":
@@ -921,6 +927,8 @@ def handle(handler, parsed, workbench, serve_file, render, directory):
                 raise WorkbenchError("找不到该内容", 404)
             if path == "/bootstrap":
                 result = workbench.bootstrap(user, config)
+            elif path == "/platform-status":
+                result = workbench.platform_status.snapshot(config)
             elif path == "/assets":
                 result = workbench.assets(user)
             elif asset and asset[2] is None:
@@ -957,6 +965,8 @@ def handle(handler, parsed, workbench, serve_file, render, directory):
                     result = workbench.manage_asset(user, asset[1], body, asset[2])
                 elif path == "/account-status":
                     result = workbench.account_status(user, body.get("account"))
+                elif observation:
+                    result = workbench.platform_status.refresh(observation[1], config)
                 elif path == "/plans":
                     result = workbench.plan(user, body)
                 elif path == "/jobs":

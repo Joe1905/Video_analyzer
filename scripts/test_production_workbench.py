@@ -17,6 +17,7 @@ from PIL import Image
 import production_auth as auth
 import production_platforms as platforms
 from production_workbench import N1_PRODUCT, Workbench
+from production_account_status import PlatformStatus
 
 
 ORIGIN = "http://127.0.0.1:4003"
@@ -82,6 +83,13 @@ def accept_local_contracts(store):
     assert text_call.call_count == 1 and "改变画面" in text_call.call_args.kwargs["prompt"]
     wrapped = SimpleNamespace(structured_content={"data": {"task_id": "task-example"}}, is_error=False)
     assert platforms.libtv_result(wrapped, "submit") == {"remote": ["task-example"]}
+    known = ("jimeng", "42", False, None)
+    zero = PlatformStatus._view("jimeng-42", known, {"state":"connected", "balance":0, "checked_at":1,
+                                                    "balance_at":1, "attempted_at":1})
+    assert zero["balance"] == 0 and zero["stale"] and not zero["generation"]
+    assert PlatformStatus._view("jimeng-42", known, None)["balance"] is None
+    directory = store.platform_status.entries({"platform_status_pending":{"jimeng":[42, 43]}})
+    assert directory["jimeng-42"][2] and directory["jimeng-43"][2]
     with TemporaryDirectory() as directory:
         home = Path(directory)
         for name in ("jimeng", "vidu"):
@@ -116,6 +124,7 @@ def project(session, title):
 
 def accept_api(store, alice, bob, outsider):
     call(requests.Session(), "/bootstrap", 401)
+    call(requests.Session(), "/platform-status", 401)
     assert call(requests.Session(), "/auth").json() == {"oauth": False, "selection": True}
     first, other = project(alice, "验收 · N1 取餐"), project(bob, "验收 · N1 柜台")
     route = "/projects/" + first["id"]
@@ -123,6 +132,10 @@ def accept_api(store, alice, bob, outsider):
     call(bob, route + "/save", 404, body={"base": 1, "shots": first["versions"][0]["shots"]})
     call(bob, route + "/jobs", 404)
     call(alice, "/account-status", 403, body={"account": "jimeng-operator"})
+    directory = call(alice, "/platform-status").json()
+    assert [platform["id"] for platform in directory] == ["libtv", "jimeng", "vidu"]
+    assert all(platform["simulation"]["mode"] == "mock" for platform in directory)
+    call(alice, "/platform-status/jimeng-99999/refresh", 404, body={})
     call(alice, "/projects", 403, body={"title": "跨站"}, headers={"Origin": "http://external.invalid"})
     original = first["versions"][0]["shots"]
     updated = call(alice, route + "/rewrite", body={"base": 1, "shot": original[0]["id"],
@@ -464,6 +477,9 @@ def accept_lan_directory(store):
             boot_a = page.request.get(ORIGIN + auth.API + "/bootstrap").json()
             assert boot_a["selection"] and not boot_a["manage"] and not boot_a["live"] and not boot_a["text_live"]
             assert all(item["mode"] == "mock" for item in boot_a["accounts"])
+            page.locator("#tab-platforms").click()
+            page.locator("#platform-summary [data-platform=vidu]").wait_for()
+            page.locator("#tab-library").click()
             page.get_by_role("button", name="新建", exact=True).click()
             page.locator("#title").fill(title)
             page.get_by_role("button", name="建立草稿").click()
@@ -640,6 +656,65 @@ def capture_studio(store, media, evidence):
         cleanup_tenant(store, tenant)
 
 
+def accept_platform_accounts(store, evidence):
+    from playwright.sync_api import sync_playwright
+
+    tenant = "visual-review-" + uuid.uuid4().hex
+    token = auth.issue_session(store.db, tenant, "observer", "账号状态验收", age=600, verified=False)
+    try:
+        with sync_playwright() as playwright:
+            browser = playwright.chromium.launch(headless=True, args=["--no-sandbox"])
+            context = browser.new_context(viewport={"width":1440, "height":930})
+            context.add_cookies([{"name":auth.LAN_SESSION, "value":token, "url":ORIGIN}])
+            page = context.new_page()
+            errs = []
+            page.on("pageerror", lambda error: errs.append(str(error)))
+            page.goto(ORIGIN + auth.PAGE, wait_until="networkidle")
+            assert page.locator("#projects").inner_text() == "暂无项目"
+            assert page.locator("#platform-at-a-glance button").count() == 3
+            page.locator("#tab-platforms").click()
+            snapshots = page.request.get(ORIGIN + auth.API + "/platform-status").json()
+            allowed = {"id", "label", "platform", "method", "mode", "configured", "state", "balance", "checked_at",
+                       "balance_at", "attempted_at", "stale", "capability", "generation", "reason"}
+            for platform in snapshots:
+                identifier = platform["id"]
+                page.locator(f"#platform-summary [data-platform={identifier}]").click()
+                for account in platform["accounts"]:
+                    row = page.locator(f'.platform-account[data-account="{account["id"]}"]')
+                    with page.expect_response(lambda response: response.url.endswith("/" + account["id"] + "/refresh")) as refreshed:
+                        row.get_by_role("button", name=f'刷新 {platform["label"]} {account["label"]}', exact=True).click()
+                    response = refreshed.value
+                    assert response.ok
+                    result = response.json()
+                    assert set(result) <= allowed | {"cached"}
+                    assert result["generation"] is False and result["checked_at"] is not None
+                    if account["configured"]:
+                        assert result["state"] == "connected", result["state"]
+                        assert (result["balance"] is None) == (identifier == "libtv")
+                    else:
+                        assert result["state"] == "unconnected" and result["balance"] is None
+                    print("READ_ONLY", identifier, account["label"], result["state"], result["balance"], result["checked_at"])
+                    page.get_by_role("button", name=f'刷新 {platform["label"]} {account["label"]}', exact=True).wait_for()
+                assert page.locator("#platform-simulation").is_visible()
+                if evidence:
+                    page.screenshot(path=evidence / f"studio-platform-{identifier}.png")
+            assert all(account["mode"] == "mock" for account in page.request.get(ORIGIN + auth.API + "/bootstrap").json()["accounts"])
+            headers = {"Origin":ORIGIN, "X-Workbench-Context":page.request.get(ORIGIN + auth.API + "/bootstrap").json()["context"]}
+            response = page.request.post(ORIGIN + auth.API + "/account-status", data={"account":"jimeng-1"}, headers=headers)
+            assert response.status == 403
+            page.set_viewport_size({"width":390, "height":844})
+            page.locator("#platform-summary [data-platform=jimeng]").click()
+            page.evaluate("window.scrollTo(0, 0)")
+            assert page.evaluate("document.documentElement.scrollWidth <= innerWidth")
+            assert not errs, errs
+            if evidence:
+                page.screenshot(path=evidence / "studio-mobile-platform.png")
+            browser.close()
+        print("PASS no-project LAN platform summary, account refresh, rights separation and mobile layout")
+    finally:
+        cleanup_tenant(store, tenant)
+
+
 def main():
     assert os.getenv("WEB_PORT") == "4003", "This acceptance only runs on 4003"
     assert platforms.result_file(Path(FIXTURE)), "Existing synthetic test video missing"
@@ -671,6 +746,8 @@ def main():
         accept_lan_directory(store)
         if evidence and os.getenv("WORKBENCH_VISUAL_DIR"):
             capture_studio(store, Path(os.environ["WORKBENCH_VISUAL_DIR"]), evidence)
+        if os.getenv("WORKBENCH_PLATFORM_PROOF") == "1":
+            accept_platform_accounts(store, evidence)
         if evidence:
             print("EVIDENCE", evidence)
     finally:

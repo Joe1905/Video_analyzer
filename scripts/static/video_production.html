@@ -26,12 +26,14 @@
     <aside class="sidebar" aria-label="项目">
       <div class="sidebar-head"><h2>我的项目</h2><button id="project-toggle" class="icon-button" aria-expanded="false" aria-controls="projects" aria-label="展开项目"><span data-icon="chevron"></span></button><button id="new-project" class="compact-button"><span data-icon="plus"></span>新建</button></div>
       <div id="projects" class="project-list"></div>
+      <div id="platform-at-a-glance" class="platform-at-a-glance" aria-label="平台接入概要"></div>
     </aside>
     <div class="studio-main">
       <div id="work-tabs" class="work-tabs" role="tablist" aria-label="制作阶段">
         <button id="tab-library" role="tab" aria-controls="assets" aria-selected="true" data-view="library"><span data-icon="library"></span>素材库</button>
         <button id="tab-story" role="tab" aria-controls="story-view" aria-selected="false" tabindex="-1" data-view="story"><span data-icon="film"></span>分镜</button>
         <button id="tab-render" role="tab" aria-controls="render-view" aria-selected="false" tabindex="-1" data-view="render"><span data-icon="play"></span>生成与任务</button>
+        <button id="tab-platforms" role="tab" aria-controls="platform-view" aria-selected="false" tabindex="-1" data-view="platforms"><span data-icon="link"></span>平台与账号</button>
       </div>
       <section id="assets" role="tabpanel" aria-labelledby="tab-library" class="workspace-view">
         <div class="section-heading view-heading">
@@ -95,6 +97,7 @@
             <label>片段时长<select id="duration"></select></label><label>分辨率<select id="size"></select></label>
             <label>每镜头份数<select id="count"><option>1</option><option>2</option><option>3</option></select></label>
           </div>
+          <div class="generation-account"><p id="generation-account-summary"></p><button id="view-platform-status" type="button" class="compact-button">查看接入状态</button></div>
           <p class="muted" id="platform-note"></p>
           <div class="actions"><button type="button" id="account-status">检查账号授权</button><span id="account-note" role="status"></span></div>
           <fieldset><legend>镜头范围</legend><div id="scope" class="choices"></div></fieldset>
@@ -108,6 +111,16 @@
         <div id="jobs" class="job-list"></div>
       </section>
         </div>
+      </section>
+      <section id="platform-view" role="tabpanel" aria-labelledby="tab-platforms" class="workspace-view" hidden>
+        <div class="section-heading view-heading"><div><p class="breadcrumb">只读接入状态</p><h2>平台与账号</h2></div></div>
+        <p id="platform-status-message" class="muted" role="status"></p>
+        <div id="platform-summary" class="platform-summary" role="group" aria-label="平台接入概要"></div>
+        <section id="platform-details" class="platform-details" hidden>
+          <div class="section-heading"><div><h3 id="platform-name"></h3><p id="platform-detail-note" class="muted"></p></div><span class="muted">北京时间</span></div>
+          <div id="platform-accounts" class="platform-accounts"></div>
+          <div id="platform-simulation" class="platform-simulation"></div>
+        </section>
       </section>
     </div>
   </div>

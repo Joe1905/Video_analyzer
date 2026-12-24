@@ -26,10 +26,13 @@ docker-compose -p short-video-analyzer-dev -f docker-compose.yml -f docker-compo
 | `asset_managers` | 团队 `tenant_key` 到素材管理员 `open_id` 数组的映射。仅管理员可把素材标为 N1 基础素材。 |
 | `accounts` | 私有平台账号白名单。每个条目包含 `id`、`label`、`tenant`、`owners`（有权使用的飞书 `open_id` 数组）、`platform`、`profile` 和 `binding`（32 位小写十六进制）。更换平台授权时换掉对应的 `binding`。 |
 | `mock_fixture` | 容器内经管理员核实的非敏感 MP4 绝对路径。 |
+| `platform_status_pending` | 按平台登记尚未授权的只读观察编号，例如 `{"jimeng": [3]}`。待授权条目不计入真实已配置账号数，也不调用上游。 |
 | `text_live` | 管理员允许后，使用项目已有 DeepSeek 文本服务做局部重制。 |
 | `live` | 管理员允许真实付费生成的总开关。即梦和 Vidu 还要求宿主机 `~/.local/state/production-workbench/live-enabled`，本轮不设置。 |
 
 4003 的内网 HTTP 入口复用邻聊和云盘的飞书目录。服务端按选中的飞书标识读写工作区。需要本人身份核验的操作依赖独立的飞书 OAuth 会话，按飞书核验的 `tenant_key` / `open_id` 处理。 [飞书网站身份验证](https://open.feishu.cn/document/ukTMukTMukTM/uETOwYjLxkDM24SM5AjN)
+
+「平台与账号」在没有项目时也可进入。它读取 LibTV 只读账号池和受保护 CLI 的账号配置，只展示编号、授权状态、可查询余额和核验时间。逐账号刷新只调用只读接口。相同账号 12 秒内共用结果，断连时保留上次可用余额并标明时间。该页面的状态列表独立于实际生成账号授权。
 
 部署本人 OAuth 时使用 HTTPS 来保护 OAuth state 与会话 Cookie。飞书要求回调地址登记到应用白名单。 [飞书访问凭证文档](https://open.feishu.cn/document/server-docs/api-call-guide/calling-process/get-access-token)
 

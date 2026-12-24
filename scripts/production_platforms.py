@@ -9,7 +9,7 @@ import subprocess
 from urllib.parse import urlsplit
 
 from jimeng_preflight import CLI_RELEASE, PROFILE_HOMES, SOCKET_FILE, STATE_ROOT
-from jimeng_preflight import cli_environment, query_host
+from jimeng_preflight import cli_environment, preflight, query_host, run_cli
 
 
 class PlatformError(Exception):
@@ -26,6 +26,7 @@ CONTRACTS = {
              "note": "宿主机 CLI。Vidu 使用正常积分档，预览输出采用 H.264。"},
 }
 RATIOS = ["9:16", "16:9", "1:1"]
+VIDU_PROFILE_HOMES = {"1": "."}
 KEY = re.compile(r"[a-f0-9]{32}\Z")
 REMOTE = re.compile(r"[A-Za-z0-9][A-Za-z0-9_.:-]{0,159}\Z")
 MAX_BYTES = 128 * 1024 * 1024
@@ -124,20 +125,54 @@ def unpack(platform, action, payload):
     return {"state": "running"}
 
 
+def observe_cli(platform, profile, executable, account_home):
+    if platform == "jimeng":
+        def inspect(operation):
+            return preflight(f"operation={operation}&profile={profile}",
+                             lambda _, args: run_cli(executable, account_home, args))
+
+        result = inspect("status")
+        if result["status"] != "ok":
+            return {"state": {"login_expired":"expired", "not_logged_in":"unconnected"}.get(
+                result["status"], "disconnected")}
+        result = inspect("credits")
+        if result["status"] == "ok":
+            return {"state": "connected", "balance": result["data"]["balance"]}
+        state = {"login_expired":"expired", "not_logged_in":"unconnected"}.get(result["status"], "connected")
+        return {"state": state, "balance": None}
+
+    result = subprocess.run([str(executable), *cli_args(platform, "status", {})], cwd=account_home,
+                            env=cli_environment(account_home), stdin=subprocess.DEVNULL, stdout=subprocess.PIPE,
+                            stderr=subprocess.PIPE, timeout=16, check=False)
+    if result.returncode == 0 and len(result.stdout) <= 512 * 1024:
+        payload = json.loads(result.stdout)
+        if isinstance(payload, dict) and payload.get("ok") is True:
+            return {"state":"connected", "balance":quote_value(payload.get("credits"))}
+    # Classify known auth errors without returning CLI output or identifiers.
+    message = (result.stderr[:16384] + result.stdout[:16384]).decode("utf-8", errors="replace").lower()
+    if re.search(r"expired (token|credential)|(token|credential) (is |has )?expired|\bhttp\s*401\b|\b401 unauthorized\b", message):
+        return {"state":"expired"}
+    if re.search(r"not logged in|missing (token|credential)|no (token|credential)|token not (found|configured)", message):
+        return {"state":"unconnected"}
+    return {"state":"disconnected"}
+
+
 def host_request(message, home, data_dir):
     """JSON RPC over the existing mode-0600 socket. Never accepts arbitrary CLI arguments."""
     try:
         platform, action, profile = (message[key] for key in ("platform", "action", "profile"))
-        if action not in {"status", "quote", "submit", "poll"}:
+        if action not in {"observe", "status", "quote", "submit", "poll"}:
             raise PlatformError("invalid_action")
         if platform == "jimeng" and profile in PROFILE_HOMES:
             executable = home / CLI_RELEASE
             account_home = home / STATE_ROOT / PROFILE_HOMES[profile]
-        elif platform == "vidu" and profile == "1":
+        elif platform == "vidu" and profile in VIDU_PROFILE_HOMES:
             executable = home / ".local/bin/vidu-cli"
-            account_home = home
+            account_home = home / VIDU_PROFILE_HOMES[profile]
         else:
             raise PlatformError("invalid_account")
+        if action == "observe":
+            return observe_cli(platform, profile, executable, account_home)
         # A separate host switch protects commands with external side effects.
         if action == "submit" and not (home / ".local/state/production-workbench/live-enabled").is_file():
             raise PlatformError("host_live_disabled")
