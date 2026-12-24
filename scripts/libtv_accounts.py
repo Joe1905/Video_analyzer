@@ -300,7 +300,7 @@ class LibTVAccounts:
             client = await self.steps.get_client(context, discovery, list(self.scopes))
             pending = await self.steps.start_authorization(context, discovery, client, list(self.scopes))
             with self.lock:
-                self.pending[slot] = (browser, pending, context, origin)
+                self.pending[slot] = (browser, pending)
             return pending.url
 
     def cancel(self, slot, browser):
@@ -329,10 +329,10 @@ class LibTVAccounts:
                 if self._active_pending(slot) is not current:
                     raise PoolError("此授权链接已失效，请返回账号池重新发起", stage="callback", kind="browser_or_state")
                 del self.pending[slot]
-            _, pending, context, origin = current
+            _, pending = current
             try:
                 tokens = await self.steps.finish_authorization(
-                    context, pending, origin + self.callback + "?" + callback_query
+                    self.context, pending, pending.redirect_uri + "?" + callback_query
                 )
             except AuthorizationFailedError as exc:
                 if exc.reason not in TOKEN_REFUSALS:
