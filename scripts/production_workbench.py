@@ -1,10 +1,8 @@
 """NeuroBuddie N1 projects, revisions, shared assets and budgeted platform jobs."""
 
-import asyncio
 import json
 import os
 import re
-import ssl
 import shutil
 import sqlite3
 import subprocess
@@ -14,7 +12,7 @@ import time
 import uuid
 from contextlib import closing, contextmanager
 from pathlib import Path
-from urllib.parse import parse_qs, urlencode, urlsplit
+from urllib.parse import parse_qs
 
 from production_auth import API, PAGE, SESSION, STATE, WorkbenchError
 import production_auth as auth
@@ -22,7 +20,6 @@ import production_happywan as happywan
 import production_vidu_studio as vidu_studio
 import production_platforms as platforms
 from production_account_status import PlatformStatus
-from libtv_accounts import LibTVAccounts, PoolError, READ_SCOPE
 
 
 TEMPLATE_VERSION = "N1-v1.0-20261224"
@@ -51,15 +48,10 @@ N1_PRODUCT = "neurobuddie-n1"
 ASSET_PRODUCTS = {N1_PRODUCT: "NeuroBuddie N1"}
 ASSET_TYPES = {"jpg": "image", "jpeg": "image", "png": "image", "mp4": "video"}
 MAX_UPLOAD = 50 * 1024 * 1024
-LIBTV_PRODUCTION = API + "/libtv-production"
-LIBTV_BROWSER = "video_production_libtv"
-LAN_WORKBENCH = "http://192.168.1.254:4003" + PAGE
-LIBTV_SCOPES = (READ_SCOPE, "libtv:project:read", "libtv:task:write")
 TABLES = """
 CREATE TABLE IF NOT EXISTS sessions(token TEXT PRIMARY KEY, tenant TEXT, subject TEXT, name TEXT, expires REAL,
                                     verified INTEGER DEFAULT 0);
 CREATE TABLE IF NOT EXISTS oauth_states(token TEXT PRIMARY KEY, verifier TEXT, expires REAL);
-CREATE TABLE IF NOT EXISTS libtv_handoffs(token TEXT PRIMARY KEY, slot INTEGER, expires REAL, started INTEGER DEFAULT 0);
 CREATE TABLE IF NOT EXISTS projects(id TEXT PRIMARY KEY, tenant TEXT, owner TEXT, title TEXT, brief TEXT,
                                     source TEXT, head INTEGER, updated REAL);
 CREATE INDEX IF NOT EXISTS project_owner ON projects(tenant, owner, updated);
@@ -174,8 +166,6 @@ class Workbench:
     def __init__(self, data_dir, pool=None):
         self.root = data_dir / "production-workbench"
         self.pool = pool
-        self.libtv_production = LibTVAccounts(self.root / "libtv-production", page=LIBTV_PRODUCTION, scopes=LIBTV_SCOPES,
-                                             expected_subject=pool.subject_for_slot if pool else None)
         self.initialize_lock = threading.Lock()
         self.asset_lock = threading.RLock()
         self.thumbnail_lock = threading.Lock()
@@ -835,22 +825,21 @@ class Workbench:
                     key = f"real-{provider}-{profile}"
                     accounts[key] = {"id": key, "binding": auth.digest(key)[:32], "platform": provider, "mode": "live",
                                      "profile": profile, "label": f"账号 {int(profile):02d}"}
-            for slot in self.libtv_production.public_accounts():
-                number = slot["slot"]
+            cli = next(item for item in self.platform_status.snapshot(config) if item["id"] == "libtv")
+            for slot in cli["accounts"]:
+                number = int(slot["id"].rsplit("-", 1)[-1])
                 key = f"real-libtv-{number}"
-                try:
-                    binding = self.libtv_production.pin(number)
-                except PoolError:
-                    binding = None
-                settings = config.get("libtv_production", {}).get(str(number), {})
-                accounts[key] = {**settings, "id": key, "binding": binding, "platform": "libtv", "mode": "live",
-                                 "profile": "generation", "slot": number, "label": f"账号 {number:02d}",
-                                 "authorization": slot["status"]}
+                settings = config.get("libtv_cli", {}).get(str(number), {})
+                accounts[key] = {**settings, "id": key, "binding": auth.digest("cli:" + key)[:32],
+                                 "platform": "libtv", "mode": "live", "transport":"cli", "profile":str(number),
+                                 "label": slot["label"], "authorization": slot["state"]}
         for record in config.get("accounts", []) if user.get("verified") else ():
             if (not isinstance(record, dict) or record.get("tenant") != user["tenant"]
                     or user["subject"] not in record.get("owners", [])):
                 continue
             platform, key, profile, binding = (record.get(name) for name in ("platform", "id", "profile", "binding"))
+            if platform == "libtv":
+                continue  # LibTV workbench accounts only use the team CLI slots.
             profiles = {"libtv": {"1", "2", "generation"}, "jimeng": platforms.PROFILE_HOMES,
                         "vidu": platforms.VIDU_PROFILE_HOMES}
             if (not isinstance(key, str) or not re.fullmatch(r"[a-z0-9][a-z0-9-]{0,63}", key)
@@ -873,54 +862,7 @@ class Workbench:
             return {"state": "mock", "detail": "受控模拟，不调用平台"}
         return self.provider(account, "status", refresh=True)
 
-    def libtv_handoff(self, slot, config):
-        origin = libtv_https_origin(config)
-        if not origin:
-            return {"official_url": platforms.OFFICIAL_WEB["libtv"],
-                    "detail": "LibTV 不接受当前内网 HTTP 回调。团队授权等待管理员提供并核验 LibTV 接受的 HTTPS 回调域名和反代。已有授权仍可用。"}
-        code = auth.secrets.token_urlsafe(32)
-        with self.db() as conn:
-            conn.execute("DELETE FROM libtv_handoffs WHERE expires<=?", (time.time(),))
-            conn.execute("INSERT INTO libtv_handoffs(token,slot,expires) VALUES (?,?,?)",
-                         (auth.digest(code), slot, time.time() + 600))
-        return {"url": origin + LIBTV_PRODUCTION + "/start?" + urlencode({"ticket": code})}
-
-    def libtv_bridge(self, action, code, origin, query=""):
-        if not isinstance(code, str) or not re.fullmatch(r"[A-Za-z0-9_-]{43}", code):
-            raise WorkbenchError("授权会话无效，请回到工作台重新发起", 400)
-        token = auth.digest(code)
-        if action == "complete" and not 1 <= len(query) <= 6144:
-            raise WorkbenchError("LibTV 回调参数不完整", 400)
-        with self.db() as conn:
-            if action == "start":
-                cursor = conn.execute("UPDATE libtv_handoffs SET started=1 WHERE token=? AND expires>? AND started=0 RETURNING slot",
-                                      (token, time.time()))
-            else:
-                cursor = conn.execute("DELETE FROM libtv_handoffs WHERE token=? AND expires>? AND started=1 RETURNING slot",
-                                      (token, time.time()))
-            rows = cursor.fetchall()
-        if not rows:
-            raise WorkbenchError("授权会话已使用或过期，请回到工作台重新发起", 409)
-        try:
-            if action == "start":
-                return asyncio.run(self.libtv_production.begin(rows[0]["slot"], token, origin=origin))
-            asyncio.run(self.libtv_production.complete(token, query))
-        except PoolError:
-            raise
-        except Exception as exc:
-            raise WorkbenchError("LibTV 官方授权未完成，请核对授权页面或重新发起", 502) from exc
-
     def provider(self, account, action, *args, **kwargs):
-        if account["platform"] == "libtv" and account.get("slot"):
-            if action == "quote" and account["binding"] is None:
-                return {"state": account["authorization"], "detail": "该 LibTV 账号需要完成一次团队制作授权"}
-            try:
-                asyncio.run(self.libtv_production.refresh(account["slot"]))
-                tokens = self.libtv_production.tokens_for_binding(account["binding"])
-            except Exception:
-                return {"state": "expired", "detail": "请重新核验当前 LibTV 制作授权"}
-            return platforms.libtv_action(account, action, kwargs.get("spec") or (args[0] if args else None),
-                                          kwargs.get("remote", ()), kwargs.get("job", ""), self.root, tokens=tokens)
         return platforms.call(self.root, self.pool, account, action, *args, **kwargs)
 
     def bootstrap(self, user, config):
@@ -931,7 +873,6 @@ class Workbench:
                 "live": config.get("live") is True and any(item["mode"] == "live" for item in accounts.values()),
                 "text_live": self.text_allowed(user, config),
                 "happywan_vision_live": self.text_allowed(user, config) and bool(os.getenv("VISION_API_KEY")),
-                "libtv_production": self.libtv_production.public_accounts() if user.get("team_live") else [],
                 "context": user["context"], "selection": not user["verified"],
                 "fixture": self.fixture(config) is not None,
                 "accounts": [{key: item.get(key) for key in ("id", "label", "mode", "platform", "authorization")}
@@ -1021,7 +962,7 @@ class Workbench:
             raise WorkbenchError("单镜头生成提示超长")
         mode = account["mode"]
         quote, balance, quote_reason = None, None, "当前授权仅支持账号读取"
-        if mode == "live" and not (platform == "libtv" and account["profile"] != "generation"):
+        if mode == "live":
             if config.get("live") is not True:
                 raise WorkbenchError("真实生成尚未开启", 409)
             value = self.provider(account, "quote", spec, refs)
@@ -1037,6 +978,7 @@ class Workbench:
         spec.update(project=project["id"], revision=project["head"], title=project["title"], shots=shots,
                     refs=refs, platform=platform, account=account["id"], account_label=account.get("label"),
                     binding=account["binding"], mode=mode, unit_price=quote, balance_at_quote=balance, source_hash=source_hash,
+                    transport=account.get("transport"),
                     transient=mode == "mock" and body.get("transient") is True)
         key = uid()
         with self.db() as conn:
@@ -1274,7 +1216,7 @@ class Workbench:
             result.update(state="running" if result.get("remote") else "unknown", message=
                           "已接单，可续查原任务" if result.get("remote") else "平台接单状态待核对，可尝试回查原任务")
         elif response.get("state") == "succeeded":
-            if spec["platform"] == "libtv":
+            if spec["platform"] == "libtv" and spec.get("transport") != "cli":
                 platforms.fetch_libtv_media(response.get("media", ""), self.root / "results" / f"{item['id']}.mp4",
                                             account.get("media_domains", []))
             result.update(state="succeeded", message="平台成片已存入工作台")
@@ -1295,7 +1237,7 @@ class Workbench:
             raise WorkbenchError("成片尚不可用", 404)
         if spec["mode"] == "mock":
             path = self.fixture(self.config())
-        elif spec["platform"] == "libtv":
+        elif spec["platform"] == "libtv" and spec.get("transport") != "cli":
             path = self.root / "results" / f"{item_id}.mp4"
         else:
             path = self.root.parent / platforms.SOCKET_FILE.parent / "workbench-results" / item_id / "result.mp4"
@@ -1338,24 +1280,6 @@ def request_json(handler, length):
     return value
 
 
-def libtv_https_origin(config):
-    origin = config.get("libtv_oauth_origin")
-    if not isinstance(origin, str):
-        return ""
-    url = urlsplit(origin)
-    if (url.scheme != "https" or not re.fullmatch(r"[a-z0-9][a-z0-9.-]*\.[a-z]{2,}", url.netloc)
-            or url.path or url.query or url.fragment):
-        return ""
-    return origin
-
-
-def is_libtv_bridge(handler, origin):
-    if not origin or handler.headers.get_all("Host") != [urlsplit(origin).netloc]:
-        return False
-    return (isinstance(getattr(handler, "connection", None), ssl.SSLSocket) or
-            handler.client_address[0] in {"127.0.0.1", "::1"} and handler.headers.get_all("X-Forwarded-Proto") == ["https"])
-
-
 def handle(handler, parsed, workbench, serve_file, render, directory):
     if parsed.path == PAGE and handler.command in {"GET", "HEAD"}:
         respond(handler, 200, render(), html=True)
@@ -1372,28 +1296,6 @@ def handle(handler, parsed, workbench, serve_file, render, directory):
         lan = os.getenv("WEB_PORT") == "4003" and auth.is_lan(handler)
         if method == "GET" and path == "/auth":
             respond(handler, 200, {"oauth": bool(oauth), "selection": lan})
-            return True
-        callback = workbench.libtv_production.callback
-        if method == "GET" and parsed.path in {LIBTV_PRODUCTION + "/start", callback}:
-            origin = libtv_https_origin(config)
-            if os.getenv("WEB_PORT") != "4003" or not is_libtv_bridge(handler, origin):
-                raise WorkbenchError("请通过已配置的 LibTV HTTPS 服务端回调入口授权", 403)
-            if parsed.path.endswith("/start"):
-                ticket = params.get("ticket") if len(query.get("ticket", [])) == 1 else None
-                try:
-                    destination = workbench.libtv_bridge("start", ticket, origin)
-                except (PoolError, WorkbenchError):
-                    respond(handler, 303, location=LAN_WORKBENCH + "?libtv=redirect_unavailable")
-                    return True
-                respond(handler, 303, location=destination, cookies=(auth.cookie(LIBTV_BROWSER, ticket, 600, callback),))
-            else:
-                try:
-                    workbench.libtv_bridge("complete", auth.cookie_value(handler, LIBTV_BROWSER), origin, parsed.query)
-                    status = "connected"
-                except (PoolError, WorkbenchError):
-                    status = "unavailable"
-                respond(handler, 303, location=LAN_WORKBENCH + "?libtv=" + status,
-                        cookies=(auth.cookie(LIBTV_BROWSER, "", 0, callback),))
             return True
         if lan and method == "GET" and path == "/directory":
             respond(handler, 200, [{key: entry[key] for key in ("id", "name", "avatarUrl")}
@@ -1430,7 +1332,7 @@ def handle(handler, parsed, workbench, serve_file, render, directory):
         asset = re.fullmatch(r"/assets/([a-f0-9]{32})(?:/(thumbnail|preview|original|download|replace|visibility|product|delete))?", path)
         project = re.fullmatch(r"/projects/([a-f0-9]{32})(?:/(save|rewrite|restore|jobs|assets|source|source-preview|source-apply|happywan|vidu-studio))?", path)
         job = re.fullmatch(r"/jobs/([a-f0-9]{32})(?:/(advance|media/([a-f0-9]{32})))?", path)
-        observation = re.fullmatch(r"/platform-status/([a-z]+-[0-9]+)/refresh", path)
+        observation = re.fullmatch(r"/platform-status/((?:libtv-cli|jimeng|vidu)-[0-9]+)/refresh", path)
         if method in {"GET", "HEAD"}:
             if asset and asset[2] in {"thumbnail", "preview", "original", "download"}:
                 if asset[2] == "thumbnail":
@@ -1479,14 +1381,11 @@ def handle(handler, parsed, workbench, serve_file, render, directory):
                     return True
                 if path == "/projects":
                     result = workbench.create(user, body)
-                elif (route := re.fullmatch(r"/libtv-production/([12])/(authorize|refresh)", path)):
+                elif (route := re.fullmatch(r"/libtv-production/([12])/authorize", path)):
                     if not lan:
                         raise WorkbenchError("请从开发版内网工作台进入", 403)
-                    if route[2] == "authorize":
-                        result = workbench.libtv_handoff(int(route[1]), config)
-                    else:
-                        asyncio.run(workbench.libtv_production.refresh(int(route[1])))
-                        result = {"accounts": workbench.libtv_production.public_accounts()}
+                    result = {"official_url":platforms.OFFICIAL_WEB["libtv"],
+                              "detail":"LibTV CLI 网页登录需要与 CLI 同一台服务器上的隔离浏览器。当前共享远程浏览器和未加密的入口不能接收登录信息。"}
                 elif project and project[2] in {"save", "rewrite", "restore"}:
                     result = workbench.revise(user, project[1], body, project[2])
                 elif project and project[2] in {"source", "source-preview", "source-apply"}:
@@ -1518,8 +1417,6 @@ def handle(handler, parsed, workbench, serve_file, render, directory):
         respond(handler, exc.status, {"error": str(exc)})
     except platforms.PlatformError as exc:
         respond(handler, 400, {"error": str(exc)})
-    except PoolError as exc:
-        respond(handler, exc.status, {"error": str(exc)})
     except (FileNotFoundError, IsADirectoryError):
         respond(handler, 404, {"error": "文件暂不可用"})
     except (ValueError, TypeError, KeyError, AttributeError):

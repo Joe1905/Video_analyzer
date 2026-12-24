@@ -10,7 +10,7 @@ from contextlib import closing
 from pathlib import Path
 from tempfile import TemporaryDirectory
 from types import SimpleNamespace
-from unittest.mock import AsyncMock, patch
+from unittest.mock import patch
 from urllib.parse import parse_qs, urlencode, urlsplit
 
 import requests
@@ -193,33 +193,29 @@ def accept_operator_jobs():
     print("PASS shared account pool, explicit budget, batch idempotency and old jobs never submitted")
 
 
-def accept_libtv_https():
+def accept_libtv_cli_status():
+    import production_libtv_cli as libtv_cli
+
     with TemporaryDirectory() as directory:
-        workspace = Workbench(Path(directory))
-        origin = "https://approved-video.example"
-        unconfigured = workspace.libtv_handoff(2, {})
-        assert "url" not in unconfigured and unconfigured["official_url"].startswith("https://www.liblib.tv")
-        incoming = workspace.libtv_handoff(2, {"libtv_oauth_origin": origin})["url"]
-        code = parse_qs(urlsplit(incoming).query)["ticket"][0]
-        callback = "state=fixture-state&code=fixture-code"
-        with patch.object(workspace.libtv_production, "begin", AsyncMock(return_value="https://mcp.liblib.tv/authorize")) as start, \
-             patch.object(workspace.libtv_production, "complete", AsyncMock()) as complete:
-            try:
-                workspace.libtv_bridge("complete", code, origin, callback)
-                raise AssertionError("Completion before start unexpectedly succeeded")
-            except WorkbenchError as error:
-                assert error.status == 409
-            result = workspace.libtv_bridge("start", code, origin)
-            assert result == "https://mcp.liblib.tv/authorize"
-            start.assert_awaited_once_with(2, auth.digest(code), origin=origin)
-            workspace.libtv_bridge("complete", code, origin, callback)
-            complete.assert_awaited_once_with(auth.digest(code), callback)
-            try:
-                workspace.libtv_bridge("complete", code, origin, callback)
-                raise AssertionError("Callback replay unexpectedly succeeded")
-            except WorkbenchError as error:
-                assert error.status == 409
-    print("PASS LibTV HTTPS handoff, unavailable-domain message, account binding and callback replay")
+        home = Path(directory)
+        executable = home / libtv_cli.STATE / "bin/libtv-1.2.1"
+        executable.parent.mkdir(parents=True)
+        executable.touch()
+        workspace = Workbench(home)
+        profile = home / libtv_cli.STATE / "slot-1"
+        message = {"platform":"libtv", "profile":"1", "action":"observe"}
+        with patch.object(libtv_cli, "invoke", side_effect=AssertionError("empty slot called the official service")):
+            assert libtv_cli.run(message, home, home)["state"] == "unconnected"
+        (profile / "credentials.json").touch(mode=0o600)
+        account = SimpleNamespace(returncode=0, stdout=b'{"activeAccount":{"accountId":7},"teamId":5}', stderr=b'')
+        with patch.object(libtv_cli, "invoke", return_value=account) as check:
+            assert libtv_cli.run(message, home, home)["team_scope"]
+            assert check.call_args.args[-1] == ["account", "info"]
+            assert libtv_cli.run({**message, "action":"quote"}, home, home)["credits"] is None
+            assert libtv_cli.run({**message, "profile":"2"}, home, home)["state"] == "unconnected"
+        assert "libtv-cli-1" in workspace.platform_status.entries({})
+        assert "libtv-1" not in workspace.platform_status.entries({})
+    print("PASS LibTV CLI isolated accounts, empty-slot status, team selection and unknown fee guard")
 
 
 def accept_source_draft():
@@ -962,7 +958,7 @@ def main():
         accept_asset_migration()
         accept_local_contracts(store)
         accept_operator_jobs()
-        accept_libtv_https()
+        accept_libtv_cli_status()
         accept_source_draft()
         accept_platform_totals()
         accept_api(store, alice, bob, outsider)

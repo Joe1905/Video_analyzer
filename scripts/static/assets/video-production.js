@@ -189,14 +189,9 @@
     drawProjects();
     await Promise.all([refreshAssets(), loadPlatformStatus()]);
     if (app.projects.length) await loadProject(app.projects[0].id);
-    const libtv = new URLSearchParams(location.search).get("libtv");
-    if (libtv) {
+    if (location.hash === "#libtv-accounts") {
+      platformFocus = "libtv";
       showView("platforms");
-      const feedback = {connected:"已保存 LibTV 团队制作授权，可检查授权和报价能力。",
-        redirect_unavailable:"LibTV 无法登记当前 HTTPS 回调，请由管理员核对域名、代理和官方允许的回调地址。",
-        unavailable:"LibTV 制作授权未完成，请在同一浏览器使用该账号位原账号重试。"};
-      message(feedback[libtv] || feedback.unavailable, libtv !== "connected");
-      history.replaceState(null, "", location.pathname);
     } else {
       showView("library");
     }
@@ -259,7 +254,7 @@
       const result = await response.json();
       if (!response.ok) throw new Error(result.error || "人员选择失败");
       localStorage.setItem(selectionKey, String(Date.now()));
-      location.replace("/video-production");
+      location.replace("/video-production" + (location.hash === "#libtv-accounts" ? location.hash : ""));
     } catch (error) {
       requests = new AbortController();
       switching = false;
@@ -867,8 +862,7 @@
     $("platform-accounts").replaceChildren(...current.accounts.map(account => {
       const row = node("article", undefined, "platform-account");
       row.dataset.account = account.id;
-      const slot = current.id === "libtv"
-        ? app.libtv_production.find(item => String(item.slot) === account.id.slice("libtv-".length)) : null;
+      const slot = current.id === "libtv" ? account.id.split("-").at(-1) : null;
       const head = node("div", undefined, "platform-account-name");
       const state = node("span", accountStates[account.state], "account-state");
       state.dataset.state = account.state;
@@ -877,9 +871,7 @@
       const ready = app.live && account.state === "connected" && app.accounts.some(item => item.id === "real-" + account.id)
         && current.id !== "libtv";
       capability.append(node("strong", account.capability), node("small", ready ? "可制作 · 按确认单执行"
-        : current.id === "libtv" ? "只读账号 · " + account.reason
         : account.reason));
-      if (slot) capability.append(node("small", "制作授权 · " + (accountStates[slot.status] || slot.status)));
       const points = node("div", undefined, "account-balance");
       const old = account.balance !== null && (account.stale || account.balance_at < account.checked_at || account.state !== "connected");
       points.append(node("small", old ? "上次余额" : "积分余额"), node("strong", account.balance === null
@@ -890,10 +882,7 @@
       if (account.attempted_at && account.state === "disconnected") time.append(node("small", "最近尝试 " + timeLabel(account.attempted_at)));
       const refresh = button("刷新状态", async () => {
         const result = await api("/platform-status/" + account.id + "/refresh", {});
-        if (slot && slot.status !== "unconnected") {
-          const native = await api("/libtv-production/" + slot.slot + "/refresh", {});
-          if (switching) return;
-          app.libtv_production = native.accounts;
+        if (slot) {
           const fresh = await api("/bootstrap");
           if (switching) return;
           app.accounts = fresh.accounts;
@@ -910,7 +899,7 @@
       refresh.className = "compact-button";
       const controls = node("div", undefined, "actions");
       controls.append(refresh);
-      if (slot) controls.append(button(slot.status === "unconnected" ? "制作授权" : "续授权", () => beginLibtv(slot)));
+      if (slot) controls.append(button(account.state === "connected" ? "续授权" : "登录授权", () => beginLibtv(slot)));
       row.append(head, capability, points, time, controls);
       return row;
     }));
@@ -918,8 +907,8 @@
     $("platform-simulation").replaceChildren(node("strong", current.simulation.label),
       node("span", "受控模拟，不计入真实账号", "muted"));
   }
-  async function beginLibtv(account) {
-    const result = await api("/libtv-production/" + account.slot + "/authorize", {});
+  async function beginLibtv(slot) {
+    const result = await api("/libtv-production/" + slot + "/authorize", {});
     if (result.url) {
       location.assign(result.url);
       return;

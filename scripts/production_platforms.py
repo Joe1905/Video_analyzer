@@ -19,7 +19,7 @@ class PlatformError(Exception):
 
 CONTRACTS = {
     "libtv": {"label": "LibTV", "models": ["Seedance 2.5"], "durations": [5, 10], "sizes": ["720p"],
-              "refs": [], "limit": 0, "note": "首版使用纯文本任务。既有账号池只授权账号读取。"},
+              "refs": [], "limit": 0, "note": "LibTV 官方 CLI 使用独立的团队账号位。请先在平台与账号核对登录与报价。"},
     "jimeng": {"label": "即梦", "models": ["Seedance_2.6_flash", "Seedance_2.5"], "durations": [5, 10, 15], "sizes": ["720p", "1080p"],
                "refs": ["image", "video"], "limit": 3, "note": "短剧 CLI。首次生成后用原 thread_id 和 run_id 续查。"},
     "vidu": {"label": "Vidu", "models": ["viduq2-drama-std", "viduq3.1-drama-std", "happywan", "3.4"],
@@ -29,7 +29,7 @@ CONTRACTS = {
              "note": "宿主机 CLI。Vidu 使用正常积分档，预览输出采用 H.264。"},
 }
 RATIOS = ["9:16", "16:9", "1:1"]
-OFFICIAL_WEB = {"libtv": "https://www.liblib.tv/", "jimeng": "https://jimeng.jianying.com/", "vidu": "https://www.vidu.cn/"}
+OFFICIAL_WEB = {"libtv": "https://www.libtv.com/", "jimeng": "https://jimeng.jianying.com/", "vidu": "https://www.vidu.cn/"}
 VIDU_PROFILE_HOMES = {"1": "."}
 KEY = re.compile(r"[a-f0-9]{32}\Z")
 REMOTE = re.compile(r"[A-Za-z0-9][A-Za-z0-9_.:-]{0,159}\Z")
@@ -174,6 +174,9 @@ def observe_cli(platform, profile, executable, account_home):
 
 def host_request(message, home, data_dir):
     """JSON RPC over the existing mode-0600 socket. Never accepts arbitrary CLI arguments."""
+    if message.get("platform") == "libtv":
+        import production_libtv_cli
+        return production_libtv_cli.run(message, home, data_dir)
     try:
         platform, action, profile = (message[key] for key in ("platform", "action", "profile"))
         if action not in {"observe", "status", "quote", "submit", "poll", "recover"}:
@@ -408,6 +411,11 @@ def libtv_result(result, action):
 
 def call(root, pool, account, action, spec=None, refs=(), remote=(), job="", refresh=False):
     platform = account["platform"]
+    if platform == "libtv" and account.get("transport") == "cli":
+        return query_host(root.parent / SOCKET_FILE, {"workbench":True, "platform":platform,
+                          "profile":account["profile"], "action":action, "spec":spec, "refs":refs,
+                          "remote":remote, "job":job, "canvas":account.get("project_id"),
+                          "watermark":account.get("watermark")})
     if platform == "libtv":
         if account["profile"] != "generation":
             return libtv_slot(pool, int(account["profile"]), refresh) if action == "status" else {"credits": None}

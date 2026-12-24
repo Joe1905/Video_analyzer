@@ -11,7 +11,7 @@ from jimeng_preflight import PROFILE_HOMES
 
 
 CONNECTIONS = {
-    "libtv": ("Remote MCP", "仅账号只读", "账号读取授权不含视频生成权限"),
+    "libtv": ("CLI", "核验 CLI 登录与报价能力", "团队账号以独立 CLI 凭据为准"),
     "jimeng": ("CLI", "可查询余额和报价", "当前账号仅提供只读核验"),
     "vidu": ("CLI", "可查询余额和报价", "当前账号仅提供只读核验"),
 }
@@ -29,9 +29,8 @@ class PlatformStatus:
 
     def entries(self, config):
         entries = {}
-        if self.pool is not None:
-            for account in self.pool.public_accounts():
-                entries[f"libtv-{account['slot']}"] = ("libtv", str(account["slot"]), account["status"] == "unconnected", account)
+        for profile in ("1", "2"):
+            entries[f"libtv-cli-{profile}"] = ("libtv", profile, False, None)
         for platform, profiles in (("jimeng", PROFILE_HOMES), ("vidu", platforms.VIDU_PROFILE_HOMES)):
             for profile in profiles:
                 entries[f"{platform}-{profile}"] = (platform, profile, False, None)
@@ -89,7 +88,7 @@ class PlatformStatus:
         return result
 
     def refresh(self, key, config):
-        if not re.fullmatch(r"(libtv|jimeng|vidu)-[0-9]+", key):
+        if not re.fullmatch(r"(libtv-cli|jimeng|vidu)-[0-9]+", key):
             raise WorkbenchError("找不到该账号", 404)
         with self.lock:
             entry = self.entries(config).get(key)
@@ -102,12 +101,9 @@ class PlatformStatus:
             platform, profile, pending, _ = entry
             if pending:
                 result = {"state":"unconnected"}
-            elif platform == "libtv":
-                result = platforms.libtv_slot(self.pool, int(profile), True)
-                if result.get("state") == "unknown":
-                    result = {"state":"disconnected"}
             else:
-                result = platforms.call(self.root, self.pool, {"platform":platform, "profile":profile}, "observe")
+                result = platforms.call(self.root, self.pool, {"platform":platform, "profile":profile,
+                                                               "transport":"cli"}, "observe")
             state = result.get("state")
             state = state if state in STATES else "disconnected"
             attempt = time.time()
