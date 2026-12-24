@@ -31,7 +31,7 @@
     <div class="studio-main">
       <div id="work-tabs" class="work-tabs" role="tablist" aria-label="制作阶段">
         <button id="tab-library" role="tab" aria-controls="assets" aria-selected="true" data-view="library"><span data-icon="library"></span>素材库</button>
-        <button id="tab-story" role="tab" aria-controls="story-view" aria-selected="false" tabindex="-1" data-view="story"><span data-icon="film"></span>分镜</button>
+        <button id="tab-story" role="tab" aria-controls="story-view" aria-selected="false" tabindex="-1" data-view="story"><span data-icon="film"></span>脚本</button>
         <button id="tab-render" role="tab" aria-controls="render-view" aria-selected="false" tabindex="-1" data-view="render"><span data-icon="play"></span>生成与任务</button>
         <button id="tab-platforms" role="tab" aria-controls="platform-view" aria-selected="false" tabindex="-1" data-view="platforms"><span data-icon="link"></span>平台与账号</button>
       </div>
@@ -56,16 +56,47 @@
         <div id="asset-list" class="asset-list"></div>
       </section>
       <section id="story-view" role="tabpanel" aria-labelledby="tab-story" class="workspace-view" hidden>
-        <div id="story-empty" class="empty-state"><span data-icon="film"></span><h2>还没有分镜项目</h2><button class="primary" data-new-project>从 N1 模板新建</button></div>
+        <div id="story-empty" class="empty-state"><span data-icon="film"></span><h2>还没有脚本项目</h2><button class="primary" data-new-project>新建项目</button></div>
         <div id="editor" hidden>
           <div class="section-heading view-heading">
             <div><p id="revision-label" class="breadcrumb"></p><h2 id="project-title"></h2></div>
-            <div class="actions"><button id="history-button"><span data-icon="history"></span>版本记录</button><button id="save" class="primary">保存脚本</button></div>
+            <div class="actions"><button id="edit-source" type="button">查看或编辑原稿</button><button id="history-button"><span data-icon="history"></span>版本记录</button></div>
           </div>
-          <div class="source-bar">
-            <div><strong id="source-state"></strong><p id="source-description" class="muted"></p></div>
-            <div class="actions"><button id="edit-source" type="button">查看或编辑原稿</button><button id="split-source" type="button" class="primary">从原稿拆分镜</button></div>
-          </div>
+          <section id="happywan-results" aria-label="HappyWan 分段提示词" hidden></section>
+          <section class="inspector happywan-editor" aria-labelledby="happywan-heading">
+            <h3 id="happywan-heading">HappyWan 脚本</h3>
+            <form id="happywan-form">
+              <div class="field-grid">
+                <label>输入方式<select id="happywan-mode"><option value="topic">选题或原稿</option><option value="reference">参考视频</option></select></label>
+                <label id="happywan-video-label" hidden>参考视频<select id="happywan-video"></select></label>
+              </div>
+              <p id="happywan-video-status" class="muted" hidden></p>
+              <label>选题或制作要求<textarea id="happywan-topic" maxlength="4000" rows="3"></textarea></label>
+              <label class="check"><input type="checkbox" id="happywan-source">复用已有原稿或当前编辑过的旧分镜</label>
+              <details class="source"><summary>制作参数、已确认设定与生成参考素材</summary>
+                <div class="field-grid">
+                  <label>总时长（秒）<input type="number" id="happywan-duration" min="0.1" max="360" step="0.1" placeholder="按剧情安排 25–45 秒"></label>
+                  <label>各段时长（秒，可选）<input id="happywan-lengths" maxlength="64" placeholder="多个时长用逗号分隔"></label>
+                  <label>画幅<select id="happywan-ratio"><option>9:16</option><option>16:9</option><option>1:1</option><option>4:3</option><option>3:4</option><option>21:9</option></select></label>
+                  <label>拍法<input id="happywan-camera" maxlength="120" placeholder="写实手机拍摄"></label>
+                  <label>声音<select id="happywan-sound"><option value="paired">双向翻译</option><option value="specified">指定声音例外</option><option value="silent">静音或纯展示</option></select></label>
+                </div>
+                <label>已确认设定与例外<textarea id="happywan-settings" maxlength="4000" rows="3" placeholder="可填写人物、语言、台词、持机方式、声音例外和实拍接点"></textarea></label>
+                <fieldset><legend>按上传顺序选择需要编号的素材</legend><div id="happywan-refs" class="choices"></div>
+                  <p class="muted" id="happywan-ref-order"></p>
+                </fieldset>
+              </details>
+              <p id="happywan-availability" class="muted"></p>
+              <div id="happywan-pricing" hidden>
+                <label>文本输出 token 上限<input type="number" id="happywan-budget" min="1024" max="12288" value="8192"></label>
+                <label class="check"><input type="checkbox" id="happywan-consent">确认一次文本模型请求与输出上限，费用按实际用量计</label>
+                <label class="check" id="happywan-vision-label" hidden><input type="checkbox" id="happywan-vision">允许对所选视频及转录调用视频理解，可产生费用（含服务可用性检查），分析输出上限 1600 token</label>
+              </div>
+              <div class="actions"><button type="submit" id="happywan-submit" class="primary">构建并保存提示词</button></div>
+            </form>
+          </section>
+          <details id="legacy-editor" class="source" hidden><summary>旧版分镜</summary>
+          <div class="actions"><button id="save">保存旧版分镜</button></div>
           <div class="editor-layout">
             <div class="shot-canvas">
               <section class="stage" aria-label="镜头预览">
@@ -86,10 +117,11 @@
               <button type="button" id="delete-shot" class="text-danger">删除镜头</button>
             </aside>
           </div>
+          </details>
         </div>
       </section>
       <section id="render-view" role="tabpanel" aria-labelledby="tab-render" class="workspace-view" hidden>
-        <div id="render-empty" class="empty-state"><span data-icon="play"></span><h2>先建立分镜项目</h2><button class="primary" data-new-project>从 N1 模板新建</button></div>
+        <div id="render-empty" class="empty-state"><span data-icon="play"></span><h2>先建立脚本项目</h2><button class="primary" data-new-project>新建项目</button></div>
         <div id="render-layout" class="render-layout" hidden>
       <details id="generation" class="generation-panel" open>
         <summary>生成片段</summary>
@@ -148,10 +180,10 @@
 </dialog>
 <dialog id="create-dialog">
   <form id="create-form">
-    <div class="section-heading"><h2>从 N1 模板新建项目</h2><button type="button" data-close>关闭</button></div>
-    <label>项目名称<input id="title" required maxlength="100" placeholder="例如：美国餐厅取餐"></label>
-    <label>重制简述<textarea id="new-brief" maxlength="2000" placeholder="例如：保留主对话，只换开场字幕"></textarea></label>
-    <label>原稿（可选）<textarea id="new-source" maxlength="16000" placeholder="留空使用 N1 带货短视频模板"></textarea></label>
+    <div class="section-heading"><h2>新建脚本项目</h2><button type="button" data-close>关闭</button></div>
+    <label>项目名称<input id="title" required maxlength="100"></label>
+    <label>项目简述<textarea id="new-brief" maxlength="2000"></textarea></label>
+    <label>原稿（可选）<textarea id="new-source" maxlength="16000"></textarea></label>
     <button type="submit" class="primary">建立草稿</button>
   </form>
 </dialog>
@@ -165,17 +197,18 @@
 <dialog id="source-dialog">
   <form id="source-form">
     <div class="section-heading"><h2>项目原稿</h2><button type="button" data-close>关闭</button></div>
-    <p class="muted">原稿独立于分镜。先保存原稿，再预览拆分结果。</p>
+    <p class="muted">保存后可以在脚本区复用原稿。</p>
     <label>原稿正文<textarea id="source-text" rows="12" maxlength="16000"></textarea></label>
     <button class="primary" type="submit">保存原稿</button>
   </form>
 </dialog>
-<dialog id="split-dialog">
-  <form id="split-form">
-    <div class="section-heading"><h2>核对原稿拆镜</h2><button type="button" data-close>关闭</button></div>
-    <p class="muted" id="split-description"></p>
-    <div id="split-preview" class="split-preview"></div>
-    <button class="primary" type="submit">应用为新分镜版本</button>
+<dialog id="happywan-revision-dialog">
+  <form id="happywan-revision-form">
+    <div class="section-heading"><h2 id="happywan-revision-title">局部修订</h2><button type="button" data-close>关闭</button></div>
+    <label>修改要求<textarea id="happywan-revision-note" required maxlength="2000" rows="5"></textarea></label>
+    <label>文本输出 token 上限<input type="number" id="happywan-revision-budget" min="1024" max="12288" value="4096" required></label>
+    <label class="check"><input type="checkbox" id="happywan-revision-consent" required>确认一次文本模型请求与输出上限，费用按实际用量计</label>
+    <button class="primary" type="submit">修订并保存</button>
   </form>
 </dialog>
 <dialog id="rewrite-dialog">

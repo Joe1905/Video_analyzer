@@ -109,7 +109,7 @@ def transcribe_audio(video_path: Path, language: str, whisper_model: str) -> dic
             stderr=subprocess.DEVNULL,
         )
         model = whisper.load_model(whisper_model)
-        result = model.transcribe(str(audio_path), language=language)
+        result = model.transcribe(str(audio_path), language=language or None)
     return {
         "text": result.get("text", "").strip(),
         "segments": result.get("segments", []),
@@ -263,6 +263,7 @@ def main() -> int:
     require_direct_video()
     parser = argparse.ArgumentParser(description="Analyze a full video with an OpenAI-compatible Qwen API.")
     parser.add_argument("video_name", help="Video file name under videos/.")
+    parser.add_argument("--video-path", type=Path, help="Path to an already authorized local video.")
     parser.add_argument("--output-dir", default=None)
     parser.add_argument("--api-url", default=os.getenv("VISION_API_URL", DEFAULT_API_URL))
     parser.add_argument("--api-key", default=os.getenv("VISION_API_KEY", ""))
@@ -287,7 +288,7 @@ def main() -> int:
         print("Missing required environment variable: VISION_API_KEY", file=sys.stderr)
         return 1
 
-    video_path = VIDEOS_DIR / Path(args.video_name).name
+    video_path = args.video_path or VIDEOS_DIR / Path(args.video_name).name
     if not video_path.is_file():
         print(f"Video file not found: {video_path}", file=sys.stderr)
         return 1
@@ -303,6 +304,11 @@ def main() -> int:
         video_url = read_video_data_url(video_path)
         upload_mode = "base64"
 
+    if args.audio_mode == "whisper-if-present":
+        audio = subprocess.run(["ffprobe", "-v", "error", "-select_streams", "a:0", "-show_entries",
+                                "stream=index", "-of", "csv=p=0", str(video_path)],
+                               capture_output=True, check=True, timeout=10)
+        args.audio_mode = "whisper" if audio.stdout.strip() else "none"
     if args.audio_mode == "whisper":
         transcript = transcribe_audio(video_path, args.language, args.whisper_model)
         transcript["available"] = True

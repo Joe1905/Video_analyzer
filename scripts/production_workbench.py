@@ -4,18 +4,20 @@ import asyncio
 import json
 import os
 import re
+import shutil
 import sqlite3
 import subprocess
 import tempfile
 import threading
 import time
 import uuid
-from contextlib import contextmanager
+from contextlib import closing, contextmanager
 from pathlib import Path
 from urllib.parse import parse_qs
 
 from production_auth import API, PAGE, SESSION, STATE, WorkbenchError
 import production_auth as auth
+import production_happywan as happywan
 import production_platforms as platforms
 from production_account_status import PlatformStatus
 from libtv_accounts import LibTVAccounts, PoolError, READ_SCOPE
@@ -72,6 +74,7 @@ CREATE TABLE IF NOT EXISTS project_assets(project TEXT, asset TEXT, created REAL
 CREATE TABLE IF NOT EXISTS plans(id TEXT PRIMARY KEY, tenant TEXT, owner TEXT, spec TEXT, expires REAL);
 CREATE TABLE IF NOT EXISTS rewrite_attempts(project TEXT, base INTEGER, shot TEXT, instruction TEXT, state TEXT,
                                             PRIMARY KEY(project, base, shot, instruction));
+CREATE TABLE IF NOT EXISTS happywan_analysis(asset TEXT PRIMARY KEY, blob TEXT, facts TEXT NOT NULL);
 CREATE TABLE IF NOT EXISTS jobs(id TEXT PRIMARY KEY, tenant TEXT, owner TEXT, project TEXT, spec TEXT,
                                 fingerprint TEXT, items TEXT, created REAL);
 CREATE UNIQUE INDEX IF NOT EXISTS job_dedup ON jobs(tenant, owner, fingerprint);
@@ -133,6 +136,12 @@ def source_shots(source, salt):
     return script_value(shots)
 
 
+def template_shot(shot):
+    return any(shot["visual"] == defaults[1] and shot["dialogue"] == defaults[2] and
+               shot["timing"] == defaults[0] and shot["prompt"].split("\n重制简述：", 1)[0] == defaults[3]
+               for defaults in DEFAULT_SHOTS)
+
+
 def asset_product(value):
     if value is None or value == "":
         return None
@@ -169,6 +178,9 @@ class Workbench:
         self.asset_lock = threading.RLock()
         self.thumbnail_lock = threading.Lock()
         self.worker_slots = threading.BoundedSemaphore(2)
+        self.script_slots = threading.BoundedSemaphore(2)
+        self.script_lock = threading.Lock()
+        self.script_projects = set()
         self.initialized = False
         self.platform_status = PlatformStatus(self.root, self.db, pool)
 
@@ -179,7 +191,7 @@ class Workbench:
                 self.root.mkdir(mode=0o755, parents=True, exist_ok=True)
                 (self.root / "blobs").mkdir(mode=0o755, exist_ok=True)
                 (self.root / "results").mkdir(mode=0o700, exist_ok=True)
-                with sqlite3.connect(self.root / "workbench.sqlite") as init:
+                with closing(sqlite3.connect(self.root / "workbench.sqlite")) as init, init:
                     init.execute("PRAGMA journal_mode=WAL")
                     init.executescript(TABLES)
                     if "verified" not in {row[1] for row in init.execute("PRAGMA table_info(sessions)")}:
@@ -255,13 +267,30 @@ class Workbench:
                 except WorkbenchError:
                     continue
                 refs.append(row["asset"])
+            available = {row["id"]: row["blob"] for row in conn.execute(
+                "SELECT id, blob FROM assets WHERE tenant=? AND (owner=? OR visibility='shared')", self.principal(user))}
         for version in versions:
-            version["shots"] = json.loads(version.pop("script"))
+            script = json.loads(version.pop("script"))
+            version["shots"] = script if isinstance(script, list) else []
+            if isinstance(script, dict) and script.get("format") == happywan.FORMAT:
+                stale = {ref["id"] for ref in script["manifest"] if available.get(ref["id"]) != ref["blob"]}
+                parts = self.render_happywan(key, script)
+                for part in parts:
+                    if any(ref["id"] in stale for ref in part["uploads"]):
+                        part.update(unavailable=True, uploads=[])
+                version["happywan"] = {"parts": parts, "settings": script["settings"], "input": script["input"],
+                                       "references": [ref["id"] for ref in script["manifest"] if ref["id"] not in stale]}
             version.pop("project")
         source_hash = auth.digest(project["source"])
         return {"id": key, "title": project["title"], "brief": project["brief"], "source": project["source"],
-                "source_hash": source_hash, "custom_source": project["source"] != SOURCE_FILE.read_text(encoding="utf-8"),
+                "source_hash": source_hash, "custom_source": bool(project["source"] and project["source"] != SOURCE_FILE.read_text(encoding="utf-8")),
                 "head": project["head"], "versions": versions, "rules": RULES, "assets": refs}
+
+    @staticmethod
+    def render_happywan(project, script):
+        return [happywan.render(part, script["settings"], script["manifest"]) | {
+            "id": auth.digest(f"{project}:happywan:{index}")[:32], "number": index,
+        } for index, part in enumerate(script["parts"], 1)]
 
     def project_asset(self, user, key, body):
         config = self.config()
@@ -282,16 +311,12 @@ class Workbench:
         title = clean(body.get("title"), 100, "项目名称")
         brief = clean(body.get("brief", ""), 2000, "简述", False)
         source = clean(body.get("source", ""), 16000, "原稿", False)
-        source = source or SOURCE_FILE.read_text(encoding="utf-8")
-        shots = [{"id": uid(), **dict(zip(FIELDS, shot))} for shot in DEFAULT_SHOTS]
-        if brief:
-            shots[0]["prompt"] += "\n重制简述：" + brief
         key = uid()
         with self.db() as conn:
             conn.execute("INSERT INTO projects VALUES (?, ?, ?, ?, ?, ?, 1, ?)",
                          (key, *self.principal(user), title, brief, source, time.time()))
             conn.execute("INSERT INTO revisions(project, number, script, reason, created) VALUES (?, 1, ?, ?, ?)",
-                         (key, pack(shots), "由 N1 模板建立草稿", time.time()))
+                         (key, pack([]), "建立脚本项目", time.time()))
         return self.project_details(user, key)
 
     def revise(self, user, key, body, action):
@@ -317,6 +342,8 @@ class Workbench:
                 shots = script_value(body.get("shots"))
                 reason = "手动编辑"
             else:
+                if not isinstance(shots, list):
+                    raise WorkbenchError("请在脚本区修订 HappyWan 提示词", 409)
                 note = clean(body.get("instruction"), 2000, "重制要求")
                 target = next((shot for shot in shots if shot["id"] == body.get("shot")), None)
                 if target is None:
@@ -339,6 +366,186 @@ class Workbench:
             conn.execute("INSERT INTO revisions VALUES (?, ?, ?, ?, ?, ?)",
                          (key, number, pack(shots), reason, time.time(), source_hash))
             conn.execute("UPDATE projects SET head=?, updated=? WHERE id=?", (number, time.time(), key))
+        return self.project_details(user, key)
+
+    def script_assets(self, conn, user, ids, config):
+        if (not isinstance(ids, list) or len(ids) > 12 or any(not platforms.valid_id(id_) for id_ in ids)
+                or len(ids) != len(set(ids))):
+            raise WorkbenchError("请选择不重复的获准引用素材，最多 12 个")
+        rows = [self.asset(conn, user, id_, "use", config) for id_ in ids]
+        return [{key: row[key] for key in ("id", "name", "kind", "blob")} for row in rows]
+
+    def draft_happywan(self, user, key, body):
+        config = self.config()
+        with self.db() as conn:
+            project = self.project(conn, user, key)
+            base, source_hash = project["head"], auth.digest(project["source"])
+            if type(body.get("base")) is not int or body["base"] != base or body.get("source_hash") != source_hash:
+                raise WorkbenchError("原稿或脚本版本已更新，请重新加载", 409)
+            row = conn.execute("SELECT script FROM revisions WHERE project=? AND number=?", (key, base)).fetchone()
+            previous = json.loads(row["script"])
+            target = body.get("segment")
+            if target is not None:
+                if (not isinstance(previous, dict) or previous.get("format") != happywan.FORMAT
+                        or type(target) is not int or not 1 <= target <= len(previous["parts"])):
+                    raise WorkbenchError("请选择有效的 HappyWan 分段", 409)
+                note = clean(body.get("instruction"), 2000, "局部修改要求")
+                inputs, settings = previous["input"], previous["settings"]
+                manifest = self.script_assets(conn, user, [ref["id"] for ref in previous["manifest"]], config)
+                if manifest != previous["manifest"]:
+                    raise WorkbenchError("原素材已有变化，请用当前素材重新构建脚本", 409)
+                reference = None
+            else:
+                mode = body.get("input_mode")
+                if mode not in ("topic", "reference"):
+                    raise WorkbenchError("请选择选题或参考视频")
+                topic = clean(body.get("topic", ""), 4000, "选题或制作要求", False)
+                use_source = body.get("use_source") is True
+                original = project["source"] if use_source and project["source"] != SOURCE_FILE.read_text(encoding="utf-8") else ""
+                old_shots = ([{field: shot[field] for field in FIELDS} for shot in previous if not template_shot(shot)]
+                             if use_source and isinstance(previous, list) else [])
+                if len(pack([original, old_shots]).encode()) > 72 * 1024:
+                    raise WorkbenchError("已有原稿与脚本过长，请精简或取消复用原稿", 413)
+                if mode == "topic" and not (topic or original or old_shots):
+                    raise WorkbenchError("请填写选题，或复用项目已有原稿或已编辑分镜")
+                ratio = body.get("ratio", "9:16")
+                sound_mode = body.get("sound_mode", "paired")
+                duration = body.get("duration")
+                lengths = body.get("segment_durations", [])
+                if not isinstance(ratio, str) or ratio not in happywan.RATIOS or not isinstance(sound_mode, str) or sound_mode not in happywan.SOUND_MODES:
+                    raise WorkbenchError("画幅或声音模式无效")
+                if duration is not None and not happywan.ticks(duration):
+                    raise WorkbenchError("指定时长须大于零且不超过 360 秒")
+                if not isinstance(lengths, list) or len(lengths) > 8:
+                    raise WorkbenchError("可指定最多 8 段时长")
+                if lengths:
+                    tenths = [happywan.ticks(length) for length in lengths]
+                    if not all(0 < length <= 450 for length in tenths):
+                        raise WorkbenchError("指定分段时长须大于零且不超过 45 秒")
+                    if duration is not None and happywan.ticks(duration) != sum(tenths):
+                        raise WorkbenchError("各段时长之和须等于总时长")
+                    duration = sum(tenths) / 10
+                settings = {"ratio": ratio, "sound_mode": sound_mode, "duration": duration,
+                            "segment_durations": lengths,
+                            "camera": clean(body.get("camera", "写实手机拍摄"), 120, "拍法"),
+                            "confirmed": clean(body.get("confirmed", ""), 4000, "已确认设定与例外", False)}
+                if sound_mode == "specified" and not (topic or settings["confirmed"]):
+                    raise WorkbenchError("请写明直说、单向翻译或跟读的具体范围")
+                manifest = self.script_assets(conn, user, body.get("refs", []), config)
+                reference = None
+                if mode == "reference":
+                    video_id = body.get("reference")
+                    if not video_id:
+                        raise WorkbenchError("请选择有权使用的参考视频")
+                    reference = self.script_assets(conn, user, [video_id], config)[0]
+                    if reference["kind"] != "video":
+                        raise WorkbenchError("参考素材须为视频")
+                note = ""
+                inputs = {"mode": mode, "topic": topic, "use_source": use_source,
+                          "reference": reference["id"] if reference else None}
+            cached = (conn.execute("SELECT facts FROM happywan_analysis WHERE asset=? AND blob=?",
+                                   (reference["id"], reference["blob"])).fetchone() if reference else None)
+        limit = body.get("output_tokens")
+        if not self.text_allowed(user, config):
+            raise WorkbenchError("当前工作区未启用文本制作", 403)
+        if body.get("confirm") is not True or type(limit) is not int or not 1024 <= limit <= 12288:
+            raise WorkbenchError("请确认一次文本请求与 1024 至 12288 个输出 token 的预算")
+        if not os.getenv("DEEPSEEK_API_KEY"):
+            raise WorkbenchError("文本服务尚未配置", 503)
+        if reference and not cached:
+            if not os.getenv("VISION_API_KEY"):
+                raise WorkbenchError("没有可复用的参考视频分析，且视频理解服务尚未开放", 503)
+            if body.get("confirm_vision") is not True:
+                raise WorkbenchError("该视频无已有分析，请确认调用视频理解服务后再继续", 409)
+        with self.script_lock:
+            if key in self.script_projects:
+                raise WorkbenchError("此项目已有脚本请求在处理，请稍后查看版本", 409)
+            if not self.script_slots.acquire(blocking=False):
+                raise WorkbenchError("正在处理其他脚本，本次尚未提交模型，请稍后再试", 503)
+            self.script_projects.add(key)
+        try:
+            return self.run_happywan(user, project, source_hash, target, note, previous, inputs, settings, manifest,
+                                    reference, cached, limit, original if target is None else "", old_shots if target is None else [])
+        finally:
+            with self.script_lock:
+                self.script_projects.remove(key)
+                self.script_slots.release()
+
+    def run_happywan(self, user, project, source_hash, target, note, previous, inputs, settings, manifest,
+                     reference, cached, limit, original, old_shots):
+        key, base = project["id"], project["head"]
+        attempt = (key, base, "happywan", auth.digest(pack([source_hash, target, note, inputs, settings, manifest, reference])))
+
+        def check(conn):
+            live = self.project(conn, user, key)
+            if live["head"] != base or auth.digest(live["source"]) != source_hash:
+                raise WorkbenchError("原稿或脚本版本已更新，请重新加载", 409)
+            now = time.time()
+            session = conn.execute("SELECT verified FROM sessions WHERE token=? AND expires>?",
+                                   (user["context"], now)).fetchone()
+            if not session:
+                raise WorkbenchError("工作区会话已结束，请重新登录", 401)
+            config = self.config()
+            if not self.text_allowed({**user, "verified": bool(session["verified"])}, config):
+                raise WorkbenchError("文本制作授权已结束", 403)
+            for item in [*manifest, *([reference] if reference else [])]:
+                row = self.asset(conn, user, item["id"], "use", config)
+                if row["blob"] != item["blob"]:
+                    raise WorkbenchError("引用素材已更新，请重新选择", 409)
+
+        with self.db() as conn:
+            conn.execute("BEGIN IMMEDIATE")
+            check(conn)
+            if not conn.execute("INSERT OR IGNORE INTO rewrite_attempts VALUES (?, ?, ?, ?, 'started')", attempt).rowcount:
+                raise WorkbenchError("同一输入已有调用记录，请核对版本或模型账单", 409)
+        try:
+            facts = json.loads(cached["facts"]) if cached else None
+            if reference and facts is None:
+                with tempfile.TemporaryDirectory(dir=self.root) as directory:
+                    path = Path(directory) / "reference.mp4"
+                    with self.asset_lock, self.db() as conn:
+                        check(conn)
+                        source = self.asset_paths(reference["blob"], reference["name"])[0]
+                        if not source.is_file():
+                            raise WorkbenchError("参考视频文件暂不可用", 404)
+                        shutil.copyfile(source, path)
+                    facts = happywan.video_facts(path, Path(directory))
+                with self.db() as conn:
+                    conn.execute("BEGIN IMMEDIATE")
+                    check(conn)
+                    conn.execute("INSERT OR REPLACE INTO happywan_analysis VALUES (?, ?, ?)",
+                                 (reference["id"], reference["blob"], pack(facts)))
+            context = {"selection": inputs, "settings": settings, "project_brief": project["brief"],
+                       "material": [{field: ref[field] for field in ("id", "name", "kind")} for ref in manifest],
+                       "source": original, "edited_legacy": old_shots, "reference_facts": facts}
+            if target is not None:
+                current = previous["parts"]
+                context["revision"] = {"part": target, "instruction": note, "current": current[target - 1],
+                                       "previous_ending": current[target - 2]["ending"] if target > 1 else None,
+                                       "next_opening": current[target]["opening"] if target < len(current) else None}
+            candidate = happywan.draft_payload(context, limit)
+            if target is not None:
+                if not isinstance(candidate, list) or len(candidate) != 1:
+                    happywan.invalid("局部修订只能返回选中的一段")
+                candidate = [*current[:target - 1], *candidate, *current[target:]]
+            parts = happywan.validate(candidate, settings, manifest)
+            with self.db() as conn:
+                conn.execute("BEGIN IMMEDIATE")
+                check(conn)
+                script = {"format": happywan.FORMAT, "input": inputs, "settings": settings, "manifest": manifest, "parts": parts}
+                reason = f"修订 HappyWan 第 {target} 段" if target else "构建 HappyWan 提示词"
+                conn.execute("INSERT INTO revisions VALUES (?, ?, ?, ?, ?, ?)", (key, base + 1, pack(script), reason, time.time(), source_hash))
+                conn.execute("UPDATE projects SET head=?, updated=? WHERE id=?", (base + 1, time.time(), key))
+                conn.execute("UPDATE rewrite_attempts SET state='received' WHERE project=? AND base=? AND shot=? AND instruction=?", attempt)
+        except (TimeoutError, subprocess.TimeoutExpired) as exc:
+            raise WorkbenchError("模型请求超时，可能已计费。同一输入已保留调用记录", 504) from exc
+        except WorkbenchError:
+            raise
+        except Exception as exc:
+            from requests import Timeout
+            if isinstance(exc, Timeout):
+                raise WorkbenchError("模型请求超时，可能已计费。同一输入已保留调用记录", 504) from exc
+            raise WorkbenchError("未收到可保存的模型结果，可能已计费。请核对模型服务或账单", 502) from exc
         return self.project_details(user, key)
 
     def source(self, user, key, body, action):
@@ -422,8 +629,12 @@ class Workbench:
     def assets(self, user):
         config = self.config()
         with self.db() as conn:
-            return [self.asset_view(row, user, config) for row in conn.execute(
-                """SELECT * FROM assets WHERE tenant=? AND (owner=? OR visibility IN ('preview','shared'))
+            return [self.asset_view(row, user, config) | {
+                "happywan_analysis": bool(row["has_analysis"] and (row["owner"] == user["subject"] or row["visibility"] == "shared"))
+            } for row in conn.execute(
+                """SELECT assets.*, analysis.asset IS NOT NULL AS has_analysis FROM assets
+                   LEFT JOIN happywan_analysis AS analysis ON analysis.asset=assets.id AND analysis.blob=assets.blob
+                   WHERE tenant=? AND (owner=? OR visibility IN ('preview','shared'))
                    ORDER BY basic DESC, created DESC""", self.principal(user))]
 
     def previous_upload(self, conn, user, upload_id, config):
@@ -509,6 +720,7 @@ class Workbench:
                 if key:
                     old = self.asset(conn, user, key, "manage", config)
                     conn.execute("UPDATE assets SET blob=?, name=? WHERE id=?", (blob, name, key))
+                    conn.execute("DELETE FROM happywan_analysis WHERE asset=?", (key,))
                 else:
                     key = uid()
                     old = None
@@ -584,6 +796,7 @@ class Workbench:
             row = self.asset(conn, user, key, "manage", config)
             if action == "delete":
                 conn.execute("DELETE FROM assets WHERE id=?", (key,))
+                conn.execute("DELETE FROM happywan_analysis WHERE asset=?", (key,))
             elif action == "product":
                 if "product_id" not in body:
                     raise WorkbenchError("请选择素材归属")
@@ -717,6 +930,7 @@ class Workbench:
                 "asset_products": ASSET_PRODUCTS, "default_asset_product": N1_PRODUCT,
                 "live": config.get("live") is True and any(item["mode"] == "live" for item in accounts.values()),
                 "text_live": self.text_allowed(user, config),
+                "happywan_vision_live": self.text_allowed(user, config) and bool(os.getenv("VISION_API_KEY")),
                 "libtv_production": self.libtv_production.public_accounts() if user.get("team_live") else [],
                 "context": user["context"], "selection": not user["verified"],
                 "fixture": self.fixture(config) is not None,
@@ -757,14 +971,27 @@ class Workbench:
                 raise WorkbenchError("请先加载并保存最新脚本", 409)
             row = conn.execute("SELECT script FROM revisions WHERE project=? AND number=?",
                                (project["id"], project["head"])).fetchone()
-            shots = json.loads(row["script"])
+            script = json.loads(row["script"])
+            parts = self.render_happywan(project["id"], script) if isinstance(script, dict) and script.get("format") == happywan.FORMAT else []
+            choices = parts if isinstance(script, dict) else script
             selected = body.get("shots")
             if (not isinstance(selected, list) or not selected or not all(platforms.valid_id(key) for key in selected)
-                    or len(set(selected)) != len(selected) or set(selected) - {shot["id"] for shot in shots}):
-                raise WorkbenchError("请选择至少一个有效镜头")
-            shots = [shot for shot in shots if shot["id"] in selected]
+                    or len(set(selected)) != len(selected) or set(selected) - {shot["id"] for shot in choices}):
+                raise WorkbenchError("请选择至少一个有效片段")
+            shots = [shot for shot in choices if shot["id"] in selected]
             source_hash = auth.digest(project["source"])
             refs = self.refs(conn, user, body.get("refs", []), platform, config)
+            if parts:
+                uploads = {ref["id"]: ref["blob"] for ref in script["manifest"]}
+                for part in shots:
+                    required = [item["id"] for item in part["uploads"]]
+                    if required and (required != [ref["id"] for ref in refs]
+                                     or any(uploads[ref["id"]] != ref["blob"] for ref in refs)):
+                        raise WorkbenchError("参考素材或顺序与原始提示词不一致，请从脚本区选用该段并核对素材", 409)
+                    if spec["duration"] < part["seconds"]:
+                        raise WorkbenchError("所选时长短于原始提示词时间轴，请提高时长或选择其他模型", 409)
+                shots = [{"id": part["id"], "timing": f"第 {part['number']} 段 · {part['seconds']:g} 秒",
+                          "raw": True, "prompt": part["text"], "visual": "", "dialogue": ""} for part in shots]
         if len(shots) * spec["count"] > 6:
             raise WorkbenchError("每次最多提交 6 个独立片段")
         if any(len(self.prompt(shot)) > 10000 for shot in shots):
@@ -807,6 +1034,8 @@ class Workbench:
 
     @staticmethod
     def prompt(shot):
+        if shot.get("raw"):
+            return shot["prompt"]
         return "\n".join((shot["prompt"], shot["visual"], shot["dialogue"]))
 
     def confirm(self, user, body):
@@ -1136,7 +1365,7 @@ def handle(handler, parsed, workbench, serve_file, render, directory):
             if not user["verified"] and handler.headers.get("X-Workbench-Context") != user["context"]:
                 raise WorkbenchError("工作区已切换，请重新载入页面", 409)
         asset = re.fullmatch(r"/assets/([a-f0-9]{32})(?:/(thumbnail|preview|original|download|replace|visibility|product|delete))?", path)
-        project = re.fullmatch(r"/projects/([a-f0-9]{32})(?:/(save|rewrite|restore|jobs|assets|source|source-preview|source-apply))?", path)
+        project = re.fullmatch(r"/projects/([a-f0-9]{32})(?:/(save|rewrite|restore|jobs|assets|source|source-preview|source-apply|happywan))?", path)
         job = re.fullmatch(r"/jobs/([a-f0-9]{32})(?:/(advance|media/([a-f0-9]{32})))?", path)
         observation = re.fullmatch(r"/platform-status/([a-z]+-[0-9]+)/refresh", path)
         if method in {"GET", "HEAD"}:
@@ -1203,6 +1432,8 @@ def handle(handler, parsed, workbench, serve_file, render, directory):
                     result = workbench.revise(user, project[1], body, project[2])
                 elif project and project[2] in {"source", "source-preview", "source-apply"}:
                     result = workbench.source(user, project[1], body, project[2])
+                elif project and project[2] == "happywan":
+                    result = workbench.draft_happywan(user, project[1], body)
                 elif project and project[2] == "assets":
                     result = workbench.project_asset(user, project[1], body)
                 elif asset and asset[2] in {"visibility", "product", "delete"}:

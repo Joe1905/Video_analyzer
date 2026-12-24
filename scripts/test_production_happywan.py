@@ -1,0 +1,310 @@
+"""Zero-spend checks for the actual production routes and workbench template."""
+
+import copy
+import json
+import mimetypes
+import os
+import threading
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from pathlib import Path
+from tempfile import TemporaryDirectory
+from unittest.mock import patch
+from urllib.parse import urlsplit
+
+import requests
+
+import production_auth as auth
+import production_happywan as happywan
+from production_workbench import Workbench, handle, pack, respond, uid
+
+
+STATIC = Path(__file__).with_name("static")
+
+
+def part(length=30, opening="起点占位", ending="终点占位", cut="result"):
+    return {"seconds": length, "goal": "拍法与结果占位。", "people": "甲与乙，角色设定占位。",
+            "location": "地点占位", "environment": "环境占位。", "appearance": "米黄色椭圆鹅卵石形机身和侧面按键。",
+            "device": {"holder": "甲", "placement": "hand", "detail": "甲右手持米黄色机器，握姿与高度占位。"},
+            "opening": opening, "ending": ending, "cut": cut, "refs": [], "sound": "",
+            "timeline": [{"start": 0, "end": length, "action": "区间动作占位。"}], "controls": "全局控制占位。"}
+
+
+def duplex():
+    value = part()
+    value["sound"] = "发声设定占位。"
+    speaker = {"kind": "original", "speaker": "甲", "language": "西语", "listener": "乙", "text": "A",
+               "translate": True, "estimated_words": 1}
+    device = {"kind": "device", "speaker": "米黄色机器", "language": "英语", "listener": "乙", "text": "B",
+              "translate": False, "estimated_words": 1}
+    value["timeline"] = [{"start": 0, "end": 1, "action": "原声动作占位。", "voice": speaker},
+                         {"start": 1, "end": 2, "action": "等待占位。", "voice": device, "visible": ["甲", "乙"]},
+                         {"start": 2, "end": 30, "action": "结果动作占位。"}]
+    return value
+
+
+def validate_contract():
+    value = duplex()
+    settings = {"duration": None, "ratio": "9:16", "camera": "测试拍法", "sound_mode": "paired"}
+    normalized = happywan.validate([value], settings, [])[0]
+    text = happywan.render(normalized, settings, [])["text"]
+    assert "甲（西语原声）「A」" in text and "米黄色机器（英语画外音）「B」" in text
+    assert "乙的嘴巴自然闭合，嘴唇静止" in text
+    assert [line for line in text.splitlines() if line.startswith("【")] == [
+        "【概要】", "【素材与现场】", "【声音与交流】", "【连续时间轴】", "【全局控制】"]
+
+    def reject(candidate, **overrides):
+        try:
+            happywan.validate(candidate, settings | overrides, [])
+        except auth.WorkbenchError as error:
+            assert error.status == 422, error
+        else:
+            raise AssertionError("invalid prompt accepted")
+
+    cases = [lambda a: a["timeline"][1].update(start=1.1),
+             lambda a: a["timeline"][1]["voice"].update(language="西语"),
+             lambda a: a["timeline"][1]["voice"].update(listener="甲"),
+             lambda a: a["timeline"][1]["voice"].update(text="B", estimated_words=20),
+             lambda a: a["timeline"][1].update(action="乙听懂了。"),
+             lambda a: a["timeline"].pop(1),
+             lambda a: a["device"].update(placement="counter"),
+             lambda a: a.update(appearance="有两台米黄色机器。"),
+             lambda a: a.update(refs=[{"id": uid(), "use": "占位"}])]
+    for alter in cases:
+        edited = copy.deepcopy(value)
+        alter(edited)
+        reject([edited])
+    reject([value], sound_mode="silent")
+    reject([part(46)], duration=46, sound_mode="silent")
+    reject([part(cut="transition"), part()], duration=60, sound_mode="silent")
+    reject([part(30, ending="接点", cut="transition"), part(30, opening="接点")], duration=60,
+           segment_durations=[20, 40], sound_mode="silent")
+    print("PASS HappyWan section order, pairing, language direction, pacing, placement, actual references and joins")
+
+
+def accept_analysis_adapter():
+    with TemporaryDirectory() as directory:
+        root = Path(directory)
+        analysis = {key: "证据结构占位" for key in happywan.EXTRACT_FIELDS}
+        analysis["关键对白"] = "「A」与「Z」"
+        output = root / "analysis.json"
+        output.write_text(pack({"summary": analysis, "transcript": {"successful": True, "text": "A B"}}), encoding="utf-8")
+        with patch.object(happywan.subprocess, "run") as run:
+            result = happywan.video_facts(root / "reference.mp4", root)
+            assert result["关键对白"] == "A" and "逐字核对" in result["不确定内容"]
+            assert run.call_args.kwargs["timeout"] == 200
+            output.write_text(pack({"summary": analysis, "transcript": {}}), encoding="utf-8")
+            result = happywan.video_facts(root / "reference.mp4", root)
+            assert not result["关键对白"] and "没有可靠转录" in result["不确定内容"]
+    print("PASS internal extraction adapter retains only transcript-backed quotes and marks uncertainty")
+
+
+def fixture_asset(store, owner, name, kind, visibility="private"):
+    key, blob = uid(), uid()
+    with store.db() as conn:
+        conn.execute("INSERT INTO assets VALUES (?, 'feishu-lan', ?, ?, ?, ?, ?, 0, 1, NULL)",
+                     (key, owner, name, kind, blob, visibility))
+    store.asset_paths(blob, name)[0].write_bytes(b"synthetic placeholder, never decoded or uploaded")
+    return key
+
+
+def serve(store):
+    class LocalHandler(BaseHTTPRequestHandler):
+        def do_GET(self):
+            parsed = urlsplit(self.path)
+            handled = handle(self, parsed, store, lambda *args, **kwargs: respond(self, 404),
+                             lambda: (STATIC / "video_production.html").read_text(encoding="utf-8"),
+                             lambda **kw: [{"id": "alice", "subject": "alice", "name": "测试工作区", "avatarUrl": ""}])
+            if handled:
+                return
+            if parsed.path in {"/assets/video-production.css", "/assets/video-production.js"}:
+                file = STATIC / "assets" / Path(parsed.path).name
+                payload = file.read_bytes()
+                self.send_response(200)
+                self.send_header("Content-Type", mimetypes.guess_type(file)[0] + "; charset=utf-8")
+                self.send_header("Content-Length", str(len(payload)))
+                self.end_headers()
+                self.wfile.write(payload)
+                return
+            respond(self, 404)
+
+        do_POST = do_GET
+
+        def log_message(self, *_):
+            pass
+
+    return ThreadingHTTPServer(("127.0.0.1", 0), LocalHandler)
+
+
+def accept_api(origin, alice, bob, video, blocked, calls):
+    def call(path, data=None, status=200, token=alice):
+        url = origin + auth.API + path
+        response = requests.request("GET" if data is None else "POST", url, json=data,
+                                    cookies={auth.LAN_SESSION: token},
+                                    headers={"Origin": origin, "X-Workbench-Context": auth.digest(token)})
+        assert response.status_code == status, (path, response.status_code, response.text)
+        return response.json()
+
+    project = call("/projects", {"title": "接口验收占位", "source": "原稿占位"})
+    assert project["versions"][0]["shots"] == [] and project["source"] == "原稿占位"
+    path = "/projects/" + project["id"]
+    context = {"base": 1, "source_hash": project["source_hash"], "confirm": True, "output_tokens": 4096,
+               "input_mode": "reference", "reference": video, "sound_mode": "silent"}
+    with patch.dict(os.environ, {"WEB_PORT": "0"}):
+        call(path + "/happywan", context, 403)
+    call(path + "/happywan", context, 404, bob)
+    call(path + "/happywan", context | {"reference": ""}, 400)
+    call(path + "/happywan", context | {"reference": blocked}, 404)
+    call(path + "/happywan", context | {"confirm": False}, 400)
+    call(path + "/happywan", context, 409)
+    with patch.dict(os.environ, {"VISION_API_KEY": ""}):
+        call(path + "/happywan", context | {"confirm_vision": True}, 503)
+    assert not calls
+    drafted = call(path + "/happywan", context | {"confirm_vision": True, "refs": [video], "duration": 60})
+    sections = drafted["versions"][0]["happywan"]["parts"]
+    assert calls == ["vision", "text"] and len(sections) == 2 and drafted["head"] == 2
+    assert sections[0]["uploads"][0]["tag"] == "@视频1" and sections[1]["text"].startswith("【概要】\n30秒")
+    assert "【声音与交流】" not in sections[0]["text"]
+    params = {"project":drafted["id"], "revision":2, "account":"mock-vidu", "model":"happywan",
+              "duration":30, "ratio":"9:16", "size":"720p", "count":1, "shots":[sections[1]["id"]], "refs":[]}
+    plan = call("/plans", params)
+    assert plan["can_submit"] and plan["spec"]["shots"][0]["raw"]
+    assert plan["spec"]["shots"][0]["prompt"] == sections[1]["text"]
+    assert call("/assets")[0].get("id")  # same authenticated asset list used by the page
+    ctx2 = context | {"base": 2, "segment": 1, "instruction": "只改占位描述"}
+    updated = call(path + "/happywan", ctx2)
+    assert updated["versions"][0]["happywan"]["parts"][1] == sections[1]
+    assert updated["versions"][0]["happywan"]["parts"][0]["text"] != sections[0]["text"]
+    ctx3 = context | {"base": 3, "topic": "超时占位"}
+    call(path + "/happywan", ctx3, 504)
+    before = len(calls)
+    call(path + "/happywan", ctx3, 409)
+    assert len(calls) == before and calls.count("vision") == 1
+    call(path + "/happywan", ctx3 | {"topic": "缺失占位"}, 422)
+    assert call(path)["head"] == 3
+    restored = call(path + "/restore", {"base": 3, "number": 1})
+    assert restored["versions"][0]["shots"] == [] and restored["source"] == "原稿占位"
+    legacy = {"id": uid(), "timing": "时长占位", "visual": "手动编辑占位", "dialogue": "", "prompt": "旧提示词占位"}
+    call(path + "/save", {"base": 4, "shots": [legacy]})
+    remade = call(path + "/happywan", {"base": 5, "source_hash": project["source_hash"], "confirm": True,
+                                       "output_tokens": 4096, "input_mode": "topic", "use_source": True})
+    assert remade["versions"][1]["shots"] == [legacy] and remade["source"] == "原稿占位"
+    restored = call(path + "/restore", {"base": 6, "number": 5})
+    assert restored["versions"][0]["shots"] == [legacy]
+    print("PASS reference API, authorized analysis cache reuse, local revision, 404/409/422/504 and legacy restore")
+
+
+def accept_browser(origin, video, evidence):
+    from playwright.sync_api import expect, sync_playwright
+
+    with sync_playwright() as playwright:
+        channel = os.getenv("HAPPYWAN_TEST_BROWSER")
+        browser = playwright.chromium.launch(headless=True, channel=channel, args=["--no-sandbox"])
+        context = browser.new_context(viewport={"width": 1400, "height": 980}, permissions=["clipboard-read", "clipboard-write"])
+        context.route("**/*", lambda route: route.continue_() if route.request.url.startswith(origin + "/") else route.abort())
+        page = context.new_page()
+        errors = []
+        page.on("pageerror", lambda error: errors.append(str(error)))
+        page.goto(origin + auth.PAGE)
+        page.get_by_role("button", name="测试工作区", exact=True).click()
+        page.get_by_role("button", name="新建", exact=True).wait_for()
+        page.get_by_role("button", name="新建", exact=True).click()
+        page.locator("#title").fill("浏览器验收占位")
+        page.get_by_role("button", name="建立草稿").click()
+        expect(page.locator("#project-title")).to_have_text("浏览器验收占位")
+        expect(page.locator("#legacy-editor")).to_be_hidden()
+        page.locator("#happywan-topic").fill("选题占位")
+        if evidence:
+            page.screenshot(path=evidence / "01-topic.png", full_page=True)
+        page.locator("#happywan-consent").check()
+        page.locator("#happywan-submit").click()
+        prompt = page.locator(".happywan-part pre").first
+        expect(prompt).to_contain_text("【连续时间轴】")
+        page.get_by_role("button", name="复制本段").click()
+        expect(page.locator("#notice")).to_have_text("已复制本段提示词")
+        assert page.evaluate("navigator.clipboard.readText()").replace("\r\n", "\n") == prompt.inner_text()
+        with page.expect_download() as saved:
+            page.get_by_role("button", name="保存本段").click()
+        assert saved.value.path().read_text(encoding="utf-8") == prompt.inner_text()
+        if evidence:
+            page.screenshot(path=evidence / "02-prompt.png", full_page=True)
+        page.locator("#happywan-mode").select_option("reference")
+        page.locator("#happywan-video").select_option(video)
+        expect(page.locator("#happywan-video-status")).to_contain_text("已找到")
+        page.locator("#happywan-consent").check()
+        page.locator("#happywan-submit").click()
+        expect(page.locator("#revision-label")).to_have_text("版本 3")
+        page.set_viewport_size({"width": 390, "height": 844})
+        assert page.evaluate("document.documentElement.scrollWidth <= innerWidth")
+        if evidence:
+            page.screenshot(path=evidence / "03-reference-mobile.png", full_page=True)
+        assert not errors, errors
+        browser.close()
+    print("PASS browser workbench directory, topic and reference submissions, clipboard, Markdown and mobile layout")
+
+
+def main():
+    validate_contract()
+    accept_analysis_adapter()
+    evidence = Path(os.environ["HAPPYWAN_TEST_EVIDENCE"]) if os.getenv("HAPPYWAN_TEST_EVIDENCE") else None
+    if evidence:
+        evidence.mkdir(parents=True, exist_ok=True)
+    calls = []
+
+    def mock_vision(path, _):
+        assert path.read_bytes().startswith(b"synthetic placeholder")
+        calls.append("vision")
+        return {name: "证据结构占位" for name in happywan.EXTRACT_FIELDS}
+
+    def mock_text(**kwargs):
+        calls.append("text")
+        prompt = kwargs["prompt"]
+        if "超时占位" in prompt:
+            raise requests.Timeout()
+        parts = [duplex()]
+        if "缺失占位" in prompt:
+            parts = []
+        elif "只改占位描述" in prompt:
+            revised = part(ending="接点占位", cut="transition")
+            revised["goal"] = "已经修订的占位。"
+            parts = [revised]
+        elif '"duration": 60' in prompt:
+            assert "证据结构占位" in prompt
+            id_ = json.loads(prompt.split("\n以下 JSON 是本次输入", 1)[1].split("\n", 1)[1])["material"][0]["id"]
+            first = part(ending="接点占位", cut="transition")
+            first["refs"] = [{"id": id_, "use": "素材用途占位。"}]
+            parts = [first, part(opening="接点占位")]
+        return {"choices": [{"message": {"content": pack({"parts": parts})}}]}
+
+    with TemporaryDirectory() as root:
+        store = Workbench(Path(root))
+        alice = auth.issue_session(store.db, "feishu-lan", "alice", "测试操作员", verified=False)
+        bob = auth.issue_session(store.db, "feishu-lan", "bob", "测试同事", verified=False)
+        video = fixture_asset(store, "alice", "视频资料占位.mp4", "video")
+        blocked = fixture_asset(store, "bob", "仅预览占位.mp4", "video", "preview")
+        with serve(store) as server:
+            host = f"127.0.0.1:{server.server_port}"
+            origin = "http://" + host
+            send = requests.sessions.Session.send
+
+            def local_only(client, request, **kwargs):
+                assert request.url.startswith(origin + "/"), "non-fixture network call blocked"
+                return send(client, request, **kwargs)
+
+            with patch.dict(os.environ, {"WEB_PORT": "4003", "DEEPSEEK_API_KEY": "synthetic", "VISION_API_KEY": "synthetic"}), \
+                    patch.object(auth, "LAN_HOSTS", {host}), \
+                    patch.object(store, "config", return_value={"text_live": True}), \
+                    patch.object(happywan, "video_facts", side_effect=mock_vision), \
+                    patch("deepseek_postprocess.call_deepseek", side_effect=mock_text), \
+                    patch.object(requests.sessions.Session, "send", local_only):
+                runner = threading.Thread(target=server.serve_forever, daemon=True)
+                runner.start()
+                try:
+                    accept_api(origin, alice, bob, video, blocked, calls)
+                    accept_browser(origin, video, evidence)
+                finally:
+                    server.shutdown()
+                    runner.join()
+
+
+if __name__ == "__main__":
+    main()

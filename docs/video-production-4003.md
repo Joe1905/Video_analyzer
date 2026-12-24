@@ -1,4 +1,4 @@
-# NeuroBuddie N1 视频制作工作台
+# 视频制作工作台
 
 开发版入口是 `http://192.168.1.254:4003/video-production`，也可从导航进入「视频制作」。从现有飞书人员目录选人后即可使用团队真实账号和 DeepSeek，也可切换到模拟账号。项目、脚本、引用及任务按所选工作区保存。每个平台任务固定使用提交时的脚本版本、镜头、素材、账号授权和预算。
 
@@ -27,7 +27,7 @@ docker-compose -p short-video-analyzer-dev -f docker-compose.yml -f docker-compo
 | `accounts` | 私有平台账号白名单。每个条目包含 `id`、`label`、`tenant`、`owners`（有权使用的飞书 `open_id` 数组）、`platform`、`profile` 和 `binding`（32 位小写十六进制）。更换平台授权时换掉对应的 `binding`。 |
 | `mock_fixture` | 容器内经管理员核实的非敏感 MP4 绝对路径。 |
 | `platform_status_pending` | 按平台登记尚未授权的只读观察编号，例如 `{"jimeng": [3]}`。待授权条目不计入真实已配置账号数，也不调用上游。 |
-| `text_live` | 管理员允许后，使用项目已有 DeepSeek 文本服务做局部重制。 |
+| `text_live` | 管理员启用后，使用项目已有 DeepSeek 服务编写 HappyWan 提示词和局部修订。 |
 | `text_owners` | 可选。团队 `tenant_key` 到飞书已核验文本操作员 `open_id` 数组的映射，用于未通过开发版内网入口的本人会话。 |
 | `live` | 管理员允许真实付费生成的总开关。即梦和 Vidu 还要求宿主机 `~/.local/state/production-workbench/live-enabled`。 |
 
@@ -37,7 +37,9 @@ docker-compose -p short-video-analyzer-dev -f docker-compose.yml -f docker-compo
 
 LibTV 注册接口返回 `invalid_redirect_uri` 拒绝局域网 HTTP 回调，公开元数据未提供设备码授权。助手使用官方接受的 OAuth 原生回调 `http://127.0.0.1:44013`。一次性回调按状态校验，PKCE verifier、OAuth 客户端配置、访问令牌和刷新令牌留在服务端。下载助手需要先在 4003 选人。
 
-现有草稿在「分镜」中查看和编辑原稿，可选「从原稿拆分镜」免费预览，或直接手动编辑。确认「应用为新分镜版本」后可逐镜编辑，并在「版本记录」恢复旧版本。生成确认单显示实际提交的画面、对白和提示词。
+在项目的「脚本」选「选题或原稿」直接写作，或选「参考视频」使用素材库中可使用的视频。符合当前素材版本的已有分析会复用。首次理解使用现有 `VISION_API_KEY` 和视频理解配置，需单独确认视频调用。文本写作需确认一次文本调用与 token 上限。结果保存为当前项目的新版本，每段可复制或下载 Markdown。超出 45 秒的提示词分段从 0 秒开始。可单独修订某段，其他段保留。原稿仍可编辑和复用。已有镜头在「旧版分镜」折叠区，仍可编辑，并可从「版本记录」恢复。
+
+零消耗验收可在有 Playwright Chromium 和项目运行依赖的环境执行 `python scripts/test_production_happywan.py`。脚本在独立本机端口和临时数据目录运行，使用模拟文本和视频理解。设置 `HAPPYWAN_TEST_EVIDENCE` 可保存桌面和手机截图，也可用 `HAPPYWAN_TEST_BROWSER=msedge` 选择已安装的 Edge。
 
 4003 的内网 HTTP 入口复用邻聊和云盘的飞书目录。服务端按选中的飞书标识读写工作区。需要本人身份核验的操作依赖独立的飞书 OAuth 会话，按飞书核验的 `tenant_key` / `open_id` 处理。 [飞书网站身份验证](https://open.feishu.cn/document/ukTMukTMukTM/uETOwYjLxkDM24SM5AjN)
 
@@ -49,7 +51,7 @@ LibTV 注册接口返回 `invalid_redirect_uri` 拒绝局域网 HTTP 回调，�
 
 可以在同一批选择 JPG、PNG 和 MP4。队列使用开始时的工作区、归属和共享范围，成功项会独立保存。失败项可单独重试，文件名相同的素材分别保存。切换人员会清空本页旧队列和预览。
 
-工作台分为素材库、分镜和生成与任务。素材库可以批量选取或拖放文件，展开所选素材库的批次后可重试单个失败文件。分镜区选中一个镜头后显示编辑面板，预览可以选择项目引用素材或该镜头已有的成片。
+工作台分为素材库、脚本、生成与任务、平台与账号。素材库可以批量选取或拖放文件，展开所选素材库的批次后可重试单个失败文件。在旧版分镜区选中镜头后可以编辑镜头，在预览中选择项目引用素材或该镜头已有的成片。
 
 可查阅素材提供站内缩略图和降分辨率预览，生成和引用要求完全共享或本人所有。调整权限后，服务端会重新校验缩略图、预览、原件和提交前的引用。
 

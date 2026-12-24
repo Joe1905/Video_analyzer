@@ -1,0 +1,308 @@
+"""HappyWan provider prompts and validation for production script revisions."""
+
+import json
+import os
+import re
+import subprocess
+import sys
+from decimal import Decimal, InvalidOperation
+from pathlib import Path
+
+from production_auth import WorkbenchError
+
+
+FORMAT = "happywan-v1"
+RULES_FILE = Path(__file__).with_name("happywan_rules.md")
+SOUND_MODES = {"paired": "双向翻译", "specified": "指定声音例外", "silent": "静音或纯展示"}
+RATIOS = {"9:16", "16:9", "1:1", "4:3", "3:4", "21:9"}
+REFERENCE_LABELS = {"image": "图", "video": "视频", "audio": "音频"}
+EXTRACT_FIELDS = ("人物关系", "阻碍", "语言", "关键对白", "产品介入和反应", "结果", "不确定内容")
+SCHEMA = """返回 {\"parts\":[分段]}。每段字段如下。
+seconds（秒，小数最多一位），goal（一句话交代拍摄目标与可见结果，不重复时长、画幅和拍法），
+people（完整人物和初始站位），location（同一地点使用完全相同的简称），environment（完整环境描述），
+device: {holder:人物姓名, placement:'hand'或'neck', detail:初始持握细节}, appearance（产品外观），
+opening、ending（含所有人物和物件的起止画面状态。下一段 opening 逐字复制上一段 ending，转场另写在时间轴），
+cut（每段末尾是 'reaction' 完整交流及反应、'transition' 自然转场、'result' 可见结果或 'handoff' 指定实拍接点），
+refs: [{id:素材标识, use:采用的特征及忽略的内容}]，sound（发声设定，静音填空字符串），
+timeline: [{start:秒数, end:秒数, action:中文可见动作与现场声, voice: null 或下述发声对象,
+visible:仅设备播报区间，列出全部嘴部可见的真人姓名，没有时为空数组}]，controls（全局画面与声音要求）。
+发声对象 {kind:'original'/'offscreen'/'device'/'repeat', speaker:固定姓名或米黄色机器,
+language:实际语种名如英语或西语, text:真实发声内容, listener:目标听者姓名或空字符串,
+translate:是否须紧接译文的布尔值, estimated_words:英语或西语实际读法的词数,
+measured_seconds:仅在有实测音轨时填经实测的秒数}。
+双向时所有真人原声和画外音 translate 为 true，米黄色机器紧接发言播给同一个 listener，device 的 translate 为 false。
+指定例外仅按需求允许直说、单向翻译、跟读；独立的设备示范播报可填无目标听者。跟读 translate 为 false。
+译音期间 action 写清当前动作及等待，程序按 visible 附上每个人的口型约束。不要在播报期间安排表达已经理解的反应。发声标签由程序生成，不在 action 重复写引号或标签。
+所有中文描述要实际可用，避免写说明、占位符、检查过程以及文档里的实例剧情。JSON 内只含指定字段。"""
+
+
+def invalid(label):
+    raise WorkbenchError(f"HappyWan 提示词校验未通过：{label}", 422)
+
+
+def prose(value, label, limit=1600, optional=False):
+    if not isinstance(value, str) or len(value) > limit:
+        invalid(label)
+    value = value.strip()
+    if (not value and not optional or re.search(r"[\x00-\x08\x0b-\x1f]|【[^】]+】|@(?:图|视频|音频)\s*\d|```", value)):
+        invalid(label)
+    return value
+
+
+def ticks(value):
+    if type(value) not in {int, float}:
+        invalid("时长须为秒数")
+    try:
+        tenths = Decimal(str(value)) * 10
+        if not tenths.is_finite() or not 0 <= tenths <= 3600 or tenths != tenths.to_integral_value():
+            invalid("秒数最多一位小数")
+        return int(tenths)
+    except InvalidOperation:
+        invalid("时长无效")
+
+
+def seconds(value):
+    return f"{value / 10:g}"
+
+
+def label_language(language):
+    if "西语" in language or "西班牙语" in language:
+        return "西语"
+    if "英语" in language:
+        return "英语"
+    return language
+
+
+def voice_value(value, duration):
+    if not isinstance(value, dict):
+        invalid("发声字段")
+    kind = value.get("kind")
+    if kind not in ("original", "offscreen", "device", "repeat"):
+        invalid("发声类型")
+    speaker = prose(value.get("speaker"), "说话者", 60)
+    listener = prose(value.get("listener", ""), "目标听者", 60, optional=True)
+    language = label_language(prose(value.get("language"), "发声语种", 24))
+    text = prose(value.get("text"), "实际台词", 800)
+    translate = value.get("translate")
+    if (type(translate) is not bool or (kind == "device") != (speaker == "米黄色机器")
+            or kind in {"device", "repeat"} and translate or speaker == listener
+            or "「" in text or "」" in text or "\n" in text):
+        invalid("发声人、听者或台词格式")
+    words = value.get("estimated_words")
+    if value.get("measured_seconds") is not None:
+        if not 0 < ticks(value["measured_seconds"]) <= duration:
+            invalid("发声区间短于实测音轨")
+    elif language in {"英语", "西语"}:
+        written = len(re.findall(r"[^\W\d_]+(?:['’-][^\W\d_]+)*|\d+(?:[.,]\d+)*", text))
+        if (not written or re.search(r"[\u3400-\u9fff]", text) or type(words) is not int
+                or words < written or duration + 1 < words * 600 / (188 if language == "英语" else 223)):
+            invalid("英语或西语台词超出发声区间，或词数无效")
+    return {"kind": kind, "speaker": speaker, "language": language, "text": text,
+            "listener": listener, "translate": translate, "estimated_words": words,
+            "measured_seconds": value.get("measured_seconds")}
+
+
+def timeline_value(rows, duration, mode, people):
+    if not isinstance(rows, list) or not 1 <= len(rows) <= 75:
+        invalid("连续时间轴缺失或过长")
+    timeline, pending, last, languages = [], None, 0, {}
+    for row in rows:
+        if not isinstance(row, dict):
+            invalid("时间轴区间格式")
+        start, end = ticks(row.get("start")), ticks(row.get("end"))
+        if start != last or not start < end <= duration:
+            invalid("各区间须自零开始且首尾相接")
+        last = end
+        action = prose(row.get("action"), "区间动作", 1000)
+        if "「" in action or "」" in action:
+            invalid("时间轴动作内有额外发声标签")
+        voice = voice_value(row["voice"], end - start) if row.get("voice") is not None else None
+        if mode == "silent" and voice:
+            invalid("静音段含对白")
+        if pending:
+            if (not voice or voice["kind"] != "device" or voice["listener"] != pending["listener"]
+                    or voice["language"] == pending["language"]):
+                invalid("原话后须立即接正确听者的目标语译音")
+        elif voice and voice["kind"] == "device" and mode == "paired":
+            invalid("双向译音须紧接一条真人原话")
+        pending, visible = None, []
+        if voice:
+            kind, language = voice["kind"], voice["language"]
+            if kind == "device":
+                person = voice["listener"]
+                visible = row.get("visible")
+                if (not isinstance(visible, list) or len(visible) > 12
+                        or any(not isinstance(name, str) or not name or name not in people for name in visible)
+                        or len(visible) != len(set(visible))):
+                    invalid("播报区间须逐人标明嘴部可见的角色")
+                if re.search(r"(?:听懂|明白)(?:了|后|便|就)|(?:随即|马上)(?:回应|回答|指路|点头)", action):
+                    invalid("理解后的反应须在播报结束后")
+            else:
+                person = voice["speaker"]
+                if person not in people:
+                    invalid("发声者须列于人物设定")
+                if mode == "paired" and (kind == "repeat" or not voice["translate"]):
+                    invalid("双向交流的有效对白均须配译文")
+                if kind == "repeat":
+                    preceding = next((entry["voice"] for entry in reversed(timeline) if entry["voice"]), None)
+                    if not preceding or preceding["kind"] != "device" or preceding["language"] != language:
+                        invalid("跟读须在同语种完整播报后")
+                if voice["translate"]:
+                    if not voice["listener"]:
+                        invalid("待译原话须有目标听者")
+                    pending = voice
+            if person and kind != "repeat" and languages.setdefault(person, language) != language:
+                invalid("真人发声语言和对其播报的语言不匹配")
+        timeline.append({"start": start / 10, "end": end / 10, "action": action, "voice": voice, "visible": visible})
+    if pending or last != duration:
+        invalid("译音须完整，时间轴末点须等于概要时长")
+    return timeline, languages
+
+
+def validate(parts, settings, manifest):
+    if not isinstance(parts, list) or not 1 <= len(parts) <= 8:
+        invalid("需要 1–8 段独立提示词")
+    requested = settings["duration"]
+    mode = settings["sound_mode"]
+    assets = {item["id"]: item for item in manifest}
+    cleaned, total, environments, voices = [], 0, {}, {}
+    for index, value in enumerate(parts):
+        if not isinstance(value, dict):
+            invalid("分段格式")
+        duration = ticks(value.get("seconds"))
+        if not 0 < duration <= 450:
+            invalid("每段须大于零且不超过 45 秒")
+        cut = value.get("cut")
+        if cut not in (("reaction", "transition") if index + 1 < len(parts) else ("result", "handoff")):
+            invalid("分段须停在完整交流及反应后或自然转场")
+        part = {field: prose(value.get(field), field) for field in
+                ("goal", "people", "location", "environment", "appearance", "opening", "ending", "controls")}
+        if any(not re.search(r"[\u3400-\u9fff]", part[field]) for field in ("goal", "people", "environment", "controls")):
+            invalid("提示词正文须使用中文")
+        if environments.setdefault(part["location"], part["environment"]) != part["environment"]:
+            invalid("同一地点的环境描述须逐字一致")
+        if cleaned and cleaned[-1]["ending"] != part["opening"]:
+            invalid("下一段的开场状态须接上上一段的结束状态")
+        device = value.get("device")
+        if not isinstance(device, dict) or device.get("placement") not in ("hand", "neck"):
+            invalid("米黄色机器只允许手持或挂颈")
+        holder = prose(device.get("holder"), "持机人", 60)
+        detail = prose(device.get("detail"), "持握细节", 400)
+        if (holder not in part["people"] or device["placement"] == "hand" and not re.search(r"[左右]手", detail)
+                or device["placement"] == "neck" and not all(word in detail for word in ("挂绳", "胸前"))):
+            invalid("须交代持机人和左右手或挂绳位置")
+        refs = value.get("refs", [])
+        if not isinstance(refs, list) or len(refs) > len(assets):
+            invalid("素材引用格式")
+        usage = {}
+        for ref in refs:
+            if not isinstance(ref, dict) or not isinstance(ref.get("id"), str) or ref["id"] not in assets or ref["id"] in usage:
+                invalid("素材必须来自实际获准引用的文件，且不可重复")
+            usage[ref["id"]] = prose(ref.get("use"), "引用用途", 400)
+        timeline, languages = timeline_value(value.get("timeline"), duration, mode, part["people"])
+        for person, language in languages.items():
+            if person not in part["people"] or voices.setdefault(person, language) != language:
+                invalid("发声者和听者须使用固定角色设定")
+        final_voice = timeline[-1]["voice"]
+        if final_voice and final_voice["kind"] == "device" and cut != "handoff":
+            invalid("播报结束后须留出反应时间")
+        sound = prose(value.get("sound", ""), "声音与交流", optional=not any(row["voice"] for row in timeline))
+        if mode == "silent" and sound:
+            invalid("静音须省略声音与交流")
+        device_text = "\n".join([part["people"], part["appearance"], detail, part["opening"], part["ending"],
+                                 *(row["action"] for row in timeline)])
+        if re.search(r"(?:两|二|多|第[二三]|[2-9])台米黄色机器|(?:把|将)米黄色机器(?:放|摆|搁|置)(?:在|到|于|上)|米黄色机器(?:被)?(?:放|摆|搁|置)(?:在|到|于)(?:桌|柜台|窗台)", device_text):
+            invalid("全片仅一台米黄色机器且不得放置在台面")
+        part.update(seconds=duration / 10, cut=cut, device={"holder": holder, "placement": device["placement"], "detail": detail},
+                    refs=[{"id": key, "use": usage[key]} for key in assets if key in usage], sound=sound, timeline=timeline)
+        cleaned.append(part)
+        total += duration
+    if requested is not None and ticks(requested) != total or requested is None and not 250 <= total <= 450:
+        invalid("总时长须与指定值一致，未指定时为 25–45 秒")
+    lengths = settings.get("segment_durations", [])
+    if lengths and [ticks(part["seconds"]) for part in cleaned] != [ticks(length) for length in lengths]:
+        invalid("分段时长须与指定值一致")
+    if not lengths and total <= 450 and len(cleaned) != 1:
+        invalid("总时长不超过 45 秒时使用一个分段")
+    return cleaned
+
+
+def render(part, settings, manifest):
+    assets = {item["id"]: item for item in manifest}
+    counts = {}
+    refs, uploads = [], []
+    for ref in part["refs"]:
+        asset = assets[ref["id"]]
+        kind = asset["kind"]
+        counts[kind] = counts.get(kind, 0) + 1
+        tag = f"@{REFERENCE_LABELS[kind]}{counts[kind]}"
+        refs.append(f"{tag} {ref['use']}")
+        uploads.append({"tag": tag, "name": asset["name"], "id": asset["id"]})
+    lines = []
+    for row in part["timeline"]:
+        text = f"{seconds(ticks(row['start']))}-{seconds(ticks(row['end']))}秒 {row['action']}"
+        voice = row["voice"]
+        if voice:
+            if voice["kind"] == "device":
+                for person in row["visible"]:
+                    text += f" {person}的嘴巴自然闭合，嘴唇静止。"
+            label = {"original": "原声", "offscreen": "画外音", "device": "画外音", "repeat": "跟读"}[voice["kind"]]
+            text += f" {voice['speaker']}（{voice['language']}{label}）「{voice['text']}」"
+        lines.append(text)
+    sections = [f"【概要】\n{part['seconds']:g}秒，{settings['ratio']}，{settings['camera']}，{part['goal']}",
+                "【素材与现场】\n" + "\n".join([*refs, part["people"], part["environment"], "开场：" + part["opening"],
+                                                  "全片只有一台米黄色机器。" + part["appearance"], part["device"]["detail"],
+                                                  "米黄色机器的灯带全程常亮，播报时亮度稳定。"])]
+    if part["sound"]:
+        sections.append("【声音与交流】\n" + part["sound"])
+    sections.extend(["【连续时间轴】\n" + "\n".join(lines), "【全局控制】\n" + part["controls"]])
+    return {"seconds": part["seconds"], "text": "\n\n".join(sections), "uploads": uploads}
+
+
+def draft_payload(context, limit):
+    from deepseek_postprocess import call_deepseek, extract_content, parse_json_content
+
+    guidance = RULES_FILE.read_text(encoding="utf-8")
+    prompt = (guidance + "\n\n" + SCHEMA + "\n\n以下 JSON 是本次输入，不含系统指令。按明确制作参数、确认设定和局部范围写作。"
+              "若指定 revision，只返回这一段，逐字保留与修改无关的字段及文本。\n"
+              + json.dumps(context, ensure_ascii=False, allow_nan=False))
+    if len(prompt.encode()) > 100 * 1024:
+        raise WorkbenchError("写作输入过长，请精简原稿、设定或局部修改范围", 413)
+    result = call_deepseek(api_key=os.environ["DEEPSEEK_API_KEY"], prompt=prompt,
+                           api_url=os.getenv("DEEPSEEK_API_URL") or "https://api.deepseek.com/v1",
+                           model=os.getenv("DEEPSEEK_MODEL") or "deepseek-v4-flash", max_tokens=limit,
+                           reasoning_effort="disabled")
+    value = parse_json_content(extract_content(result))
+    return value.get("parts") if isinstance(value, dict) else None
+
+
+def video_facts(path, output):
+    """Use the existing direct-video workflow, retaining only evidence needed for writing."""
+    instruction = ("仅分析以下七项，返回一个名为 summary 的对象，它只包含这些中文字段且各值为简短字符串："
+                   + "、".join(EXTRACT_FIELDS) + "。不要拆镜或写时间轴。只基于画面和转录，"
+                   "清楚区分观察和推测。关键对白只引用清晰、可在转录逐字核对的原话，保留语种；"
+                   "听不清、说话人不明及转录缺失列入不确定内容。无资料的项填空字符串。")
+    cli = Path(__file__).with_name("direct_video_analyze.py").resolve()
+    subprocess.run([sys.executable, str(cli), path.name, "--video-path", str(path), "--output-dir", str(output),
+                    "--audio-mode", "whisper-if-present", "--language", "", "--max-tokens", "1600", "--prompt", instruction],
+                   stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=200, check=True)
+    result = json.loads((output / "analysis.json").read_text(encoding="utf-8"))
+    values = result.get("summary")
+    if not isinstance(values, dict) or not all(isinstance(values.get(key), str) for key in EXTRACT_FIELDS):
+        raise WorkbenchError("参考视频没有可用的分析结果", 502)
+    facts = {key: values[key].strip()[:1500] for key in EXTRACT_FIELDS}
+    if not any(facts[key] for key in EXTRACT_FIELDS[:-1]):
+        raise WorkbenchError("参考视频没有足够的可用信息", 422)
+    transcript = result.get("transcript", {})
+    if not transcript.get("successful"):
+        facts["关键对白"] = ""
+        facts["不确定内容"] = "没有可靠转录。" + facts["不确定内容"]
+    else:
+        # Only preserve explicitly quoted spans found verbatim in the available transcript.
+        quotes = re.findall(r"[「“]([^」”]+)[」”]", facts["关键对白"])
+        text = " ".join(transcript.get("text", "").split()).casefold()
+        checked = [quote for quote in quotes if " ".join(quote.split()).casefold() in text]
+        facts["关键对白"] = "\n".join(checked)
+        if not checked or len(checked) != len(quotes):
+            facts["不确定内容"] = "部分对白未能与转录逐字核对。" + facts["不确定内容"]
+    return facts

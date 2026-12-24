@@ -286,3 +286,11 @@ dialog .notice { margin: 7px 0; }
   .asset-play { width: 34px; height: 34px; }
   .comparison .columns { grid-template-columns: minmax(0,1fr); }
 }
+
+.happywan-editor, #happywan-results, .happywan-part { min-width: 0; margin-bottom: 16px; }
+.happywan-editor form, #happywan-pricing { display: grid; gap: 12px; }
+.happywan-editor h3 { margin: 0 0 12px; }
+.happywan-part .section-heading { flex-wrap: wrap; }
+.happywan-part pre { white-space: pre-wrap; overflow-wrap: anywhere; line-height: 1.7; font: inherit; margin-bottom: 0; }
+#legacy-editor { padding: 12px; }
+#legacy-editor > .actions { padding-block: 12px; }

@@ -22,8 +22,9 @@ CONTRACTS = {
               "refs": [], "limit": 0, "note": "首版使用纯文本任务。既有账号池只授权账号读取。"},
     "jimeng": {"label": "即梦", "models": ["Seedance_2.6_flash", "Seedance_2.5"], "durations": [5, 10, 15], "sizes": ["720p", "1080p"],
                "refs": ["image", "video"], "limit": 3, "note": "短剧 CLI。首次生成后用原 thread_id 和 run_id 续查。"},
-    "vidu": {"label": "Vidu", "models": ["viduq2-drama-std", "viduq3.1-drama-std"],
+    "vidu": {"label": "Vidu", "models": ["viduq2-drama-std", "viduq3.1-drama-std", "happywan"],
              "durations": [5, 10, 15], "sizes": ["480p", "720p", "1080p"], "refs": ["image"], "limit": 3,
+             "model_durations": {"happywan": list(range(2, 46))},
              "note": "宿主机 CLI。Vidu 使用正常积分档，预览输出采用 H.264。"},
 }
 RATIOS = ["9:16", "16:9", "1:1"]
@@ -50,7 +51,8 @@ def parameters(platform, spec):
         raise PlatformError("平台无效")
     if (spec.get("model") not in contract["models"] or spec.get("ratio") not in RATIOS
             or spec.get("size") not in contract["sizes"] or type(spec.get("duration")) is not int
-            or spec["duration"] not in contract["durations"] or type(spec.get("count")) is not int
+            or spec["duration"] not in contract.get("model_durations", {}).get(spec.get("model"), contract["durations"])
+            or type(spec.get("count")) is not int
             or not 1 <= spec["count"] <= 3):
         raise PlatformError("模型、分辨率、时长、比例或数量超出首版支持范围")
     return {key: spec[key] for key in ("model", "ratio", "size", "duration", "count")}
@@ -76,7 +78,7 @@ def cli_args(platform, action, spec, refs=(), remote=(), output=None):
         if action == "poll":
             return ["task", "get", remote[0], "--details", "--output", str(output), "--format", "json"]
         args = ["task", "cost" if action == "quote" else "submit", "--type",
-                "character2video" if refs else "text2video",
+                "character2video" if refs or spec["model"] == "happywan" else "text2video",
                 "--model-version", spec["model"], "--aspect-ratio", spec["ratio"],
                 "--duration", str(spec["duration"]), "--resolution", spec["size"],
                 "--sample-count", "1", "--schedule-mode", "normal", "--codec", "h264", "--format", "json"]

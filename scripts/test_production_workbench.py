@@ -6,6 +6,7 @@ import os
 import sqlite3
 import time
 import uuid
+from contextlib import closing
 from pathlib import Path
 from tempfile import TemporaryDirectory
 from types import SimpleNamespace
@@ -17,7 +18,7 @@ from PIL import Image
 
 import production_auth as auth
 import production_platforms as platforms
-from production_workbench import N1_PRODUCT, Workbench, WorkbenchError, pack
+from production_workbench import DEFAULT_SHOTS, FIELDS, N1_PRODUCT, Workbench, WorkbenchError, pack, uid
 from production_account_status import PlatformStatus
 
 
@@ -64,6 +65,15 @@ def owner_session(store, tenant, subject, name):
     return session, token
 
 
+def seed_legacy(store, project):
+    """Use the pre-existing N1 data shape to exercise legacy project compatibility."""
+    shots = [{"id": uid(), **dict(zip(FIELDS, values))} for values in DEFAULT_SHOTS]
+    with store.db() as conn:
+        conn.execute("UPDATE revisions SET script=? WHERE project=? AND number=1", (pack(shots), project["id"]))
+    project["versions"][0]["shots"] = shots
+    return project
+
+
 def accept_local_contracts(store):
     from deepseek_postprocess import call_deepseek
 
@@ -78,7 +88,7 @@ def accept_local_contracts(store):
             call_deepseek.__module__ + ".call_deepseek", return_value=completion) as text_call:
         workspace = Workbench(Path(directory))
         operator = {"tenant": "fixture", "subject": "fixture", "verified": False, "team_live": True}
-        original = workspace.create(operator, {"title": "验收", "brief": "测试文本重写"})
+        original = seed_legacy(workspace, workspace.create(operator, {"title": "验收", "brief": "测试文本重写"}))
         first, *others = original["versions"][0]["shots"]
         body = {"base": 1, "shot": first["id"], "instruction": "改变画面", "mode": "deepseek",
                 "confirm": True, "output_tokens": 800}
@@ -138,7 +148,7 @@ def accept_operator_jobs():
         ordinary = {**operator, "team_live":False}
         teammate = {**operator, "subject":"teammate"}
         config = {"live":True, "text_live":True}
-        project = store.create(operator, {"title":"模拟真实协议验收"})
+        project = seed_legacy(store, store.create(operator, {"title":"模拟真实协议验收"}))
         shot = project["versions"][0]["shots"][0]["id"]
         def fake_provider(account, action, *args, **kwargs):
             return {"status":{"state":"connected", "balance":100}, "quote":{"credits":35},
@@ -213,7 +223,7 @@ def accept_source_draft():
     with TemporaryDirectory() as directory:
         store = Workbench(Path(directory))
         user = {"tenant":"fixture", "subject":"fixture", "verified":False}
-        original = store.create(user, {"title":"拆镜验收", "source":"短"})
+        original = seed_legacy(store, store.create(user, {"title":"拆镜验收", "source":"短"}))
         key = original["id"]
         context = {"base":1, "source_hash":original["source_hash"]}
         try:
@@ -266,7 +276,7 @@ def accept_asset_migration():
     with TemporaryDirectory() as directory:
         workspace = Workbench(Path(directory))
         workspace.root.mkdir()
-        with sqlite3.connect(workspace.root / "workbench.sqlite") as conn:
+        with closing(sqlite3.connect(workspace.root / "workbench.sqlite")) as conn, conn:
             conn.execute("""CREATE TABLE assets(id TEXT PRIMARY KEY, tenant TEXT, owner TEXT, name TEXT, kind TEXT,
                          blob TEXT, visibility TEXT DEFAULT 'private', basic INTEGER DEFAULT 0, created REAL)""")
             for index, basic, visibility in ((1, 1, "shared"), (2, 1, "private"), (3, 0, "shared")):
@@ -281,15 +291,15 @@ def accept_asset_migration():
     print("PASS legacy migration preserves visibility and leaves unverified assets unfiled")
 
 
-def project(session, title):
-    return call(session, "/projects", body={"title": title, "brief": "只换开场字幕"}).json()
+def project(store, session, title):
+    return seed_legacy(store, call(session, "/projects", body={"title": title, "brief": "只换开场字幕"}).json())
 
 
 def accept_api(store, alice, bob, outsider):
     call(requests.Session(), "/bootstrap", 401)
     call(requests.Session(), "/platform-status", 401)
     assert call(requests.Session(), "/auth").json() == {"oauth": False, "selection": True}
-    first, other = project(alice, "验收 · N1 取餐"), project(bob, "验收 · N1 柜台")
+    first, other = project(store, alice, "验收 · N1 取餐"), project(store, bob, "验收 · N1 柜台")
     route = "/projects/" + first["id"]
     call(bob, route, 404)
     call(bob, route + "/save", 404, body={"base": 1, "shots": first["versions"][0]["shots"]})
@@ -416,7 +426,7 @@ def accept_api(store, alice, bob, outsider):
         print("PASS", platform, "quote, confirmation, dedup, timeout, original recovery, range and download")
 
 
-def accept_browser(token, second_token, evidence=None):
+def accept_browser(store, token, second_token, evidence=None):
     from playwright.sync_api import sync_playwright
 
     with sync_playwright() as playwright:
@@ -434,8 +444,12 @@ def accept_browser(token, second_token, evidence=None):
         page.get_by_role("button", name="新建", exact=True).click()
         page.locator("#title").fill("浏览器验收 · N1")
         page.locator("#new-brief").fill("仅更换开头")
-        page.get_by_role("button", name="建立草稿").click()
+        with page.expect_response(lambda response: response.url.endswith(auth.API + "/projects") and response.request.method == "POST") as created:
+            page.get_by_role("button", name="建立草稿").click()
         page.locator("#project-title").get_by_text("浏览器验收 · N1").wait_for()
+        seed_legacy(store, created.value.json())
+        page.get_by_role("button", name="浏览器验收 · N1", exact=True).click()
+        page.locator("#legacy-editor summary").click()
         page.get_by_role("button", name="镜头 2", exact=True).click()
         assert page.locator("#shot-heading").inner_text() == "镜头 2"
         assert page.locator("#shot-edit textarea").count() == 3
@@ -782,11 +796,16 @@ def capture_studio(store, media, evidence):
             page.screenshot(path=evidence / "studio-mobile-empty.png")
             page.set_viewport_size({"width":1440, "height":930})
             page.locator("#tab-story").click()
-            page.get_by_role("heading", name="还没有分镜项目").wait_for()
-            page.get_by_role("button", name="从 N1 模板新建", exact=True).click()
+            page.get_by_role("heading", name="还没有脚本项目").wait_for()
+            page.locator("#story-empty").get_by_role("button", name="新建项目", exact=True).click()
             page.locator("#title").fill("N1 取餐柜台短片")
             page.locator("#new-brief").fill("西语顾客在美国餐厅取餐。保留真实英西播报与等待。")
-            page.get_by_role("button", name="建立草稿").click()
+            with page.expect_response(lambda response: response.url.endswith(auth.API + "/projects") and response.request.method == "POST") as created:
+                page.get_by_role("button", name="建立草稿").click()
+            page.locator("#project-title").get_by_text("N1 取餐柜台短片").wait_for()
+            seed_legacy(store, created.value.json())
+            page.get_by_role("button", name="N1 取餐柜台短片", exact=True).click()
+            page.locator("#legacy-editor summary").click()
             page.locator("#shot-heading").get_by_text("镜头 1", exact=True).wait_for()
             page.locator("#tab-library").click()
             page.locator("#open-upload").click()
@@ -944,7 +963,7 @@ def main():
         accept_source_draft()
         accept_platform_totals()
         accept_api(store, alice, bob, outsider)
-        accept_browser(token, second_token, evidence)
+        accept_browser(store, token, second_token, evidence)
         accept_lan_directory(store)
         if os.getenv("WORKBENCH_PLATFORM_PROOF") == "1":
             accept_platform_accounts(store, evidence)

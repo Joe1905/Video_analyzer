@@ -11,7 +11,7 @@
   let assetFolder = "", uploadTarget = "", uploadFilesSelected = [];
   let view = "library", activeShot = "", stageChoice = "";
   let batches = [], activeBatch;
-  let sourcePreview;
+  let happywanTarget, happywanVideo = "", happywanRefs = [];
   let platformDirectory = [], platformFocus = "libtv";
   const folderBatch = new Map();
   let requests = new AbortController();
@@ -217,10 +217,12 @@
     $("identity").textContent = "";
     for (const id of ["projects", "shots", "shot-edit", "asset-list", "asset-folders", "asset-location", "asset-actions-name",
       "asset-actions-content", "scope", "reference-list", "jobs", "comparison",
-      "project-title", "source-state", "source-description", "split-preview", "brief", "rules", "plan-summary",
-      "plan-prompts", "libtv-authorization-note"]) $(id).replaceChildren();
+      "project-title", "brief", "rules", "plan-summary", "plan-prompts", "happywan-results", "happywan-refs",
+      "happywan-video", "libtv-authorization-note"]) $(id).replaceChildren();
     document.querySelectorAll("dialog[open]").forEach(dialog => dialog.close());
-    sourcePreview = undefined;
+    $("happywan-form").reset();
+    $("happywan-revision-form").reset();
+    happywanTarget = undefined;
     $("source-form").reset();
     $("rewrite-form").reset();
     $("asset-upload").reset();
@@ -237,6 +239,8 @@
     app = project = plan = undefined;
     shots = assets = jobs = [];
     activeShot = stageChoice = "";
+    happywanVideo = "";
+    happywanRefs = [];
     $("editor").hidden = $("render-layout").hidden = true;
     $("story-empty").hidden = $("render-empty").hidden = false;
   }
@@ -299,6 +303,22 @@
     if (project?.id !== detail.id) {
       activeShot = "";
       stageChoice = "";
+      $("legacy-editor").open = false;
+      $("happywan-form").reset();
+      const saved = detail.versions[0].happywan;
+      $("happywan-topic").value = saved?.input.topic ?? detail.brief;
+      $("happywan-source").checked = saved?.input.use_source ?? Boolean(detail.custom_source || detail.versions[0].shots.length);
+      happywanVideo = saved?.input.reference || "";
+      happywanRefs = [...(saved?.references ?? detail.assets)];
+      if (saved) {
+        $("happywan-mode").value = saved.input.mode;
+        $("happywan-duration").value = saved.settings.duration ?? "";
+        $("happywan-lengths").value = (saved.settings.segment_durations || []).join(", ");
+        $("happywan-ratio").value = saved.settings.ratio;
+        $("happywan-camera").value = saved.settings.camera;
+        $("happywan-sound").value = saved.settings.sound_mode;
+        $("happywan-settings").value = saved.settings.confirmed;
+      }
     }
     project = detail;
     shots = project.versions[0].shots.map(shot => ({...shot}));
@@ -311,14 +331,14 @@
     $("brief").textContent = project.brief ? "项目简述：" + project.brief : "项目简述未填写";
     $("rules").replaceChildren(...project.rules.map(rule => node("li", rule)));
     const splitHash = detail.versions[0].source_hash;
-    const split = splitHash && splitHash === detail.source_hash;
-    const changed = splitHash && !split;
-    $("source-state").textContent = split ? "当前分镜从原稿拆出" : changed ? "原稿已更新" : detail.custom_source ? "原稿与当前分镜独立" : "N1 模板分镜";
-    $("source-description").textContent = split ? "可逐镜修改画面、对白和生成提示词。" : changed
-      ? "当前分镜基于较早的原稿。" : detail.custom_source
-      ? "当前分镜可能含 N1 模板内容，可手动编辑。" : "使用 N1 示例内容，可编辑或换成自己的原稿。";
-    $("generation-source-note").hidden = !changed && (!detail.custom_source || split);
-    $("generation-source-note").textContent = "请在确认单核对实际提交的画面、对白和提示词。";
+    const changed = splitHash && splitHash !== detail.source_hash;
+    const prompts = detail.versions[0].happywan;
+    $("legacy-editor").hidden = !shots.length;
+    $("generation-form").hidden = !shots.length && !prompts?.parts.length;
+    $("generation-source-note").hidden = Boolean(shots.length && !changed);
+    $("generation-source-note").textContent = prompts ? "所选分段会按保存的原始提示词制作，可在确认单预览全文。"
+      : shots.length ? "原稿有更新，请核对旧版分镜，或重新构建 HappyWan 提示词。" : "请先到脚本区构建提示词。";
+    drawHappywanResults(prompts, changed);
     drawProjects();
     drawShots();
     drawScope();
@@ -348,7 +368,11 @@
   function drawShotEditor() {
     const index = shots.findIndex(shot => shot.id === activeShot);
     const shot = shots[index];
-    if (!shot) return;
+    if (!shot) {
+      $("shot-edit").replaceChildren();
+      clearStage();
+      return;
+    }
     $("shot-heading").textContent = "镜头 " + (index + 1);
     $("delete-shot").disabled = shots.length <= 1;
     $("shot-edit").replaceChildren(...Object.entries(fields).map(([key, label]) => {
@@ -420,13 +444,40 @@
     $("stage-message").textContent = "预览暂不可用，可返回素材库刷新";
   };
   function drawScope() {
-    $("scope").replaceChildren(...project.versions[0].shots.map((shot, index) =>
-      checkbox("镜头 " + (index + 1) + " · " + shot.timing, shot.id, index === 0)));
+    const revision = project.versions[0];
+    const parts = revision.happywan?.parts;
+    if (parts) {
+      const first = parts.find(part => !part.unavailable)?.id;
+      $("scope").replaceChildren(...parts.map(part => {
+        const choice = checkbox("第 " + part.number + " 段 · " + part.seconds + " 秒", part.id, part.id === first);
+        const input = choice.querySelector("input");
+        input.disabled = Boolean(part.unavailable);
+        input.onchange = drawRefs;
+        return choice;
+      }));
+    } else {
+      $("scope").replaceChildren(...revision.shots.map((shot, index) =>
+        checkbox("镜头 " + (index + 1) + " · " + shot.timing, shot.id, index === 0)));
+    }
   }
   function drawComparison() {
     const current = project.versions[0];
     const original = project.versions.find(version => version.number === Number($("history-select").value));
     $("restore").disabled = original.number === current.number;
+    if (original.happywan || current.happywan) {
+      const columns = node("div", undefined, "columns");
+      for (const version of [original, current]) {
+        const side = node("div");
+        const output = version.happywan?.parts.map(part => part.text).join("\n\n") ||
+          version.shots.map(shot => Object.entries(fields).map(([key, label]) => label + " · " + shot[key]).join("\n")).join("\n\n");
+        side.append(node("strong", "版本 " + version.number + " · " + version.reason), node("pre", output || "空白脚本"));
+        columns.append(side);
+      }
+      const article = node("article");
+      article.append(columns);
+      $("comparison").replaceChildren(article);
+      return;
+    }
     const originalMap = new Map(original.shots.map(shot => [shot.id, shot]));
     const currentMap = new Map(current.shots.map(shot => [shot.id, shot]));
     const keys = [...new Set([...currentMap.keys(), ...originalMap.keys()])];
@@ -450,6 +501,129 @@
     const detail = await api("/projects/" + id + "/" + action, {base:project.head, ...payload});
     if (project?.id === id) showProject(detail);
   }
+  async function copyPrompt(text) {
+    if (navigator.clipboard) {
+      await navigator.clipboard.writeText(text);
+    } else {
+      const input = node("textarea");
+      input.value = text;
+      document.body.append(input);
+      input.select();
+      const copied = document.execCommand("copy");
+      input.remove();
+      if (!copied) throw new Error("复制失败，请选择提示词正文后复制");
+    }
+    message("已复制本段提示词");
+  }
+  function downloadPrompt(text, index) {
+    const url = URL.createObjectURL(new Blob([text], {type:"text/markdown;charset=utf-8"}));
+    const link = node("a");
+    link.href = url;
+    link.download = "HappyWan-第" + index + "段.md";
+    link.click();
+    setTimeout(() => URL.revokeObjectURL(url), 1000);
+  }
+  function drawHappywanResults(output, changed) {
+    const results = $("happywan-results");
+    results.hidden = !output;
+    results.replaceChildren();
+    if (!output) return;
+    if (changed) results.append(node("p", "原稿已有更新。当前提示词保留在版本记录中。", "muted"));
+    output.parts.forEach((part, index) => {
+      const card = node("article", undefined, "inspector happywan-part");
+      const header = node("div", undefined, "section-heading");
+      const actions = node("div", undefined, "actions");
+      header.append(node("h3", "第 " + (index + 1) + " 段 · " + part.seconds + " 秒"), actions);
+      if (!part.unavailable) {
+        actions.append(button("用于生成", () => {
+          $("platform").value = "vidu";
+          platformChanged();
+          $("model").value = "happywan";
+          modelChanged(Math.ceil(part.seconds));
+          $("scope").querySelectorAll("input").forEach(input => { input.checked = input.value === part.id; });
+          $("ratio").value = output.settings.ratio;
+          drawRefs();
+          showView("render", true);
+        }), button("复制本段", () => copyPrompt(part.text)), button("保存本段", () => downloadPrompt(part.text, index + 1)));
+      }
+      if (app.text_live && !part.unavailable) actions.append(button("修订本段", () => {
+        happywanTarget = index + 1;
+        $("happywan-revision-form").reset();
+        $("happywan-revision-title").textContent = "修订第 " + happywanTarget + " 段";
+        openDialog("happywan-revision-dialog");
+      }));
+      card.append(header);
+      if (part.unavailable) card.append(node("p", "本段引用的素材已失效，请重新选择素材构建。", "muted"));
+      if (part.uploads.length) card.append(node("p", part.uploads.map(ref => ref.tag + " " + ref.name).join(" · "), "muted"));
+      card.append(node("pre", part.text));
+      results.append(card);
+    });
+  }
+  function drawHappywanInputs() {
+    const available = assets.filter(asset => asset.use);
+    options($("happywan-video"), [["", "请选择参考视频"], ...available.filter(asset => asset.kind === "video")
+      .map(asset => [asset.id, asset.name])], happywanVideo);
+    happywanRefs = happywanRefs.filter(id => available.some(asset => asset.id === id));
+    $("happywan-refs").replaceChildren(...available.map(asset => {
+      const label = checkbox(asset.name, asset.id, happywanRefs.includes(asset.id));
+      label.querySelector("input").onchange = event => {
+        happywanRefs = event.target.checked ? [...happywanRefs, asset.id] : happywanRefs.filter(id => id !== asset.id);
+        drawHappywanRefOrder();
+      };
+      return label;
+    }));
+    if (!available.length) $("happywan-refs").append(node("span", "可从素材库添加有权引用的素材。", "muted"));
+    drawHappywanRefOrder();
+    drawHappywanAvailability();
+  }
+  function drawHappywanRefOrder() {
+    $("happywan-ref-order").textContent = happywanRefs.map(id => assets.find(asset => asset.id === id)?.name).filter(Boolean).join(" → ");
+  }
+  function drawHappywanAvailability() {
+    const referenceMode = $("happywan-mode").value === "reference";
+    const asset = assets.find(item => item.id === $("happywan-video").value && item.use && item.kind === "video");
+    const newAnalysis = referenceMode && asset && !asset.happywan_analysis;
+    $("happywan-video-label").hidden = !referenceMode;
+    $("happywan-video").required = referenceMode;
+    $("happywan-video-status").hidden = !referenceMode;
+    $("happywan-video-status").textContent = !asset ? "可选择素材库中你有权使用的视频。"
+      : !newAnalysis ? "已找到该视频的分析。" : app.happywan_vision_live ? "首次使用需要分析该视频。" : "该视频缺少已有分析，当前工作区未开放视频理解。";
+    $("happywan-pricing").hidden = !app.text_live;
+    $("happywan-consent").required = app.text_live;
+    $("happywan-vision-label").hidden = !newAnalysis || !app.happywan_vision_live;
+    $("happywan-vision").required = Boolean(newAnalysis && app.happywan_vision_live);
+    $("happywan-availability").textContent = app.text_live ? "" : "当前工作区未启用文本制作。";
+    $("happywan-availability").hidden = app.text_live;
+    $("happywan-submit").disabled = !app.text_live || Boolean(newAnalysis && !app.happywan_vision_live);
+  }
+  $("happywan-mode").onchange = drawHappywanAvailability;
+  $("happywan-video").onchange = () => {
+    happywanVideo = $("happywan-video").value;
+    $("happywan-vision").checked = false;
+    drawHappywanAvailability();
+  };
+  onForm("happywan-form", async () => {
+    if (dirty) throw new Error("请先保存已编辑的旧版分镜");
+    const duration = $("happywan-duration").value;
+    const lengths = $("happywan-lengths").value.trim();
+    await changeProject("happywan", {source_hash:project.source_hash, input_mode:$("happywan-mode").value,
+      topic:$("happywan-topic").value, use_source:$("happywan-source").checked, reference:$("happywan-video").value,
+      ratio:$("happywan-ratio").value, duration:duration ? Number(duration) : null, refs:happywanRefs,
+      segment_durations:lengths ? lengths.split(/[、,，\s]+/).map(Number) : [],
+      camera:$("happywan-camera").value.trim() || "写实手机拍摄", sound_mode:$("happywan-sound").value,
+      confirmed:$("happywan-settings").value, output_tokens:Number($("happywan-budget").value),
+      confirm:$("happywan-consent").checked, confirm_vision:$("happywan-vision").checked});
+    $("happywan-consent").checked = $("happywan-vision").checked = false;
+    await refreshAssets();
+    message("提示词已保存为新版本");
+  });
+  onForm("happywan-revision-form", async () => {
+    await changeProject("happywan", {source_hash:project.source_hash, segment:happywanTarget,
+      instruction:$("happywan-revision-note").value, output_tokens:Number($("happywan-revision-budget").value),
+      confirm:$("happywan-revision-consent").checked});
+    $("happywan-revision-dialog").close();
+    message("所选分段已修订并保存");
+  });
   async function refreshAssets() {
     const workspace = app;
     const next = await api("/assets");
@@ -476,6 +650,7 @@
     drawUploadBatch();
   }
   function drawAssets() {
+    if (project) drawHappywanInputs();
     const visible = assets.filter(asset => (asset.product_id || "") === assetFolder);
     $("asset-count").textContent = visible.length + " 项";
     $("asset-list").replaceChildren(...visible.map(asset => {
@@ -597,11 +772,15 @@
     options($("account"), accounts.map(item => [item.id, item.label + (item.mode === "live"
       ? item.authorization && item.authorization !== "connected" ? " · 待核验制作授权" : " · 团队真实账号" : "")]), preferred?.id);
     options($("model"), contract.models);
-    options($("duration"), contract.durations);
+    modelChanged();
     options($("size"), contract.sizes, "720p");
     $("platform-note").textContent = contract.note;
     accountChanged();
     drawRefs();
+  }
+  function modelChanged(duration = 5) {
+    const contract = app.platforms[$("platform").value];
+    options($("duration"), contract.model_durations?.[$("model").value] || contract.durations, duration);
   }
   function accountChanged() {
     const current = app.accounts.find(account => account.id === $("account").value);
@@ -742,8 +921,15 @@
   function drawRefs() {
     const contract = app?.platforms[$("platform").value];
     if (!contract) return;
-    const keep = new Set(project?.assets || []);
+    const parts = project?.versions[0].happywan?.parts;
+    const first = parts?.find(part => selected("scope").includes(part.id));
+    const ordered = first?.uploads.map(ref => ref.id) || [];
+    const keep = new Set(parts ? ordered : project?.assets || []);
     const available = assets.filter(item => item.use && contract.refs.includes(item.kind));
+    if (ordered.length) available.sort((left, right) => {
+      const position = asset => ordered.includes(asset.id) ? ordered.indexOf(asset.id) : ordered.length;
+      return position(left) - position(right);
+    });
     $("reference-list").replaceChildren(...available.map(asset => checkbox(asset.name, asset.id, keep.has(asset.id))));
     if (!available.length) $("reference-list").append(node("span", contract.limit
       ? "暂无该平台可引用的素材" : "这个平台的首版入口使用纯文本", "muted"));
@@ -809,6 +995,7 @@
   };
   document.querySelectorAll("[data-close]").forEach(control => { control.onclick = () => control.closest("dialog").close(); });
   $("platform").onchange = platformChanged;
+  $("model").onchange = () => modelChanged();
   $("account").onchange = accountChanged;
   $("reload-assets").onclick = () => run(refreshAssets, $("reload-assets"));
   const openCreate = () => { if (canLeave()) openDialog("create-dialog"); };
@@ -837,7 +1024,7 @@
     openDialog("rewrite-dialog");
   }, $("rewrite-shot"));
   function openSource() {
-    if (dirty) throw new Error("请先保存已编辑的分镜");
+    if (dirty) throw new Error("请先保存已编辑的旧版分镜");
     $("source-text").value = project.source;
     openDialog("source-dialog");
   }
@@ -845,34 +1032,8 @@
   onForm("source-form", async () => {
     await changeProject("source", {source:$("source-text").value, source_hash:project.source_hash});
     $("source-dialog").close();
-    message("已保存原稿，可从原稿拆分镜");
-  });
-  $("split-source").onclick = () => run(async () => {
-    if (dirty) throw new Error("请先保存已编辑的分镜");
-    const id = project.id;
-    try {
-      const result = await api("/projects/" + id + "/source-preview", {base:project.head, source_hash:project.source_hash});
-      if (id !== project?.id) return;
-      sourcePreview = {...result, project:id};
-      $("split-description").textContent = "拆出 " + result.shots.length + " 个镜头。请核对原文和对白，应用后可在版本记录恢复现有分镜。";
-      $("split-preview").replaceChildren(...result.shots.map(shot => {
-        const row = node("article");
-        row.append(node("strong", shot.timing), node("pre", shot.visual));
-        if (shot.dialogue) row.append(node("p", "对白或字幕 · " + shot.dialogue));
-        return row;
-      }));
-      openDialog("split-dialog");
-    } catch (error) {
-      if (id === project?.id && error.message.startsWith("原稿内容太短")) openSource();
-      throw error;
-    }
-  }, $("split-source"));
-  onForm("split-form", async () => {
-    if (!sourcePreview || sourcePreview.project !== project?.id) return;
-    await changeProject("source-apply", {base:sourcePreview.base, source_hash:sourcePreview.source_hash, confirm:true});
-    $("split-dialog").close();
-    sourcePreview = undefined;
-    message("已应用原稿分镜，可逐镜编辑和核对");
+    $("happywan-source").checked = Boolean(project.custom_source || shots.length);
+    message("原稿已保存");
   });
   $("delete-shot").onclick = () => {
     if (shots.length <= 1) return;
@@ -1094,7 +1255,8 @@
     node("p", "参考素材：" + (spec.refs.map(ref => ref.name).join("、") || "无")),
     node("p", plan.balance == null ? "" : "该账号可查询余额 " + plan.balance + " 积分", "muted"),
     node("p", plan.reason || "", "muted"));
-    $("plan-prompts").textContent = spec.shots.map(shot => [shot.timing, shot.prompt, shot.visual, shot.dialogue].join("\n")).join("\n\n");
+    $("plan-prompts").textContent = spec.shots.map(shot => shot.raw ? shot.prompt
+      : [shot.timing, shot.prompt, shot.visual, shot.dialogue].join("\n")).join("\n\n");
     $("budget").value = plan.price === null ? "" : String(plan.price);
     $("consent").checked = false;
     $("plan-official").hidden = !plan.official_url;
