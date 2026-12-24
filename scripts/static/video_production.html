@@ -29,9 +29,8 @@
         <input id="project-search" type="search" aria-label="搜索项目名称" placeholder="搜索项目名称">
         <div id="projects" class="project-list"></div>
         <div class="project-commands">
-          <button id="edit-project" class="compact-button" hidden>编辑项目</button>
-          <button id="delete-project" class="compact-button" hidden>删除项目</button>
-          <button id="project-trash" class="compact-button">已删除</button>
+          <button id="edit-project" type="button" class="icon-button" title="编辑项目" aria-label="编辑项目" aria-haspopup="dialog" disabled hidden><span data-icon="pencil"></span></button>
+          <button id="delete-project" type="button" class="icon-button" title="删除项目" aria-label="删除项目" aria-haspopup="dialog" disabled hidden><span data-icon="trash"></span></button>
         </div>
       </div>
       <div id="platform-at-a-glance" class="platform-at-a-glance" aria-label="平台接入概要"></div>
@@ -232,13 +231,9 @@
   <form id="delete-project-form">
     <div class="section-heading"><h2>删除项目</h2><button type="button" data-close>取消</button></div>
     <p id="delete-project-name"></p>
-    <p>项目将从列表移到「已删除」，可恢复。原稿、版本、结果与素材关联随项目保留，共享素材仍可使用。有在途任务时需先回查。</p>
-    <button type="submit" class="primary">确认移到已删除</button>
+    <p>原稿、版本和任务记录将一并删除，无法在工作台恢复。素材库中的共享素材会保留。有在途或待核对的任务时，请先回查。</p>
+    <button type="submit" class="primary">确认删除</button>
   </form>
-</dialog>
-<dialog id="project-trash-dialog">
-  <div class="section-heading"><h2>已删除项目</h2><button type="button" data-close>关闭</button></div>
-  <div id="project-trash-list" class="project-list"></div>
 </dialog>
 <dialog id="libtv-authorization-dialog">
   <div class="section-heading"><h2>LibTV CLI 登录授权</h2><button type="button" data-close>关闭</button></div>

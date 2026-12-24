@@ -359,33 +359,47 @@ def accept_ai_and_projects(origin, store, alice, bob, video, calls):
     assert edited["title"] == edit["title"] and edited["brief"] == edit["brief"]
     assert edited["source"] == attached["source"] and edited["versions"] == attached["versions"]
     call(path + "/edit", edit, 409)
-    job = uid()
+    job, plan = uid(), uid()
+    legacy = call("/projects", {"title":"旧归档占位"})
+    other = call("/projects", {"title":"他人项目占位"}, owner=bob)
+    shared = fixture_asset(store, "alice", "共享占位.png", "image", "shared")
+    call(path + "/assets", {"asset":shared, "add":True})
+    call("/projects/" + other["id"] + "/assets", {"asset":shared, "add":True}, owner=bob)
     with store.db() as conn:
+        conn.execute("INSERT INTO project_trash VALUES (?, 1)", (legacy["id"],))
         conn.execute("INSERT INTO jobs VALUES (?, 'feishu-lan','alice', ?, '{}', ?, ?, 1)",
                      (job, project["id"], uid(), pack([{"state":"running"}])))
-    archive = {"updated":edited["updated"], "confirm":True}
-    call(path + "/archive", archive, 409)
+        conn.execute("INSERT INTO plans VALUES (?, 'feishu-lan','alice', ?, 1)", (plan, pack({"project":project["id"]})))
+    deletion = {"updated":edited["updated"], "confirm_permanent":True}
+    call(path + "/delete", deletion, 409)
     with store.db() as conn:
         conn.execute("UPDATE jobs SET items=? WHERE id=?", (pack([{"state":"failed"}]), job))
-    call(path + "/archive", archive | {"confirm":False}, 400)
-    call(path + "/archive", archive, 404, owner=bob)
-    call(path + "/archive", archive)
+    call(path + "/delete", {"updated":edited["updated"], "confirm":True}, 400)
+    call(path + "/archive", {"updated":edited["updated"], "confirm":True}, 404)
+    call(path + "/delete", deletion, 404, owner=bob)
+    assert call(path + "/delete", deletion)["deleted"] == project["id"]
     call(path, status=404)
     call("/jobs/" + job, status=404)
-    assert project["id"] in [item["id"] for item in call("/projects?deleted=1")]
-    assert project["id"] not in [item["id"] for item in call("/projects")]
-    assert not call("/projects?deleted=1", owner=bob)
-    call(path + "/unarchive", {"confirm":True}, 404, owner=bob)
-    restored = call(path + "/unarchive", {"confirm":True})
-    assert restored["assets"] == [video] and restored["versions"] == edited["versions"]
+    call("/projects?deleted=1", status=404)
+    call("/projects/" + legacy["id"] + "/unarchive", {"confirm":True}, 404)
+    assert {project["id"], legacy["id"]}.isdisjoint(item["id"] for item in call("/projects"))
+    assert call("/projects/" + other["id"], owner=bob)["assets"] == [shared]
     call("/assets/" + video)
+    call("/assets/" + shared, owner=bob)
+    with store.db() as conn:
+        for table in ("revisions", "project_assets", "rewrite_attempts", "happywan_failed",
+                      "happywan_runs", "happywan_repairs", "jobs"):
+            assert not conn.execute(f"SELECT 1 FROM {table} WHERE project=?", (project["id"],)).fetchone()
+        assert not conn.execute("SELECT 1 FROM plans WHERE id=?", (plan,)).fetchone()
+        assert conn.execute("SELECT 1 FROM project_trash WHERE project=?", (legacy["id"],)).fetchone()
+        assert conn.execute("SELECT 1 FROM revisions WHERE project=?", (legacy["id"],)).fetchone()
     _, fallback_path, fallback_args = draft("无法定位占位")
     fallback = call(fallback_path + "/happywan", fallback_args | {"ai_repair":consent}, 422)["happywan_review"]
     assert fallback["manual_rows"][0]["line"] == 1 and fallback["ai"]["used"] == 0 and not fallback.get("ai_eligible")
     preview = call(fallback_path + "/happywan", fallback_args | {"recover_only":True, "review_token":fallback["token"],
                    "voice_fixes":[{"segment":1,"line":1,"text":"A"}]})["happywan_review"]
     assert preview["preview"] and call(fallback_path)["head"] == 1
-    print("PASS project CRUD, trash, active-job guard, and owner-only two-call AI correction with preview and deduplication")
+    print("PASS project CRUD, permanent deletion, legacy archive retention, active-job guard, and bounded AI correction")
 
 
 def accept_browser(origin, video, evidence):
@@ -474,27 +488,6 @@ def accept_browser(origin, video, evidence):
         expect(page.locator("#revision-label")).to_have_text("版本 5")
         page.set_viewport_size({"width": 390, "height": 844})
         page.locator("#project-toggle").click()
-        page.locator("#project-search").fill("不存在")
-        expect(page.locator("#projects")).to_have_text("没有匹配的项目")
-        page.locator("#project-search").fill("浏览器验收")
-        expect(page.locator("#projects button")).to_have_count(1)
-        page.locator("#edit-project").click()
-        page.locator("#edit-project-title").fill("手机项目改名")
-        page.locator("#edit-project-brief").fill("保留脚本与素材")
-        page.locator("#edit-project-form").get_by_role("button", name="保存资料").click()
-        expect(page.locator("#project-title")).to_have_text("手机项目改名")
-        page.locator("#project-search").fill("手机项目改名")
-        page.locator("#delete-project").click()
-        expect(page.locator("#delete-project-name")).to_contain_text("手机项目改名")
-        if evidence:
-            page.locator("#delete-project-dialog").screenshot(path=evidence / "06-mobile-project-delete.png")
-        page.locator("#delete-project-form").get_by_role("button", name="确认移到已删除").click()
-        expect(page.locator("#projects button")).to_have_count(0)
-        page.locator("#project-trash").click()
-        page.locator("#project-trash-list").locator("div").filter(has_text="手机项目改名").get_by_role("button", name="恢复").click()
-        expect(page.locator("#projects button")).to_have_text("手机项目改名")
-        page.locator("#project-trash-dialog [data-close]").click()
-        page.locator("#projects button").get_by_text("手机项目改名").click()
         expect(page.locator("#revision-label")).to_have_text("版本 5")
         assert page.evaluate("document.documentElement.scrollWidth <= innerWidth")
         if evidence:
@@ -502,6 +495,76 @@ def accept_browser(origin, video, evidence):
         assert not errors, errors
         browser.close()
     print("PASS browser workbench directory, topic and reference submissions, clipboard, Markdown and mobile layout")
+
+
+def accept_project_icons(origin, evidence):
+    from playwright.sync_api import expect, sync_playwright
+
+    with sync_playwright() as playwright:
+        browser = playwright.chromium.launch(headless=True, args=["--no-sandbox"])
+        for mobile in (False, True):
+            device = "mobile" if mobile else "desktop"
+            context = browser.new_context(viewport={"width":390 if mobile else 1280, "height":844},
+                                          is_mobile=mobile, has_touch=mobile)
+            context.route("**/*", lambda route: route.continue_() if route.request.url.startswith(origin + "/") else route.abort())
+            page = context.new_page()
+            press = lambda locator: locator.tap() if mobile else locator.click()
+            page.goto(origin + auth.PAGE)
+            press(page.get_by_role("button", name="测试工作区", exact=True))
+            press(page.locator("#new-project"))
+            title = "手机图标验收" if mobile else "桌面图标验收"
+            page.locator("#title").fill(title)
+            press(page.get_by_role("button", name="建立草稿"))
+            expect(page.locator("#project-title")).to_have_text(title)
+            if mobile:
+                press(page.locator("#project-toggle"))
+            page.locator("#project-search").fill(title)
+            commands = page.locator(".project-commands")
+            expect(commands.locator("button")).to_have_count(2)
+            edit = commands.get_by_role("button", name="编辑项目", exact=True)
+            delete = commands.get_by_role("button", name="删除项目", exact=True)
+            for button, label in ((edit, "编辑项目"), (delete, "删除项目")):
+                expect(button).to_be_enabled()
+                expect(button).to_have_attribute("title", label)
+                expect(button).to_have_text("")
+                expect(button.locator("svg[aria-hidden=true]")).to_have_count(1)
+            one, two = edit.bounding_box(), delete.bounding_box()
+            assert one["y"] == two["y"] and min(one["width"], two["width"], one["height"], two["height"]) >= 44
+            if evidence:
+                page.locator("#project-panel").screenshot(path=evidence / f"{device}-project-icons.png")
+            press(edit)
+            expect(page.locator("#edit-project-dialog")).to_be_visible()
+            page.locator("#edit-project-title").fill(title + "改名")
+            press(page.get_by_role("button", name="保存资料", exact=True))
+            expect(page.locator("#project-title")).to_have_text(title + "改名")
+            if not mobile:
+                edit.focus()
+                page.keyboard.press("Tab")
+                expect(delete).to_be_focused()
+                page.keyboard.press("Enter")
+            else:
+                press(delete)
+            dialog = page.locator("#delete-project-dialog")
+            expect(dialog).to_contain_text("无法在工作台恢复")
+            expect(dialog).to_contain_text(title + "改名")
+            if evidence:
+                dialog.screenshot(path=evidence / f"{device}-project-delete.png")
+            press(dialog.get_by_role("button", name="取消", exact=True))
+            expect(page.locator("#projects button")).to_have_text(title + "改名")
+            press(delete)
+            with page.expect_response(lambda response: response.url.endswith("/delete") and response.ok):
+                press(dialog.get_by_role("button", name="确认删除", exact=True))
+            expect(page.locator("#projects button")).to_have_count(0)
+            page.reload()
+            expect(page.locator("#new-project")).to_be_visible()
+            if mobile:
+                press(page.locator("#project-toggle"))
+            page.locator("#project-search").fill(title)
+            expect(page.locator("#projects button")).to_have_count(0)
+            assert page.locator("#project-trash, #project-trash-dialog").count() == 0
+            context.close()
+        browser.close()
+    print("PASS desktop keyboard and mobile tap: edit, cancel deletion, confirm deletion and reload")
 
 
 def main():
@@ -587,6 +650,7 @@ def main():
                     accept_api(origin, store, alice, bob, video, blocked, calls)
                     accept_ai_and_projects(origin, store, alice, bob, video, calls)
                     accept_browser(origin, video, evidence)
+                    accept_project_icons(origin, evidence)
                 finally:
                     server.shutdown()
                     runner.join()

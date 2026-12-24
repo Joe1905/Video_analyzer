@@ -266,13 +266,12 @@ class Workbench:
             raise WorkbenchError("找不到该项目", 404)
         return row
 
-    def projects(self, user, *, deleted=False):
+    def projects(self, user):
         with self.db() as conn:
             return [dict(row) for row in conn.execute("""
-                SELECT p.id, p.title, p.head, p.updated, t.deleted FROM projects AS p
-                LEFT JOIN project_trash AS t ON t.project=p.id WHERE p.tenant=? AND p.owner=?
-                AND (t.deleted IS NOT NULL)=? ORDER BY COALESCE(t.deleted,p.updated) DESC
-                """, (*self.principal(user), deleted))]
+                SELECT p.id, p.title, p.head, p.updated FROM projects AS p WHERE p.tenant=? AND p.owner=?
+                AND NOT EXISTS (SELECT 1 FROM project_trash WHERE project=p.id) ORDER BY p.updated DESC
+                """, self.principal(user))]
 
     def project_details(self, user, key):
         config = self.config()
@@ -356,31 +355,31 @@ class Workbench:
         return self.project_details(user, key)
 
     def manage_project(self, user, key, action, body):
-        if action in {"archive", "unarchive"} and body.get("confirm") is not True:
-            raise WorkbenchError("请确认项目和本次操作")
+        if action == "delete" and body.get("confirm_permanent") is not True:
+            raise WorkbenchError("请确认永久删除项目")
         with self.script_lock, self.db() as conn:
             conn.execute("BEGIN IMMEDIATE")
-            if action == "unarchive":
-                changed = conn.execute("""DELETE FROM project_trash WHERE project=? AND EXISTS
-                    (SELECT 1 FROM projects WHERE id=? AND tenant=? AND owner=?)""", (key, key, *self.principal(user))).rowcount
-                if not changed:
-                    raise WorkbenchError("找不到可恢复的项目", 404)
-            else:
-                project = self.project(conn, user, key)
-                if body.get("updated") != project["updated"]:
-                    raise WorkbenchError("项目已在其他页面更新，请刷新后再操作", 409)
-                if key in self.script_projects:
-                    raise WorkbenchError("脚本正在处理，请等结果返回后再操作", 409)
-                if action == "archive":
-                    active = {"queued", "confirmed", "submitting", "running", "checking", "query_error", "unknown"}
-                    jobs = conn.execute("SELECT items FROM jobs WHERE project=?", (key,))
-                    if any(item["state"] in active for job in jobs for item in json.loads(job["items"])):
-                        raise WorkbenchError("此项目有在途或未核对的任务，请先回查到终态再删除", 409)
-                    conn.execute("INSERT INTO project_trash VALUES (?, ?)", (key, time.time()))
-                    return {"archived":key}
-                title = clean(body.get("title"), 100, "项目名称")
-                brief = clean(body.get("brief"), 2000, "项目简述", False)
-                conn.execute("UPDATE projects SET title=?, brief=?, updated=? WHERE id=?", (title, brief, time.time(), key))
+            project = self.project(conn, user, key)
+            if body.get("updated") != project["updated"]:
+                raise WorkbenchError("项目已在其他页面更新，请刷新后再操作", 409)
+            if key in self.script_projects:
+                raise WorkbenchError("脚本正在处理，请等结果返回后再操作", 409)
+            if action == "delete":
+                active = {"queued", "confirmed", "submitting", "running", "checking", "query_error", "unknown"}
+                jobs = conn.execute("SELECT items FROM jobs WHERE project=?", (key,))
+                if any(item["state"] in active for job in jobs for item in json.loads(job["items"])):
+                    raise WorkbenchError("此项目有在途或未核对的任务，请先回查到终态再删除", 409)
+                for table in ("revisions", "project_assets", "rewrite_attempts", "happywan_failed",
+                              "happywan_runs", "happywan_repairs", "jobs"):
+                    conn.execute(f"DELETE FROM {table} WHERE project=?", (key,))
+                conn.execute("""DELETE FROM plans WHERE tenant=? AND owner=?
+                    AND CASE WHEN json_valid(spec) THEN json_extract(spec, '$.project') END=?""",
+                             (*self.principal(user), key))
+                conn.execute("DELETE FROM projects WHERE id=? AND tenant=? AND owner=?", (key, *self.principal(user)))
+                return {"deleted":key}
+            title = clean(body.get("title"), 100, "项目名称")
+            brief = clean(body.get("brief"), 2000, "项目简述", False)
+            conn.execute("UPDATE projects SET title=?, brief=?, updated=? WHERE id=?", (title, brief, time.time(), key))
         return self.project_details(user, key)
 
     @contextmanager
@@ -1704,7 +1703,7 @@ def handle(handler, parsed, workbench, serve_file, render, directory):
             if not user["verified"] and handler.headers.get("X-Workbench-Context") != user["context"]:
                 raise WorkbenchError("工作区已切换，请重新载入页面", 409)
         asset = re.fullmatch(r"/assets/([a-f0-9]{32})(?:/(thumbnail|preview|original|download|replace|visibility|product|delete))?", path)
-        project = re.fullmatch(r"/projects/([a-f0-9]{32})(?:/(save|rewrite|restore|jobs|assets|source|source-preview|source-apply|happywan|happywan-failures|vidu-studio|edit|archive|unarchive))?", path)
+        project = re.fullmatch(r"/projects/([a-f0-9]{32})(?:/(save|rewrite|restore|jobs|assets|source|source-preview|source-apply|happywan|happywan-failures|vidu-studio|edit|delete))?", path)
         job = re.fullmatch(r"/jobs/([a-f0-9]{32})(?:/(advance|media/([a-f0-9]{32})))?", path)
         observation = re.fullmatch(r"/platform-status/((?:libtv-cli|jimeng|vidu)-[0-9]+)/refresh", path)
         if method in {"GET", "HEAD"}:
@@ -1726,7 +1725,9 @@ def handle(handler, parsed, workbench, serve_file, render, directory):
             if path == "/bootstrap":
                 result = workbench.bootstrap(user, config)
             elif path == "/projects":
-                result = workbench.projects(user, deleted=params.get("deleted") == "1")
+                if "deleted" in params:
+                    raise WorkbenchError("找不到该内容", 404)
+                result = workbench.projects(user)
             elif path == "/platform-status":
                 if lan:
                     workbench.platform_status.refresh_libtv(config)
@@ -1775,7 +1776,7 @@ def handle(handler, parsed, workbench, serve_file, render, directory):
                                   "detail":"首次本人登录请从自己电脑的已授权 SSH 转发入口打开隔离浏览器。请在 LibTV 官网填写手机号或团队邮箱。另一台电脑需要在那台电脑建立转发，团队使用平时仍在当前内网入口。"}
                 elif project and project[2] in {"save", "rewrite", "restore"}:
                     result = workbench.revise(user, project[1], body, project[2])
-                elif project and project[2] in {"edit", "archive", "unarchive"}:
+                elif project and project[2] in {"edit", "delete"}:
                     result = workbench.manage_project(user, project[1], project[2], body)
                 elif project and project[2] in {"source", "source-preview", "source-apply"}:
                     result = workbench.source(user, project[1], body, project[2])

@@ -75,9 +75,9 @@ main { max-width: 1760px; margin: 0 auto; }
 .project-list > p { padding: 8px 5px; }
 .project-panel { display: grid; gap: 6px; }
 .project-panel input { width: 100%; min-width: 0; }
-.project-commands { display: flex; gap: 5px; flex-wrap: wrap; }
-#project-trash-list > div { display: flex; justify-content: space-between; align-items: center; gap: 8px; }
-#project-trash-list span { overflow-wrap: anywhere; }
+.project-commands { display: flex; gap: 6px; flex-wrap: nowrap; }
+.project-commands .icon-button { width: 44px; min-width: 44px; min-height: 44px; }
+.project-commands .icon { width: 18px; height: 18px; }
 #happywan-ai-changes p { overflow-wrap: anywhere; }
 .project-button { justify-content: start; text-align: left; width: 100%; background: transparent; border-color: transparent; }
 .project-button span { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }

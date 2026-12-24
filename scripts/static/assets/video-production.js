@@ -35,6 +35,8 @@
     history:"M4 12a8 8 0 1 1 2.5 5.8M4 6v6h6m2-5v5l3 2",
     dots:"M4 12h1m6.5 0h1m6.5 0h1",
     link:"M10 13a3.5 3.5 0 0 0 5 0l3-3a3.5 3.5 0 0 0-5-5l-1.5 1.5m2.5 4.5a3.5 3.5 0 0 0-5 0l-3 3a3.5 3.5 0 0 0 5 5l1.5-1.5",
+    pencil:"m14 5 5 5M4 20l1.2-5.2L16.5 3.5a1.4 1.4 0 0 1 2 0l2 2a1.4 1.4 0 0 1 0 2L9.2 18.8z",
+    trash:"M4 7h16M9 7V4h6v3M6 7l1 13h10l1-13M10 10v6m4-6v6",
   };
 
   function node(tag, text, className) {
@@ -217,7 +219,6 @@
     requests.abort();
     $("workspace").hidden = true;
     $("project-search").value = "";
-    $("project-trash-list").replaceChildren();
     $("edit-project-form").reset();
     manageTarget = undefined;
     $("identity").textContent = "";
@@ -296,7 +297,9 @@
     }));
     if (!app.projects.length) $("projects").append(node("p", "暂无项目", "muted"));
     else if (!matches.length) $("projects").append(node("p", "没有匹配的项目", "muted"));
-    $("edit-project").hidden = $("delete-project").hidden = !project;
+    for (const id of ["edit-project", "delete-project"]) {
+      $(id).hidden = $(id).disabled = !project;
+    }
   }
   $("project-search").oninput = drawProjects;
   function setProjectList(open) {
@@ -364,7 +367,7 @@
   onForm("delete-project-form", async () => {
     const target = manageTarget;
     if (!target || target.workspace !== app || target.id !== project?.id) return;
-    await api("/projects/" + target.id + "/archive", {updated:target.updated, confirm:true});
+    await api("/projects/" + target.id + "/delete", {updated:target.updated, confirm_permanent:true});
     if (target.workspace !== app) return;
     $("delete-project-dialog").close();
     const activeDeleted = project?.id === target.id;
@@ -373,30 +376,11 @@
     await refreshProjects(target.workspace);
     if (app !== target.workspace) return;
     if (activeDeleted && !project && target.workspace.projects.length) await loadProject(target.workspace.projects[0].id);
-    message("已移到「已删除」");
+    if (app === target.workspace) {
+      ($("projects").querySelector('[aria-current="true"]') || $("new-project")).focus();
+      message("项目已删除");
+    }
   });
-  async function drawProjectTrash(workspace) {
-    const deleted = await api("/projects?deleted=1");
-    if (app !== workspace) return;
-    $("project-trash-list").replaceChildren(...deleted.map(item => {
-      const row = node("div");
-      row.append(node("span", item.title), button("恢复", async () => {
-        await api("/projects/" + item.id + "/unarchive", {confirm:true});
-        if (app !== workspace) return;
-        await refreshProjects(workspace);
-        if (app === workspace && !project) await loadProject(item.id);
-        await drawProjectTrash(workspace);
-        message("项目已恢复");
-      }));
-      return row;
-    }));
-    if (!deleted.length) $("project-trash-list").append(node("p", "暂无已删除项目", "muted"));
-  }
-  $("project-trash").onclick = () => run(async () => {
-    const workspace = app;
-    await drawProjectTrash(workspace);
-    if (app === workspace) openDialog("project-trash-dialog");
-  }, $("project-trash"));
   function showProject(detail) {
     if (project?.id !== detail.id || project?.head !== detail.head || project?.source_hash !== detail.source_hash) invalidateStudio();
     if (project?.id !== detail.id) {
