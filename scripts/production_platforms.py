@@ -412,11 +412,15 @@ def libtv_result(result, action):
 def call(root, pool, account, action, spec=None, refs=(), remote=(), job="", refresh=False, owner=None, team=None):
     platform = account["platform"]
     if platform == "libtv" and account.get("transport") == "cli":
+        personal = bool(account.get("personal_owner"))
+        if personal and spec is not None:
+            fields = ("model", "ratio", "size", "duration", "count", "prompt", "unit_price", "unknown_charge")
+            spec = {field: spec[field] for field in fields if field in spec}
         return query_host(root.parent / SOCKET_FILE, {"workbench":True, "platform":platform,
                           "profile":account["profile"], "action":action, "spec":spec, "refs":refs,
                           "remote":remote, "job":job, "canvas":account.get("project_id"),
                           "watermark":account.get("watermark"), "team_id":account.get("team_id"),
-                          "owner":owner or account.get("personal_owner"), "personal":bool(account.get("personal_owner")), "team":team})
+                          "owner":owner or account.get("personal_owner"), "personal":personal, "team":team})
     if platform == "libtv":
         if account["profile"] != "generation":
             return libtv_slot(pool, int(account["profile"]), refresh) if action == "status" else {"credits": None}
