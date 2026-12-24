@@ -1,0 +1,330 @@
+"""Provider contracts for the video workbench and its private host runner."""
+
+import asyncio
+import json
+import math
+import re
+import subprocess
+from urllib.parse import urlsplit
+
+from jimeng_preflight import CLI_RELEASE, PROFILE_HOMES, SOCKET_FILE, STATE_ROOT
+from jimeng_preflight import cli_environment, query_host
+
+
+class PlatformError(Exception):
+    pass
+
+
+CONTRACTS = {
+    "libtv": {"label": "LibTV", "models": ["Seedance 2.5"], "durations": [5, 10], "sizes": ["720p"],
+              "refs": [], "limit": 0, "note": "首版使用纯文本任务。既有账号池只授权账号读取。"},
+    "jimeng": {"label": "即梦", "models": ["Seedance_2.5"], "durations": [5, 10, 15], "sizes": ["720p", "1080p"],
+               "refs": ["image", "video"], "limit": 3, "note": "短剧 CLI。首次生成后用原 thread_id 和 run_id 续查。"},
+    "vidu": {"label": "Vidu", "models": ["viduq2-drama-std", "viduq3.1-drama-std"],
+             "durations": [5, 10, 15], "sizes": ["480p", "720p", "1080p"], "refs": ["image"], "limit": 3,
+             "note": "宿主机 CLI。Vidu 使用正常积分档，预览输出采用 H.264。"},
+}
+RATIOS = ["9:16", "16:9", "1:1"]
+KEY = re.compile(r"[a-f0-9]{32}\Z")
+REMOTE = re.compile(r"[A-Za-z0-9][A-Za-z0-9_.:-]{0,159}\Z")
+MAX_BYTES = 128 * 1024 * 1024
+
+
+def valid_id(value):
+    return isinstance(value, str) and KEY.fullmatch(value) is not None
+
+
+def remote_id(value):
+    if type(value) is int:
+        value = str(value)
+    return value if isinstance(value, str) and REMOTE.fullmatch(value) else ""
+
+
+def parameters(platform, spec):
+    contract = CONTRACTS.get(platform)
+    if not contract or not isinstance(spec, dict):
+        raise PlatformError("平台无效")
+    if (spec.get("model") not in contract["models"] or spec.get("ratio") not in RATIOS
+            or spec.get("size") not in contract["sizes"] or type(spec.get("duration")) is not int
+            or spec["duration"] not in contract["durations"] or type(spec.get("count")) is not int
+            or not 1 <= spec["count"] <= 3):
+        raise PlatformError("模型、分辨率、时长、比例或数量超出首版支持范围")
+    return {key: spec[key] for key in ("model", "ratio", "size", "duration", "count")}
+
+
+def cli_args(platform, action, spec, refs=(), remote=(), output=None):
+    if platform == "jimeng":
+        if action == "status":
+            return ["status", "--json"]
+        if action == "poll":
+            return ["query-result", "--thread-id", remote[0], "--run-id", remote[1], "--no-canvas",
+                    "--team-id", "0", "--out", str(output), "--json", "--full"]
+        if action == "quote":
+            return ["credit", "estimate", "--model-id", spec["model"], "--type", "video", "--team-id", "0",
+                    "--param", f"ratio={spec['ratio']}", "--param", f"duration={spec['duration']}",
+                    "--param", f"resolution={spec['size']}", "--json", "--full"]
+        args = ["generate-video", "--no-canvas", "--team-id", "0", "--model", spec["model"],
+                "--ratio", spec["ratio"], "--duration", str(spec["duration"]), "--resolution", spec["size"],
+                "--count", "1", "--wait", "0", "--prompt=" + spec["prompt"], "--json", "--full"]
+    else:
+        if action == "status":
+            return ["quota", "credit", "--format", "json"]
+        if action == "poll":
+            return ["task", "get", remote[0], "--details", "--output", str(output), "--format", "json"]
+        args = ["task", "cost" if action == "quote" else "submit", "--type",
+                "character2video" if refs else "text2video",
+                "--model-version", spec["model"], "--aspect-ratio", spec["ratio"],
+                "--duration", str(spec["duration"]), "--resolution", spec["size"],
+                "--sample-count", "1", "--schedule-mode", "normal", "--codec", "h264", "--format", "json"]
+        if action == "submit":
+            args.append("--prompt=" + spec["prompt"])
+    if action == "submit":
+        for kind, path in refs:
+            args.extend(("--" + kind, str(path)))
+    return args
+
+
+def quote_value(value):
+    try:
+        if type(value) in (int, float) and math.isfinite(value) and value >= 0:
+            return value
+    except OverflowError:
+        pass
+    return None
+
+
+def unpack(platform, action, payload):
+    data = payload.get("data") if isinstance(payload.get("data"), dict) else payload
+    if action == "status":
+        if platform == "jimeng":
+            status = "connected" if payload.get("logged_in") is True else str(payload.get("status", "unknown"))
+            return {"state": status if status in {"connected", "expired", "not_logged_in"} else "unknown"}
+        return {"state": "connected" if payload.get("ok") is True else "unknown"}
+    if action == "quote":
+        for key in ("estimatedCredits", "total", "cost_credits", "credit_cost", "cost", "required_credits"):
+            value = quote_value(data.get(key))
+            if value is not None and not data.get("unknownCount") and data.get("priceStatus") != "unknown":
+                return {"credits": value}
+        return {"credits": None}
+    if action == "submit":
+        # Preserve task identifiers only. Raw CLI output can contain private links and identity data.
+        if platform == "jimeng":
+            items = data.get("items") or data.get("tasks") or data.get("results")
+            if isinstance(items, list) and len(items) == 1 and isinstance(items[0], dict):
+                data = items[0]
+            ids = [remote_id(data.get("thread_id") or data.get("threadId")),
+                   remote_id(data.get("run_id") or data.get("runId"))]
+        else:
+            ids = [remote_id(data.get("task_id") or data.get("taskId") or data.get("id"))]
+        return {"remote": ids} if all(ids) else {"state": "unknown"}
+    state = str(data.get("state") or data.get("status") or "").lower()
+    if state in {"failed", "failure", "rejected", "canceled", "cancelled", "error"}:
+        return {"state": "failed", "message": "平台将原任务标记为失败或取消"}
+    return {"state": "running"}
+
+
+def host_request(message, home, data_dir):
+    """JSON RPC over the existing mode-0600 socket. Never accepts arbitrary CLI arguments."""
+    try:
+        platform, action, profile = (message[key] for key in ("platform", "action", "profile"))
+        if action not in {"status", "quote", "submit", "poll"}:
+            raise PlatformError("invalid_action")
+        if platform == "jimeng" and profile in PROFILE_HOMES:
+            executable = home / CLI_RELEASE
+            account_home = home / STATE_ROOT / PROFILE_HOMES[profile]
+        elif platform == "vidu" and profile == "1":
+            executable = home / ".local/bin/vidu-cli"
+            account_home = home
+        else:
+            raise PlatformError("invalid_account")
+        # A separate host switch protects commands with external side effects.
+        if action == "submit" and not (home / ".local/state/production-workbench/live-enabled").is_file():
+            raise PlatformError("host_live_disabled")
+        spec = parameters(platform, message.get("spec")) if action in {"quote", "submit"} else {}
+        refs = message.get("refs", [])
+        if not isinstance(refs, list) or len(refs) > CONTRACTS[platform]["limit"]:
+            raise PlatformError("invalid_refs")
+        files = []
+        for ref in refs:
+            kind = ref.get("kind")
+            if kind not in CONTRACTS[platform]["refs"] or not valid_id(ref.get("blob")):
+                raise PlatformError("invalid_refs")
+            extension = str(ref.get("name", "")).rsplit(".", 1)[-1].lower()
+            if extension not in ({"jpg", "jpeg", "png"} if kind == "image" else {"mp4"}):
+                raise PlatformError("invalid_refs")
+            path = data_dir / "production-workbench" / "blobs" / (ref["blob"] + "." + extension)
+            if action == "submit" and (path.is_symlink() or not path.is_file()):
+                raise PlatformError("missing_ref")
+            files.append((kind, path))
+        if action == "submit":
+            prompt = message.get("spec", {}).get("prompt")
+            if not isinstance(prompt, str) or not 1 <= len(prompt) <= 10000 or "\x00" in prompt:
+                raise PlatformError("invalid_prompt")
+            spec["prompt"] = prompt
+        output = None
+        remote = message.get("remote", [])
+        if action == "poll":
+            if (not isinstance(remote, list) or len(remote) != (2 if platform == "jimeng" else 1)
+                    or not all(remote_id(value) == value for value in remote) or not valid_id(message.get("job"))):
+                raise PlatformError("invalid_task")
+            folder = data_dir / SOCKET_FILE.parent / "workbench-results" / message["job"]
+            folder.mkdir(mode=0o700, parents=True, exist_ok=True)
+            output = folder / "result.mp4"
+            if result_file(output):
+                return {"state": "succeeded"}
+        args = cli_args(platform, action, spec, files, remote, output)
+        result = subprocess.run([str(executable), *args], cwd=account_home, env=cli_environment(account_home),
+                                stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
+                                timeout=35 if action == "poll" else 20, check=False)
+        if output and result_file(output):
+            return {"state": "succeeded"}
+        if len(result.stdout) > 512 * 1024:
+            raise PlatformError("invalid_response")
+        payload = json.loads(result.stdout)
+        if not isinstance(payload, dict):
+            raise PlatformError("invalid_response")
+        value = unpack(platform, action, payload)
+        if result.returncode and not value.get("remote") and value.get("state") != "failed":
+            raise PlatformError("upstream_failure")
+        return value
+    except PlatformError as error:
+        return {"error": str(error)}
+    except subprocess.TimeoutExpired:
+        return {"error": "timeout"}
+    except (OSError, ValueError, KeyError, TypeError, AttributeError):
+        return {"error": "unavailable"}
+
+
+def result_file(path):
+    try:
+        if path.is_symlink() or not 16 <= path.stat().st_size <= MAX_BYTES:
+            return False
+        with path.open("rb") as stream:
+            return stream.read(8)[4:8] == b"ftyp"
+    except OSError:
+        return False
+
+
+def libtv_slot(pool, slot, refresh):
+    if pool is None:
+        return {"state": "unavailable", "scope": "只读账号池未启用"}
+    if refresh:
+        try:
+            asyncio.run(pool.refresh(slot))
+        except Exception as exc:
+            return {"state": "unknown", "scope": "仅账号读取", "detail": getattr(exc, "kind", None) or "刷新失败"}
+    account = next(item for item in pool.public_accounts() if item["slot"] == slot)
+    return {"state": account["status"], "scope": "libtv:account:read", "checked": account["refreshed_at"]}
+
+
+def libtv_action(account, action, spec, remote, job, root):
+    """Separate operator-provisioned generation grant. The read-only pool is never used here."""
+    from libtv_accounts import BearerAuth, Client, MCP_URL, Tokens, httpx2, streamable_http_client
+
+    async def invoke():
+        with (root / "grants" / (account["binding"] + ".json")).open(encoding="utf-8") as stream:
+            grant = Tokens.model_validate(json.load(stream))
+        if grant.expired or set(grant.scopes) == {"libtv:account:read"}:
+            return {"state": "expired" if grant.expired else "scope_limited"}
+        async with asyncio.timeout(30):
+            async with httpx2.AsyncClient(timeout=20, trust_env=False, auth=BearerAuth(grant.access_token)) as http:
+                async with Client(streamable_http_client(MCP_URL, http_client=http), mode="legacy") as client:
+                    tools = {tool.name: tool.inputSchema for tool in (await client.list_tools()).tools}
+                    find = lambda name: tools.get(name, {}).get("properties", {})
+                    if action == "status":
+                        return {"state": "connected" if {"generation_submit", "task_status"} <= tools.keys() else "scope_limited"}
+                    if action in {"quote", "submit"}:
+                        model = account.get("model")
+                        if not isinstance(model, str) or not model:
+                            raise PlatformError("missing_model_contract")
+                        request = {"model": model, "params": {"duration": spec["duration"],
+                                   "ratio": spec["ratio"], "resolution": spec["size"]}}
+                        if action == "quote":
+                            if "request" not in find("generation_quote"):
+                                return {"credits": None}
+                            return libtv_result(await client.call_tool("generation_quote", {"request": request}), action)
+                        if not {"request", "idempotency_key"} <= find("generation_submit").keys():
+                            raise PlatformError("missing_idempotency_contract")
+                        request["prompt"] = spec["prompt"]
+                        return libtv_result(await client.call_tool("generation_submit", {
+                            "request": request, "idempotency_key": job,
+                        }), action)
+                    field = "task_id" if remote else "idempotency_key"
+                    if field not in find("task_status"):
+                        raise PlatformError("original_lookup_unavailable")
+                    return libtv_result(await client.call_tool("task_status", {field: remote[0] if remote else job}), action)
+    try:
+        return asyncio.run(invoke())
+    except Exception:
+        return {"error": "libtv_unavailable"}
+
+
+def libtv_result(result, action):
+    data = getattr(result, "structuredContent", None)
+    if not data:
+        for block in getattr(result, "content", []):
+            if getattr(block, "type", "") == "text":
+                try:
+                    data = json.loads(block.text)
+                except ValueError:
+                    continue
+                break
+    if not isinstance(data, dict):
+        return {"error": "invalid_response"}
+    if isinstance(data.get("data"), dict):
+        data = data["data"]
+    if action == "quote":
+        return unpack("libtv", action, data)
+    task = data.get("task") if isinstance(data.get("task"), dict) else data
+    task_id = remote_id(task.get("task_id") or task.get("taskId") or task.get("id"))
+    ids = {"remote": [task_id]} if task_id else {}
+    if action == "submit":
+        return ids or {"state": "unknown"}
+    state = str(task.get("status") or task.get("state") or "").lower()
+    if state in {"failed", "cancelled", "canceled", "error"}:
+        return {"state": "failed", "message": "LibTV 原任务失败", **ids}
+    media = task.get("output") or task.get("result")
+    if isinstance(media, dict):
+        media = media.get("video_url") or media.get("url")
+    if state in {"success", "succeeded", "completed"} and isinstance(media, str):
+        return {"state": "succeeded", "media": media, **ids}
+    return {"state": "running", **ids}
+
+
+def call(root, pool, account, action, spec=None, refs=(), remote=(), job="", refresh=False):
+    platform = account["platform"]
+    if platform == "libtv":
+        if account["profile"] != "generation":
+            return libtv_slot(pool, int(account["profile"]), refresh) if action == "status" else {"credits": None}
+        return libtv_action(account, action, spec, remote, job, root)
+    return query_host(root.parent / SOCKET_FILE, {"workbench": True, "platform": platform,
+                      "profile": account["profile"], "action": action, "spec": spec, "refs": refs,
+                      "remote": remote, "job": job})
+
+
+def fetch_libtv_media(url, path, domains):
+    """Download only HTTPS media on an explicitly configured provider CDN."""
+    import requests
+
+    target = urlsplit(url)
+    host = target.hostname or ""
+    if (target.scheme != "https" or target.username or target.password or target.port not in (None, 443)
+            or not any(host == domain or host.endswith("." + domain) for domain in domains)):
+        raise PlatformError("LibTV 成片 CDN 未配置或地址不符合范围")
+    temporary = path.with_suffix(".part")
+    try:
+        with requests.Session() as session:
+            session.trust_env = False
+            with session.get(url, stream=True, allow_redirects=False, timeout=(8, 25)) as response:
+                if response.status_code != 200 or int(response.headers.get("Content-Length") or 0) > MAX_BYTES:
+                    raise PlatformError("LibTV 成片下载失败")
+                with temporary.open("wb") as stream:
+                    for chunk in response.iter_content(128 * 1024):
+                        stream.write(chunk)
+                        if stream.tell() > MAX_BYTES:
+                            raise PlatformError("成片超出大小限制")
+        if not result_file(temporary):
+            raise PlatformError("成片格式无效")
+        temporary.replace(path)
+    finally:
+        temporary.unlink(missing_ok=True)

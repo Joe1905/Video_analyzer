@@ -1,0 +1,105 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>视频制作 · NeuroBuddie N1</title>
+<link rel="stylesheet" href="/assets/video-production.css?v=__UI_ASSET_VERSION__">
+<script defer src="/assets/video-production.js?v=__UI_ASSET_VERSION__"></script>
+</head>
+<body>
+<header class="vp-nav"><nav class="app-nav" aria-label="主导航"></nav></header>
+<main>
+  <header class="page-heading"><div><p class="product">NEUROBUDDIE N1</p><h1>视频制作工作台</h1></div>
+    <div class="identity"><span id="identity"></span><button id="logout" hidden>退出</button></div>
+  </header>
+  <p id="notice" class="notice" role="status" hidden></p>
+  <section id="signin" class="panel" hidden>
+    <h2>登录工作台</h2><p id="signin-note">登录后可查看自己的项目和团队共享素材。</p>
+    <a class="button primary" id="signin-link" href="/api/video-production/oauth/start">使用飞书登录</a>
+  </section>
+  <div id="workspace" class="workspace" hidden>
+    <aside class="panel sidebar">
+      <div class="section-heading"><h2>我的项目</h2><button id="new-project" class="primary">新建</button></div>
+      <div id="projects" class="project-list"></div>
+    </aside>
+    <div class="stack">
+      <section class="panel" id="editor" hidden>
+        <div class="section-heading"><div><p class="product" id="revision-label"></p><h2 id="project-title"></h2></div>
+          <button class="primary" id="save">保存脚本</button></div>
+        <details class="source"><summary>模板、原稿和重制要求</summary><p id="brief"></p><ul id="rules"></ul><pre id="source"></pre></details>
+        <div id="shots" class="shot-list"></div>
+        <div class="actions"><button id="add-shot">添加镜头</button><button id="history-button">版本对照与恢复</button></div>
+      </section>
+      <section class="panel" id="assets">
+        <div class="section-heading"><div><h2>素材库</h2><p class="muted">我的素材与团队共享素材</p></div><button id="reload-assets">刷新</button></div>
+        <form id="asset-upload" class="asset-form">
+          <label>上传素材<input id="asset-file" type="file" required accept=".jpg,.jpeg,.png,.mp4"></label>
+          <label>共享范围<select id="asset-visibility"></select></label>
+          <label class="check" id="basic-label" hidden><input id="asset-basic" type="checkbox"> N1 基础素材</label>
+          <button class="primary" type="submit">上传到工作台</button>
+        </form>
+        <div id="asset-list" class="asset-list"></div>
+      </section>
+      <section class="panel" id="generation" hidden>
+        <div class="section-heading"><div><h2>生成片段</h2><p class="muted">选择已保存的镜头后核对账号、数量与预算。</p></div><span id="live-state" class="status-pill"></span></div>
+        <form id="generation-form">
+          <div class="field-grid">
+            <label>平台<select id="platform"></select></label><label>账号<select id="account"></select></label>
+            <label>模型<select id="model"></select></label><label>比例<select id="ratio"></select></label>
+            <label>片段时长<select id="duration"></select></label><label>分辨率<select id="size"></select></label>
+            <label>每镜头份数<select id="count"><option>1</option><option>2</option><option>3</option></select></label>
+          </div>
+          <p class="muted" id="platform-note"></p>
+          <div class="actions"><button type="button" id="account-status">检查账号授权</button><span id="account-note" role="status"></span></div>
+          <fieldset><legend>镜头范围</legend><div id="scope" class="choices"></div></fieldset>
+          <fieldset><legend>参考素材</legend><div id="reference-list" class="choices"></div></fieldset>
+          <label id="transient-label" class="check"><input type="checkbox" id="transient"> 模拟一次状态回查超时</label>
+          <div class="actions"><button type="submit" class="primary">查看报价与确认单</button></div>
+        </form>
+      </section>
+      <section class="panel" id="job-panel" hidden>
+        <div class="section-heading"><h2>生成任务</h2><button id="reload-jobs">刷新任务列表</button></div>
+        <div id="jobs" class="job-list"></div>
+      </section>
+    </div>
+  </div>
+</main>
+<dialog id="create-dialog">
+  <form id="create-form">
+    <div class="section-heading"><h2>从 N1 模板新建项目</h2><button type="button" data-close>关闭</button></div>
+    <label>项目名称<input id="title" required maxlength="100" placeholder="例如：美国餐厅取餐"></label>
+    <label>重制简述<textarea id="new-brief" maxlength="2000" placeholder="例如：保留主对话，只换开场字幕"></textarea></label>
+    <label>原稿（可选）<textarea id="new-source" maxlength="16000" placeholder="留空使用 N1 带货短视频模板"></textarea></label>
+    <button type="submit" class="primary">建立草稿</button>
+  </form>
+</dialog>
+<dialog id="rewrite-dialog">
+  <form id="rewrite-form">
+    <div class="section-heading"><h2>局部重制</h2><button type="button" data-close>关闭</button></div>
+    <p id="rewrite-mode" class="muted"></p>
+    <label>本镜头重制要求<textarea id="rewrite-note" required maxlength="2000"></textarea></label>
+    <button class="primary" type="submit">重制并保存版本</button>
+  </form>
+</dialog>
+<dialog id="history-dialog">
+  <div class="section-heading"><h2>版本对照</h2><button data-close>关闭</button></div>
+  <div class="actions"><label>历史版本<select id="history-select"></select></label><button id="restore">恢复为新版本</button></div>
+  <div id="comparison" class="comparison"></div>
+</dialog>
+<dialog id="confirm-dialog">
+  <form id="confirm-form">
+    <div class="section-heading"><h2>确认生成</h2><button type="button" data-close>关闭</button></div>
+    <div id="plan-summary"></div><details><summary>查看将使用的镜头提示词</summary><pre id="plan-prompts"></pre></details>
+    <label>本次积分预算<input type="number" id="budget" min="0" max="1000000" step="any" required></label>
+    <label class="check"><input id="consent" type="checkbox" required> 我确认平台、账号、数量、素材、镜头范围和积分预算</label>
+    <button type="submit" class="primary" id="confirm-submit">确认提交</button>
+  </form>
+</dialog>
+<dialog id="media-dialog">
+  <div class="section-heading"><h2 id="media-title">预览</h2><button data-close>关闭</button></div>
+  <video id="player" controls playsinline preload="metadata" hidden></video><img id="image-preview" alt="" hidden>
+  <div class="actions"><a id="download" class="button" hidden>下载原件</a></div>
+</dialog>
+</body>
+</html>

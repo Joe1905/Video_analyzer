@@ -288,10 +288,16 @@ class HostRequest(socketserver.StreamRequestHandler):
 
     def handle(self):
         try:
-            line = self.rfile.readline(2049)
+            line = self.rfile.readline(262145)
             if not line.endswith(b"\n"):
                 return
-            result = preflight(json.loads(line), self.server.run_cli)
+            message = json.loads(line)
+            if isinstance(message, dict) and message.get("workbench") is True:
+                from production_platforms import host_request
+
+                result = host_request(message, self.server.host_home, self.server.data_dir)
+            else:
+                result = preflight(message, self.server.run_cli)
             reply = json.dumps(result, ensure_ascii=False).encode("utf-8") + b"\n"
             self.wfile.write(reply if len(reply) <= MAX_REPLY else b'{"status":"upstream_failure"}\n')
         except (OSError, ValueError, RecursionError):
@@ -303,6 +309,8 @@ def serve(host_home, data_dir):
     program = host_home / CLI_RELEASE
     socket_path = data_dir / SOCKET_FILE
     with socketserver.UnixStreamServer(str(socket_path), HostRequest) as server:
+        server.host_home = host_home
+        server.data_dir = data_dir
         server.run_cli = lambda profile, args: run_cli(program, host_home / STATE_ROOT / PROFILE_HOMES[profile], args)
         server.serve_forever()
 
