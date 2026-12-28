@@ -1860,7 +1860,7 @@ def accept_burned_subtitles(origin, store, evidence):
             toggle = modal.get_by_role("button", name="字幕", exact=True)
             press(toggle)
             editor = modal.locator("#subtitle-editor")
-            expect(editor.locator("#subtitle-timing")).not_to_have_attribute("open")
+            assert editor.locator("#subtitle-timing").get_attribute("open") is None
             expect(editor.locator("#subtitle-import")).to_have_count(0)
             if mobile:
                 press(editor.get_by_role("button", name="从脚本提取"))
@@ -1877,6 +1877,11 @@ def accept_burned_subtitles(origin, store, evidence):
             hardened.write_bytes(api(media + "?subtitled=" + str(version)).content)
             original_ink = frame(hardened, "0.8")
             assert brightness(original_ink) > 150
+            pixels = [(index // 3 % 360, index // 3 // 360) for index in range(0, len(original_ink), 3)
+                      if min(original_ink[index:index + 3]) > 150]
+            left, right = min(x for x, _ in pixels), max(x for x, _ in pixels)
+            top, bottom = min(y for _, y in pixels), max(y for _, y in pixels)
+            assert abs((left + right) / 2 - 183.5) < 10 and abs((top + bottom) / 2 - 456.5) < 18
             assert brightness(frame(hardened, "2.8")) == 0
             assert audio_packets(hardened) == audio_packets(source) and audio_packets(source)
             video_info = subprocess.check_output(["ffprobe", "-v", "error", "-select_streams", "v:0", "-show_entries",

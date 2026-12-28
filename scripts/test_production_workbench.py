@@ -653,9 +653,10 @@ def accept_browser(store, token, second_token, evidence=None):
         page.locator("#new-brief").fill("仅更换开头")
         with page.expect_response(lambda response: response.url.endswith(auth.API + "/projects") and response.request.method == "POST") as created:
             page.get_by_role("button", name="建立草稿").click()
-        page.locator("#project-title").get_by_text("浏览器验收 · N1").wait_for()
+        page.locator("#production-context").get_by_text("浏览器验收 · N1", exact=False).wait_for()
         seed_legacy(store, created.value.json())
-        page.get_by_role("button", name="浏览器验收 · N1", exact=True).click()
+        page.reload()
+        page.locator("#tab-story").click()
         page.locator("#legacy-editor > summary").click()
         page.get_by_role("button", name="镜头 2", exact=True).click()
         assert page.locator("#shot-heading").inner_text() == "镜头 2"
@@ -788,7 +789,7 @@ def accept_browser(store, token, second_token, evidence=None):
         asset.locator("img[data-loaded=true]").wait_for()
         teammate.close()
         print("PASS browser shot edit and recovery, inline player, drag-drop, isolated batch drawers and single-file retry")
-        page.locator("#tab-render").click()
+        page.get_by_role("button", name="浏览器验收 · N1", exact=True).click()
         page.locator("#platform").select_option("libtv")
         page.locator("#account").select_option("mock-libtv")
         plan_route = "**/api/video-production/plans"
@@ -912,7 +913,7 @@ def accept_lan_directory(store):
             page.get_by_role("button", name="新建", exact=True).click()
             page.locator("#title").fill(title)
             page.get_by_role("button", name="建立草稿").click()
-            page.locator("#project-title").get_by_text(title).wait_for()
+            page.locator("#production-context").get_by_text(title, exact=False).wait_for()
             detail = next(item for item in page.request.get(ORIGIN + auth.API + "/bootstrap").json()["projects"]
                           if item["title"] == title)
             page.locator("#tab-library").click()
@@ -1051,7 +1052,8 @@ def capture_studio(store, media, evidence):
                 page.get_by_role("button", name="建立草稿").click()
             page.locator("#project-title").get_by_text("N1 取餐柜台短片").wait_for()
             seed_legacy(store, created.value.json())
-            page.get_by_role("button", name="N1 取餐柜台短片", exact=True).click()
+            page.reload()
+            page.locator("#tab-story").click()
             page.locator("#legacy-editor > summary").click()
             page.locator("#shot-heading").get_by_text("镜头 1", exact=True).wait_for()
             page.locator("#tab-library").click()
@@ -1107,7 +1109,7 @@ def accept_platform_accounts(store, evidence):
             page.on("pageerror", lambda error: errs.append(str(error)))
             page.goto(ORIGIN + auth.PAGE, wait_until="networkidle")
             assert page.locator("#projects").inner_text() == "暂无项目"
-            assert page.locator("#platform-at-a-glance button").count() == 3
+            assert page.locator("#platform-at-a-glance [data-platform]").count() == 3
             page.locator("#tab-platforms").click()
             snapshots = page.request.get(ORIGIN + auth.API + "/platform-status").json()
             def check_connections(platform):
