@@ -130,7 +130,7 @@
     const result = [];
     let previous = 0;
     ordered.forEach((cue, index) => {
-      const limit = Math.min(LIMIT, 2 * Math.min(style.x, 720 - style.x)) - 3;
+      const limit = Math.min(LIMIT, 2 * Math.min(style.x, 720 - style.x));
       const blocks = balancedBlocks(cue.text, style.size, limit);
       const start = Math.max(cue.start, previous);
       const end = Math.min(cue.end, ordered[index + 1]?.start ?? duration);

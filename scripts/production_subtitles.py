@@ -263,7 +263,7 @@ def balanced_blocks(text, size, limit):
 
 
 def format_portrait(cues, styling):
-    limit = min(500, 2 * min(styling["x"], 720 - styling["x"])) - 3
+    limit = min(500, 2 * min(styling["x"], 720 - styling["x"]))
     output = []
     for index, cue in enumerate(cues):
         blocks = balanced_blocks(cue["text"], styling["size"], limit)

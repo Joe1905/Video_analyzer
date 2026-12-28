@@ -2120,7 +2120,7 @@ class Workbench:
             return media, row["revision"] if row else 0, None, [], None
         style = subtitles.style(json.loads(row["style"]) if row["style"] else None)
         stat = media[0].stat()
-        fingerprint = auth.digest(pack(["hard-subtitles-v3-balanced-layout", key, item_id, row["revision"], row["cues"], row["style"],
+        fingerprint = auth.digest(pack(["hard-subtitles-v4-balanced-layout", key, item_id, row["revision"], row["cues"], row["style"],
                                         str(media[0]), stat.st_dev, stat.st_ino, stat.st_size, stat.st_mtime_ns]))
         return media, row["revision"], fingerprint, cues, style
 
