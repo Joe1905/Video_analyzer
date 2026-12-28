@@ -267,6 +267,12 @@ button.dialog-close .icon { width: 20px; height: 20px; }
   font-family: "Arial Unicode", "Arial Unicode MS", Arial, "Microsoft YaHei", "Noto Sans CJK SC", "WenQuanYi Zen Hei", sans-serif;
   -webkit-text-stroke: var(--subtitle-stroke) #000; paint-order: stroke fill;
 }
+#subtitle-overlay[data-portrait] {
+  max-width: none; transform: translate(-50%, -50%); white-space: pre; overflow-wrap: normal;
+  line-height: normal; font-weight: 700;
+  -webkit-text-stroke-color: #0f0f0f;
+  text-shadow: var(--subtitle-shadow) var(--subtitle-shadow) 0 #0f0f0f;
+}
 .subtitle-style-grid { display: grid; grid-template-columns: repeat(3, minmax(0, 1fr)); gap: 6px; align-items: end; margin: 8px 0; }
 .subtitle-style-grid input { min-width: 0; width: 100%; min-height: 36px; }
 .subtitle-style-grid button { grid-column: span 2; }
@@ -295,6 +301,7 @@ button.dialog-close .icon { width: 20px; height: 20px; }
 #subtitle-cues li[data-playing] { background: #e5ebe0; }
 #subtitle-cues button:first-child { justify-self: start; font-variant-numeric: tabular-nums; }
 #subtitle-cues button:first-child small { color: var(--subtle); }
+#subtitle-cues select { grid-column: 1 / -1; }
 #subtitle-cues textarea { grid-column: 1 / -1; min-height: 60px; max-height: 160px; font-size: 16px; }
 .subtitle-save-actions .primary { margin-inline-start: auto; }
 @media (min-width: 820px) {

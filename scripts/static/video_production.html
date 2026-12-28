@@ -5,6 +5,7 @@
 <meta name="viewport" content="width=device-width, initial-scale=1">
 <title>视频制作 · NeuroBuddie</title>
 <link rel="stylesheet" href="/assets/video-production.css?v=__UI_ASSET_VERSION__">
+<script defer src="/assets/video-production-subtitle-layout.js?v=__UI_ASSET_VERSION__"></script>
 <script defer src="/assets/video-production-subtitles.js?v=__UI_ASSET_VERSION__"></script>
 <script defer src="/assets/video-production.js?v=__UI_ASSET_VERSION__"></script>
 </head>
@@ -354,14 +355,17 @@
       <button type="button" id="subtitle-retry" hidden>重新读取</button>
       <details id="subtitle-style">
         <summary>字幕样式与位置</summary>
+        <p id="subtitle-style-note" class="muted"></p>
         <div class="subtitle-style-grid">
           <label>水平 X<input type="number" id="subtitle-x" min="0" max="1080" step="1"></label>
-          <label>底边 Y<input type="number" id="subtitle-y" min="0" max="1920" step="1"></label>
+          <label><span id="subtitle-y-label">中心 Y</span><input type="number" id="subtitle-y" min="0" max="1920" step="1"></label>
           <label>字号（px）<input type="number" id="subtitle-size" min="18" max="160" step="1"></label>
-          <label>文字颜色<input type="color" id="subtitle-color"></label>
+          <label>真人原声颜色<input type="color" id="subtitle-color"></label>
+          <label>机器播报颜色<input type="color" id="subtitle-machine-color"></label>
           <button type="button" id="subtitle-default-style">恢复默认</button>
+          <button type="button" id="subtitle-portrait-style">应用新版竖屏规范</button>
         </div>
-        <p class="muted">位置和字号按 1080×1920 画面换算。ASS 保留样式，SRT 和 VTT 导出字幕与时间。</p>
+        <p class="muted">ASS 保留样式，SRT 和 VTT 导出字幕与时间。</p>
       </details>
       <div id="subtitle-timing">
         <div class="subtitle-scale" aria-hidden="true"><span>0 秒</span><span id="subtitle-duration"></span></div>
@@ -388,6 +392,8 @@
           <button type="button" id="subtitle-later">整轨延后</button>
         </div>
       </div>
+      <div class="actions" id="subtitle-layout-options" hidden><button type="button" id="subtitle-split">将排版拆分写入列表</button></div>
+      <p id="subtitle-layout-note" class="muted" role="status" hidden></p>
       <ol id="subtitle-cues" aria-label="字幕列表"></ol>
       <div class="actions subtitle-save-actions">
         <button type="button" id="subtitle-srt">导出 SRT</button>

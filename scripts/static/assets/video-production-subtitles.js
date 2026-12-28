@@ -4,7 +4,9 @@
   const $ = id => document.getElementById("subtitle-" + id);
   const maxCues = 500;
   const maxBytes = 160000;
-  const defaultStyle = {x:540, y:1560, size:60, color:"#FFFFFF"};
+  const layout = window.productionSubtitleLayout;
+  const styleFields = ["x", "y", "size", "color", "machine_color"];
+  const styleInput = key => $(key.replace("_", "-"));
   const timingLabels = {script:"脚本预估", audio:"音频匹配", manual:"手动校对", imported:"导入时码"};
   const encoder = new TextEncoder();
   const byStart = cues => [...cues].sort((a, b) => a.start - b.start);
@@ -82,7 +84,7 @@
     const height = Math.round(video.videoHeight / scale) || 1920;
     const x = Math.round(style.x * width / 1080);
     const y = Math.round(style.y * height / 1920);
-    const rgb = style.color.slice(1).match(/../g).reverse().join("");
+    const colors = [style.color, style.machine_color].map(color => color.slice(1).match(/../g).reverse().join(""));
     const assTime = ms => clock(ms).slice(1, -1);
     const events = byStart(cues).flatMap(cue => {
       const lines = cue.text.split("\n");
@@ -90,14 +92,16 @@
         const bottom = Math.round(y - (lines.length - index - 1) * style.size * 1.12);
         const text = line.replace(/\\/g, "\\\u2060").replace(/[{}]/g, brace => "\\" + brace);
         return "Dialogue: 0," + assTime(Math.floor(cue.start / 10) * 10) + ","
-          + assTime(Math.ceil(cue.end / 10) * 10) + ",Caption,,0,0,0,,{\\an2\\pos(" + x + "," + bottom + ")}" + text;
+          + assTime(Math.ceil(cue.end / 10) * 10) + "," + (cue.speaker === "machine" ? "Machine" : "Caption")
+          + ",,0,0,0,,{\\an2\\pos(" + x + "," + bottom + ")}" + text;
       });
     });
     return [
       "[Script Info]", "ScriptType: v4.00+", "PlayResX: " + width, "PlayResY: " + height, "ScaledBorderAndShadow: yes", "",
       "[V4+ Styles]",
       "Format: Name, Fontname, Fontsize, PrimaryColour, SecondaryColour, OutlineColour, BackColour, Bold, Italic, Underline, StrikeOut, ScaleX, ScaleY, Spacing, Angle, BorderStyle, Outline, Shadow, Alignment, MarginL, MarginR, MarginV, Encoding",
-      "Style: Caption,Arial Unicode MS," + style.size + ",&H00" + rgb + ",&H00FFFFFF,&H00000000,&H00000000,0,0,0,0,100,100,0,0,1,4,0,2,0,0,0,1", "",
+      ...["Caption", "Machine"].map((name, index) => "Style: " + name + ",Arial Unicode MS," + style.size
+        + ",&H00" + colors[index] + ",&H00FFFFFF,&H00000000,&H00000000,0,0,0,0,100,100,0,0,1,4,0,2,0,0,0,1"), "",
       "[Events]", "Format: Layer, Start, End, Style, Name, MarginL, MarginR, MarginV, Effect, Text", ...events, "",
     ].join("\n");
   }
@@ -107,9 +111,11 @@
     const frame = document.getElementById("player-frame");
     let state, track, duration = 0, nextFrame, nativeFullscreen = false;
     const rows = new Map();
+    const portraitMedia = () => player.videoHeight > 0 && Math.abs(player.videoWidth / player.videoHeight - 9 / 16) < .006;
     const signature = (cues, style) => JSON.stringify({
-      cues:byStart(cues).map(({start, end, text, timing}) => [start, end, text, timing || "manual"]),
-      style:[style.x, style.y, style.size, style.color],
+      cues:byStart(cues).map(cue => [cue.start, cue.end, cue.text, cue.timing || "manual", cue.speaker || "unknown",
+        Boolean(cue.speaker_checked), cue.language || "", cue.words || [], Boolean(cue.estimated)]),
+      style:[style.layout, ...styleFields.map(key => style[key])],
     });
     const snapshot = () => signature(state.cues, state.style);
     const dirty = () => state?.ready && (state.saved !== snapshot() || Boolean(state.invalid));
@@ -121,6 +127,27 @@
     }
 
     function applyTrack() {
+      if (state?.ready && duration) {
+        try {
+          state.preview = layout.format(state.cues, state.style, duration);
+          state.layoutError = "";
+        } catch (error) {
+          state.preview = [];
+          state.layoutError = error.message;
+        }
+      }
+      const preview = state?.preview || [];
+      const originals = byStart(state?.cues || []).filter(cue => cue.text.trim());
+      const splits = preview.length !== originals.length;
+      const changedTimes = preview.some(cue => cue.split) || preview.some((cue, index) => {
+        const original = originals[index];
+        return original && (original.start !== cue.start || original.end !== cue.end);
+      });
+      $("layout-options").hidden = state?.style?.layout !== "portrait" || !preview.length || !(splits || changedTimes);
+      const layoutNote = state?.layoutError || (state?.style?.layout === "portrait" && (splits || changedTimes || preview.some(cue => cue.estimated))
+        ? "预览和导出已按两行上限排版。带估时的拆分请逐句听校。" : "");
+      $("layout-note").textContent = layoutNote;
+      $("layout-note").hidden = !layoutNote;
       if (!track && state?.cues.length) {
         track = player.addTextTrack("subtitles", "外挂字幕");
         track.addEventListener("cuechange", paint);
@@ -130,15 +157,15 @@
       // Hidden mode still exposes cues for removal when display is toggled off.
       track.mode = "hidden";
       for (const cue of Array.from(track.cues || [])) track.removeCue(cue);
-      for (const cue of state?.cues || []) {
+      for (const cue of preview) {
         if (cue.text.trim()) track.addCue(new VTTCue(cue.start / 1000, cue.end / 1000, escapeVtt(cue.text)));
       }
-      track.mode = state?.cues.length && $("visible").checked ? (nativeFullscreen ? "showing" : "hidden") : "disabled";
+      track.mode = preview.length && $("visible").checked ? (nativeFullscreen ? "showing" : "hidden") : "disabled";
     }
 
     function paint() {
       const now = player.currentTime * 1000;
-      const cues = state?.cues.filter(cue => cue.start <= now && now < cue.end) || [];
+      const cues = state?.preview?.filter(cue => cue.start <= now && now < cue.end) || [];
       const paintbox = $("paint");
       const text = $("overlay");
       paintbox.hidden = nativeFullscreen || !$("visible").checked || !cues.length || !player.videoWidth;
@@ -151,16 +178,21 @@
       const ratio = Math.min(bounds.width / player.videoWidth, bounds.height / player.videoHeight);
       const width = player.videoWidth * ratio;
       const height = player.videoHeight * ratio;
-      const scale = Math.min(width / 1080, height / 1920);
+      const portrait = state.style.layout === "portrait";
+      const scale = portrait ? width / 720 : Math.min(width / 1080, height / 1920);
       Object.assign(paintbox.style, {
         left:bounds.left - base.left + (bounds.width - width) / 2 + "px",
         top:bounds.top - base.top + (bounds.height - height) / 2 + "px",
         width:width + "px", height:height + "px",
       });
-      const {x, y, size, color} = state.style;
-      Object.assign(text.style, {left:x / 1080 * 100 + "%", top:y / 1920 * 100 + "%",
-        fontSize:size * scale + "px", color});
-      text.style.setProperty("--subtitle-stroke", 8 * scale + "px");
+      const {x, y, size, color, machine_color} = state.style;
+      text.toggleAttribute("data-portrait", portrait);
+      Object.assign(text.style, {left:x / (portrait ? 720 : 1080) * 100 + "%",
+        top:y / (portrait ? 1280 : 1920) * 100 + "%",
+        fontSize:size * scale + "px", fontFamily:portrait ? layout.FONT : "",
+        color:cues[0].speaker === "machine" ? machine_color : color});
+      text.style.setProperty("--subtitle-stroke", (portrait ? layout.OUTLINE * 2 : 8) * scale + "px");
+      text.style.setProperty("--subtitle-shadow", layout.SHADOW * scale + "px");
       text.textContent = cues.map(cue => cue.text).join("\n");
     }
 
@@ -184,7 +216,8 @@
       $("save").disabled = !ready || !dirty() || state.saving || state.importing;
       $("earlier").disabled = $("later").disabled = !ready || !count;
       $("srt").disabled = $("vtt").disabled = $("ass").disabled = !count;
-      for (const field of ["x", "y", "size", "color", "default-style"]) $(field).disabled = !state?.ready;
+      for (const field of styleFields) styleInput(field).disabled = !ready;
+      $("default-style").disabled = $("portrait-style").disabled = !ready;
     }
 
     function updateTimes(typing) {
@@ -247,11 +280,29 @@
         text.oninput = () => {
           cue.text = text.value;
           if (cue.timing === "audio") cue.timing = "manual";
+          cue.words = [];
           cueLabel(time, cue);
           applyTrack();
           updateButtons();
         };
-        row.append(time, remove, text);
+        const speaker = document.createElement("select");
+        speaker.setAttribute("aria-label", "第 " + (index + 1) + " 条字幕声源");
+        if (!cue.speaker_checked && cue.speaker && cue.speaker !== "unknown") {
+          speaker.add(new Option((cue.speaker === "machine" ? "机器播报" : "真人原声") + " · 待核对", "inferred"));
+        }
+        for (const [value, label] of [["unknown", "声源待核对"], ["person", "已核对 · 真人原声"], ["machine", "已核对 · 机器播报"]]) {
+          speaker.add(new Option(label, value));
+        }
+        speaker.value = cue.speaker_checked ? cue.speaker : cue.speaker && cue.speaker !== "unknown" ? "inferred" : "unknown";
+        speaker.onchange = () => {
+          if (speaker.value === "inferred") return;
+          speaker.querySelector('[value="inferred"]')?.remove();
+          cue.speaker = speaker.value;
+          cue.speaker_checked = cue.speaker !== "unknown";
+          applyTrack();
+          updateButtons();
+        };
+        row.append(time, remove, text, speaker);
         rows.set(cue, row);
         return row;
       }));
@@ -260,7 +311,8 @@
 
     function cueLabel(element, cue) {
       const timing = document.createElement("small");
-      timing.textContent = timingLabels[cue.timing] || timingLabels.manual;
+      timing.textContent = [cue.language, cue.estimated ? "拆分估时 · 待核对" : timingLabels[cue.timing] || timingLabels.manual]
+        .filter(Boolean).join(" · ");
       element.replaceChildren(seconds(cue.start) + " – " + seconds(cue.end) + " 秒", timing);
     }
 
@@ -269,11 +321,12 @@
       const ordered = byStart(state.cues);
       ordered.forEach((cue, index) => {
         const row = rows.get(cue);
-        const [time, remove, text] = row.children;
+        const [time, remove, text, speaker] = row.children;
         cueLabel(time, cue);
         time.setAttribute("aria-label", "跳转第 " + (index + 1) + " 条字幕");
         remove.setAttribute("aria-label", "删除第 " + (index + 1) + " 条字幕");
         text.setAttribute("aria-label", "第 " + (index + 1) + " 条字幕正文");
+        speaker.setAttribute("aria-label", "第 " + (index + 1) + " 条字幕声源");
         if (list.children[index] !== row) list.insertBefore(row, list.children[index] || null);
       });
       $("selected-label").textContent = "第 " + (ordered.indexOf(state.selected) + 1) + " 条字幕区间";
@@ -307,8 +360,10 @@
     }
 
     function fitted(cues) {
-      return cues.filter(cue => cue.start < duration).map(({start, end, text, timing}) =>
-        ({start, end:Math.min(end, duration), text, timing}));
+      return cues.filter(cue => cue.start < duration).map(cue => {
+        const end = Math.min(cue.end, duration);
+        return {...cue, end, words:cue.end === end ? cue.words || [] : []};
+      });
     }
 
     function extract(automatic = false) {
@@ -339,7 +394,8 @@
         const result = await api(session.path);
         if (state !== session) return;
         Object.assign(session, {cues:result.cues, source:result.source, revision:result.revision,
-          style:result.style || {...defaultStyle}, selected:result.cues[0], ready:true});
+          style:result.style || {...(portraitMedia() ? layout.PORTRAIT : layout.LEGACY)}, needsDefault:!result.style && !duration,
+          selected:result.cues[0], ready:true});
         session.saved = snapshot();
         writeStyle();
         $("source").textContent = result.source?.cues.length
@@ -398,6 +454,8 @@
       }
       cue[edge] = ms;
       cue.timing = "manual";
+      cue.words = [];
+      cue.estimated = false;
       state.invalid = "";
       showMessage("");
       updateTimes(typing);
@@ -412,7 +470,8 @@
       const step = $("offset").valueAsNumber;
       const delta = Math.round(step * 1000) * direction;
       if (!Number.isSafeInteger(delta) || !delta) return showMessage("请输入大于零的偏移秒数。", true);
-      const cues = byStart(state.cues).map(cue => ({...cue, start:cue.start + delta, end:cue.end + delta, timing:"manual"}));
+      const cues = byStart(state.cues).map(cue => ({...cue, start:cue.start + delta, end:cue.end + delta,
+        timing:"manual", words:[], estimated:false}));
       try {
         checkTrack(cues, duration);
       } catch (error) {
@@ -533,23 +592,43 @@
       };
     }
     function writeStyle() {
-      for (const key of Object.keys(defaultStyle)) $(key).value = state.style[key];
+      const portrait = state.style.layout === "portrait";
+      $("x").max = portrait ? 720 : 1080;
+      $("y").max = portrait ? 1280 : 1920;
+      $("y-label").textContent = portrait ? "中心 Y" : "底边 Y";
+      $("style-note").textContent = portrait ? "720×1280 竖屏规范 · 字幕块居中 · 每条最多两行"
+        : "1080×1920 旧版参数 · 沿用原字幕底边";
+      for (const key of styleFields) styleInput(key).value = state.style[key];
     }
-    for (const key of Object.keys(defaultStyle)) {
-      $(key).oninput = () => {
-        const input = $(key);
+    for (const key of styleFields) {
+      const input = styleInput(key);
+      input.oninput = () => {
         if (!input.validity.valid || !input.value) return;
-        state.style[key] = key === "color" ? input.value.toUpperCase() : input.valueAsNumber;
+        state.style[key] = input.type === "color" ? input.value.toUpperCase() : input.valueAsNumber;
         updateButtons();
-        paint();
+        applyTrack();
       };
-      $(key).onchange = () => { if (!$(key).validity.valid || !$(key).value) $(key).value = state.style[key]; };
+      input.onchange = () => { if (!input.validity.valid || !input.value) input.value = state.style[key]; };
     }
-    $("default-style").onclick = () => {
-      state.style = {...defaultStyle};
+    function setStyle(preset) {
+      state.style = {...preset};
       writeStyle();
       updateButtons();
-      paint();
+      applyTrack();
+    }
+    $("default-style").onclick = () => setStyle(state.style.layout === "portrait" ? layout.PORTRAIT : layout.LEGACY);
+    $("portrait-style").onclick = () => {
+      if (window.confirm("应用新版中心坐标、字号和颜色？字幕原文与保存版本会保留，点击保存后才更新样式。")) setStyle(layout.PORTRAIT);
+    };
+    $("split").onclick = () => {
+      const cues = state.preview;
+      try {
+        checkTrack(state.cues, duration);
+        checkTrack(cues, duration);
+        if (window.confirm("把预览中的分句和时码写入编辑列表？可逐句校对，保存前不会修改已保存轨道。")) {
+          replace(cues.map(({split, ...cue}) => cue));
+        }
+      } catch (error) { showMessage(error.message, true); }
     };
     $("fullscreen").onclick = async () => {
       try {
@@ -570,6 +649,7 @@
       updateButtons();
       try {
         checkTrack(cues, duration);
+        layout.format(cues, style, duration);
         const result = await api(session.path, {revision:session.revision, cues, style});
         if (state !== session) return;
         session.revision = result.revision;
@@ -587,7 +667,10 @@
         try {
           if (state.invalid) return $(state.invalid).focus();
           checkTrack(byStart(state.cues), duration);
-          const text = extension === "ass" ? assExport(state.cues, state.style, player) : serialize(state.cues, extension === "vtt");
+          const formatted = layout.format(state.cues, state.style, duration);
+          const text = extension !== "ass" ? serialize(formatted, extension === "vtt") : state.style.layout === "portrait"
+            ? layout.ass(formatted, state.style, {width:player.videoWidth, height:player.videoHeight, duration})
+            : assExport(formatted, state.style, player);
           const blob = new Blob([text], {type:extension === "vtt" ? "text/vtt;charset=utf-8" : "text/plain;charset=utf-8"});
           const url = URL.createObjectURL(blob);
           const link = document.createElement("a");
@@ -602,8 +685,15 @@
     player.addEventListener("loadedmetadata", () => {
       if (!state) return;
       duration = Number.isFinite(player.duration) ? Math.floor(player.duration * 1000 + 0.000001) : 0;
+      if (state.needsDefault) {
+        state.style = {...(portraitMedia() ? layout.PORTRAIT : layout.LEGACY)};
+        state.saved = snapshot();
+        state.needsDefault = false;
+        writeStyle();
+      }
       updateTimes();
       updateButtons();
+      applyTrack();
       maybeExtract();
     });
     player.addEventListener("timeupdate", updatePlayback);

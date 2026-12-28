@@ -1642,7 +1642,8 @@ class Workbench:
         start = happywan.ticks(timeline[0]["start"])
         cues = [{"start":(happywan.ticks(row["start"]) - start) * 100,
                  "end":(happywan.ticks(row["end"]) - start) * 100, "text":row["voice"]["text"],
-                 "language":row["voice"]["language"], "timing":"script"}
+                 "language":row["voice"]["language"], "timing":"script",
+                 "speaker":"machine" if row["voice"]["kind"] == "device" else "person", "speaker_checked":False}
                 for row in timeline if row["voice"]]
         if not cues:
             return {"reason":"这份成片对应的脚本段没有发声台词，可导入字幕或手动添加。"}
@@ -1662,7 +1663,7 @@ class Workbench:
             revision = row["revision"] if row else 0
             if body is None:
                 return {"revision":revision, "cues":json.loads(row["cues"]) if row else [],
-                        "style":json.loads(row["style"]) if row and row["style"] else subtitles.DEFAULT_STYLE,
+                        "style":subtitles.style(json.loads(row["style"]) if row["style"] else None) if row else None,
                         "source":self.subtitle_source(conn, job, item)}
             if type(body.get("revision")) is not int or body["revision"] != revision:
                 raise WorkbenchError("字幕已在其他页面保存。请先导出当前修改，再关闭并重开成片核对新版本", 409)

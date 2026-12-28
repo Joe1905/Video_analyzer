@@ -173,7 +173,7 @@ def serve(store):
             if handled:
                 return
             if parsed.path in {"/assets/video-production.css", "/assets/video-production.js",
-                               "/assets/video-production-subtitles.js"}:
+                               "/assets/video-production-subtitles.js", "/assets/video-production-subtitle-layout.js"}:
                 file = STATIC / "assets" / Path(parsed.path).name
                 payload = file.read_bytes()
                 self.send_response(200)
@@ -680,6 +680,110 @@ def accept_dialog_icons(origin, store, evidence):
     print("PASS 14 SVG close controls at original sizes, desktop keyboard, mobile taps, upload, image and mock authorization")
 
 
+def review_portrait_subtitles(page, press, cover, device, evidence):
+    from playwright.sync_api import expect
+
+    editor = page.locator("#subtitle-editor")
+    dialog = page.locator("#media-dialog")
+    overlay = page.locator("#subtitle-overlay")
+    box = page.locator("#subtitle-paint")
+    player = page.locator("#player")
+    press(page.get_by_role("button", name="字幕", exact=True))
+    first = editor.get_by_role("textbox", name="第 1 条字幕正文")
+    second = editor.get_by_role("textbox", name="第 2 条字幕正文")
+    expect(first).to_have_value("A")
+    expect(page.locator("#subtitle-x")).to_have_value("367")
+    expect(page.locator("#subtitle-y")).to_have_value("913")
+    expect(page.locator("#subtitle-size")).to_have_value("38")
+    expect(editor.locator("li").first).to_contain_text("西语")
+    expect(editor.locator("li").nth(1)).to_contain_text("英语")
+    expect(editor.get_by_role("combobox", name="第 2 条字幕声源")).to_have_value("inferred")
+    first.fill("¿Dónde está la parada?")
+    second.fill("The next bus leaves at five.\nPlease wait here.")
+    editor.get_by_role("combobox", name="第 2 条字幕声源").select_option("machine")
+
+    def verify(t, color, lines, label):
+        player.evaluate("(video, time) => { video.pause(); video.currentTime = time; }", t)
+        expect(overlay).to_have_text("\n".join(lines), use_inner_text=True)
+        expect(overlay).to_have_css("color", color)
+        expect(overlay).to_have_css("font-weight", "700")
+        picture, wordbox = box.bounding_box(), overlay.bounding_box()
+        assert abs(wordbox["x"] + wordbox["width"] / 2 - picture["x"] - picture["width"] * 367 / 720) <= 1
+        assert abs(wordbox["y"] + wordbox["height"] / 2 - picture["y"] - picture["height"] * 913 / 1280) <= 1
+        assert (wordbox["width"] + 5 * picture["width"] / 720) <= picture["width"] * 500 / 720 + 1
+        if evidence:
+            page.locator("#player-frame").screenshot(path=evidence / f"{device}-subtitle-{label}.png")
+
+    verify(.5, "rgb(255, 255, 255)", ["¿Dónde está la parada?"], "one-line")
+    verify(1.5, "rgb(255, 241, 175)", ["The next bus leaves at five.", "Please wait here."], "two-lines")
+    if device == "desktop":
+        press(page.get_by_role("button", name="全屏", exact=True))
+        page.wait_for_function("document.fullscreenElement?.id === 'player-frame'")
+        verify(1.5, "rgb(255, 241, 175)", ["The next bus leaves at five.", "Please wait here."], "fullscreen")
+        page.evaluate("document.exitFullscreen()")
+    split = page.evaluate(r"""() => {
+        const layout = window.productionSubtitleLayout;
+        const text = "¿Puedes decirme dónde está la parada del autobús? El servicio sale cada 15 minutos, pero hoy hay obras cerca de la plaza. Cuando llegues a la esquina, gira a la izquierda y sigue las señales hasta el puente.";
+        const stamps = text.match(/[\p{L}\p{N}]+/gu).map((_, i) => [i * 110, i * 110 + 90]);
+        const end = stamps.at(-1)[1];
+        const output = layout.format([{start:0, end, words:stamps, text, timing:"audio"}], layout.PORTRAIT, end);
+        return {text, output, measured:output.map(cue => cue.text.split("\n").map(line => layout.measure(line, 38)))};
+    }""")
+    assert len(split["output"]) >= 3
+    assert " ".join(cue["text"].replace("\n", " ") for cue in split["output"]) == split["text"]
+    assert all(len(widths) <= 2 and max(widths) <= 500 for widths in split["measured"])
+    assert all(a["end"] == b["start"] and a["end"] % 110 == 100
+               for a, b in zip(split["output"], split["output"][1:]))
+    assert all(cue["timing"] == "audio" for cue in split["output"])
+    with page.expect_download() as ready:
+        press(editor.get_by_role("button", name="导出 ASS"))
+    ass = ready.value.path().read_text(encoding="utf-8")
+    assert "PlayResX: 720\nPlayResY: 1280\nWrapStyle: 2" in ass
+    assert "Human,Arial,38,&H00FFFFFF" in ass and "Machine,Arial,38,&H00AFF1FF" in ass
+    assert r"{\an5\pos(367,913)}The next bus leaves at five.\NPlease wait here." in ass
+    if device == "desktop":
+        render_portrait_ass(ass, evidence)
+    press(editor.get_by_role("button", name="保存字幕"))
+    expect(page.locator("#subtitle-state")).to_contain_text("已保存")
+    press(dialog.get_by_role("button", name="关闭"))
+    press(cover)
+    press(page.get_by_role("button", name="字幕", exact=True))
+    expect(second).to_have_value("The next bus leaves at five.\nPlease wait here.")
+    expect(editor.get_by_role("combobox", name="第 2 条字幕声源")).to_have_value("machine")
+    press(dialog.get_by_role("button", name="关闭"))
+
+
+def render_portrait_ass(text, evidence):
+    import io
+    from PIL import Image
+
+    with TemporaryDirectory() as root:
+        file = Path(root) / "portrait.ass"
+        file.write_text(text, encoding="utf-8")
+        for width, height in ((720, 1280), (1080, 1920)):
+            rendered = []
+            for moment, code, label in ((5, (255, 255, 255), "human"), (15, (255, 241, 175), "machine")):
+                cmd = ["ffmpeg", "-v", "error", "-f", "lavfi", "-i", f"color=0x606060:s={width}x{height}:r=10:d=2.1",
+                       "-vf", f"ass={file},select=eq(n\\,{moment})", "-frames:v", "1", "-threads", "1",
+                       "-f", "image2pipe", "-vcodec", "png", "-"]
+                image = Image.open(io.BytesIO(subprocess.check_output(cmd))).convert("RGB")
+                region = image.crop((0, height // 2, width, height))
+                palette = list(region.getdata())
+                matching = Image.new("L", region.size)
+                matching.putdata([255 if max(abs(left - right) for left, right in zip(pixel, code)) < 22 else 0 for pixel in palette])
+                ink = matching.getbbox()
+                assert ink, (width, code)
+                x0, y0, x1, y1 = ink
+                scale = width / 720
+                rendered.append((y0 + y1) / 2)
+                assert abs((x0 + x1) / 2 - 367 * scale) <= 6 * scale, ink
+                assert abs((y0 + y1) / 2 + height / 2 - 913 * scale) <= 9 * scale, ink
+                assert x1 - x0 <= 500 * scale
+                if evidence:
+                    image.save(evidence / f"ass-{width}-{label}.png")
+            assert abs(rendered[1] - rendered[0]) <= 9 * width / 720
+
+
 def review_subtitles(page, press, cover, device, evidence):
     from playwright.sync_api import expect
 
@@ -806,6 +910,16 @@ def review_subtitles(page, press, cover, device, evidence):
     page.once("dialog", lambda confirmation: confirmation.dismiss())
     press(editor.get_by_role("button", name="从脚本提取"))
     expect(first).to_have_value(title)
+    press(page.locator("#subtitle-style summary"))
+    page.once("dialog", lambda confirmation: confirmation.accept())
+    press(editor.get_by_role("button", name="应用新版竖屏规范"))
+    expect(page.locator("#subtitle-y")).to_have_value("913")
+    expect(first).to_have_value(title)
+    page.once("dialog", lambda confirmation: confirmation.accept())
+    press(modal.get_by_role("button", name="关闭"))
+    press(cover)
+    press(toggle)
+    expect(page.locator("#subtitle-y")).to_have_value("1450")
     press(toggle)
     return title
 
@@ -962,10 +1076,20 @@ def accept_manual_and_results(origin, store, alice, bob, evidence, calls):
                 "href", f"{request_url}/jobs/{job}/media/{portrait}?download=1")
             if evidence:
                 modal.screenshot(path=evidence / f"{device}-result-player.png")
+            review_portrait_subtitles(page, press, covers.first, device, evidence)
+            stored = call(captions + portrait).json()
+            assert stored["style"]["layout"] == "portrait" and stored["cues"][1]["speaker_checked"]
+            with store.db() as conn:
+                historical = [{"start":0, "end":1000, "text":"A"}, {"start":1000, "end":2000, "text":"B"}]
+                conn.execute("INSERT OR REPLACE INTO job_subtitles VALUES (?, ?, 1, ?, ?)",
+                             (job, portrait, pack(historical), pack({"x":540, "y":1560, "size":60, "color":"#FFFFFF"})))
+            press(covers.first)
             caption_text = review_subtitles(page, press, covers.first, device, evidence)
             result = call(captions + portrait).json()
-            assert result["cues"][0] == {"start":101, "end":1200, "text":caption_text, "timing":"manual"}
-            assert result["style"] == {"x":600, "y":1450, "size":84, "color":"#FFEE44"}
+            assert {key:result["cues"][0][key] for key in ("start", "end", "text", "timing")} == {
+                "start":101, "end":1200, "text":caption_text, "timing":"manual"}
+            assert result["style"] == {"layout":"legacy", "x":600, "y":1450, "size":84,
+                                       "color":"#FFEE44", "machine_color":"#FFFFFF"}
             assert not call(captions + landscape).json()["cues"]
             call(captions + portrait, {"revision":0, "cues":[]}, 409)
             if mobile:

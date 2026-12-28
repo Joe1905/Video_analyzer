@@ -15,7 +15,8 @@ from production_auth import WorkbenchError
 
 MAX_CUES = 500
 MAX_TEXT_BYTES = 160_000
-DEFAULT_STYLE = {"x":540, "y":1560, "size":60, "color":"#FFFFFF"}
+LEGACY_STYLE = {"layout":"legacy", "x":540, "y":1560, "size":60, "color":"#FFFFFF", "machine_color":"#FFFFFF"}
+PORTRAIT_STYLE = {"layout":"portrait", "x":367, "y":913, "size":38, "color":"#FFFFFF", "machine_color":"#FFF1AF"}
 LOCAL_MODEL = Path("/workspace/data/model_cache/huggingface/hub/models--Systran--faster-whisper-small/"
                    "snapshots/536b0662742c02347bc0e980a01041f333bce120")
 LANGUAGES = {"英语":"en", "西语":"es", "中文":"zh", "普通话":"zh", "法语":"fr"}
@@ -23,19 +24,45 @@ LANGUAGES = {"英语":"en", "西语":"es", "中文":"zh", "普通话":"zh", "法
 
 def style(value):
     if value is None:
-        return DEFAULT_STYLE.copy()
+        return LEGACY_STYLE.copy()
     if not isinstance(value, dict):
         raise WorkbenchError("字幕样式无效", 422)
-    result = {}
-    for key, low, high in (("x", 0, 1080), ("y", 0, 1920), ("size", 18, 160)):
+    layout = value.get("layout", "legacy")
+    if layout not in ("legacy", "portrait"):
+        raise WorkbenchError("字幕版式无效", 422)
+    width, height = (720, 1280) if layout == "portrait" else (1080, 1920)
+    result = {"layout":layout}
+    for key, low, high in (("x", 0, width), ("y", 0, height), ("size", 18, 160)):
         field = value.get(key)
         if type(field) is not int or not low <= field <= high:
             raise WorkbenchError("字幕位置或字号超出允许范围", 422)
         result[key] = field
-    color = value.get("color")
-    if not isinstance(color, str) or not re.fullmatch(r"#[0-9a-fA-F]{6}", color):
-        raise WorkbenchError("字幕颜色须为六位十六进制颜色", 422)
-    return {**result, "color":color.upper()}
+    for key, default in (("color", None), ("machine_color", value.get("color") if layout == "legacy" else "#FFF1AF")):
+        color = value.get(key, default)
+        if not isinstance(color, str) or not re.fullmatch(r"#[0-9a-fA-F]{6}", color):
+            raise WorkbenchError("字幕颜色须为六位十六进制颜色", 422)
+        result[key] = color.upper()
+    return result
+
+
+def cue_metadata(cue, start, end, index):
+    speaker = cue.get("speaker", "unknown")
+    checked = cue.get("speaker_checked", False)
+    estimated = cue.get("estimated", False)
+    language = cue.get("language", "")
+    stamps = cue.get("words", [])
+    if (speaker not in ("person", "machine", "unknown") or type(checked) is not bool or type(estimated) is not bool
+            or not isinstance(language, str) or len(language) > 32
+            or not isinstance(stamps, list) or len(stamps) > 500):
+        raise WorkbenchError(f"第 {index} 条字幕的声源、语种或词时码无效", 422)
+    last = start
+    for pair in stamps:
+        if (not isinstance(pair, list) or len(pair) != 2 or any(type(ms) is not int for ms in pair)
+                or not last <= pair[0] <= pair[1] <= end):
+            raise WorkbenchError(f"第 {index} 条字幕的词时码超出区间", 422)
+        last = pair[0]
+    return {"speaker":speaker, "speaker_checked":checked and speaker != "unknown", "estimated":estimated,
+            "language":language, "words":stamps}
 
 
 def media_duration(video):
@@ -77,7 +104,7 @@ def validate(cues, duration):
         timing = cue.get("timing", "manual")
         if timing not in ("script", "audio", "manual", "imported"):
             raise WorkbenchError(f"第 {index} 条字幕的时码来源无效", 422)
-        result.append({"start":start, "end":end, "text":text, "timing":timing})
+        result.append({"start":start, "end":end, "text":text, "timing":timing, **cue_metadata(cue, start, end, index)})
     if size > MAX_TEXT_BYTES:
         raise WorkbenchError("字幕文字总量超过 160 KB", 422)
     return sorted(result, key=lambda cue: cue["start"])
@@ -103,14 +130,18 @@ def match_audio(cues, recognized, duration):
                 if (last <= start < end <= duration and abs(start - cue["start"]) <= 2500
                         and abs(end - cue["end"]) <= 3200
                         and [word[0] for word in span] == wanted and all(word[3] >= .55 for word in span)):
-                    options.append((start, end))
+                    options.append((start, end, [[word[1], min(word[2], end)] for word in span]))
         if len(options) == 1:
-            start, end = options[0]
-            result.append({**cue, "start":start, "end":end, "timing":"audio"})
+            start, end, stamps = options[0]
+            result.append({**cue, "start":start, "end":end, "timing":"audio", "words":stamps})
             last = end
         else:
             result.append(cue)
             last = max(last, cue["end"])
+    # Keep measured cues only where they and the necessary estimates form a sequential timeline.
+    for index in range(len(result) - 2, -1, -1):
+        if result[index]["timing"] == "audio" and result[index]["end"] > result[index + 1]["start"]:
+            result[index] = cues[index]
     return result
 
 
