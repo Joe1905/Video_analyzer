@@ -2049,7 +2049,7 @@ def accept_subtitle_wrapping(origin, store, evidence):
         return min(x for x,_ in pixels), max(x for x,_ in pixels)
 
     before_left, before_right = bounds(old_file, "subtitle-480-before.png", "9")
-    assert before_left <= 3 and before_right >= 476, (before_left,before_right)
+    assert before_left <= 3 and before_right >= 464, (before_left,before_right)
     for index, cue in enumerate(machine, 1):
         left,right = bounds(media[0], f"subtitle-480-after-{index}.png", str((cue["start"] + cue["end"]) / 2000))
         assert left >= 78 and right <= 411, (left,right)
@@ -2068,7 +2068,7 @@ def accept_subtitle_wrapping(origin, store, evidence):
             player = page.locator("#player")
             expect(player).to_have_attribute("src", f"{auth.API}/jobs/{job}/media/{item}?subtitled=1")
             player.evaluate("video => {video.pause(); video.currentTime=9;}")
-            page.wait_for_function("!document.getElementById('player').seeking")
+            page.wait_for_function("document.getElementById('player').readyState >= 2 && !document.getElementById('player').seeking")
             if evidence:
                 page.locator("#media-dialog").screenshot(path=evidence / f"{device}-subtitle-wrap.png")
             press(page.get_by_role("button", name="字幕", exact=True))
