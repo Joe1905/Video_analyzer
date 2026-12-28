@@ -1139,12 +1139,20 @@
     content.append(controls);
     openDialog("asset-actions-dialog");
   }
+  function availableVideoAccount(account) {
+    if (!account) return false;
+    if (account.mode === "mock") return true;
+    const directoryKey = account.id.replace(/^real-libtv-/, "libtv-cli-").replace(/^real-/, "");
+    const row = platformDirectory.find(platform => platform.id === account.platform)?.accounts.find(item => item.id === directoryKey);
+    const state = row?.state || account.authorization;
+    return (account.platform !== "libtv" || account.personal)
+      && !["unconnected", "expired", "disconnected", "team_required"].includes(state);
+  }
   function platformChanged() {
     const key = $("platform").value;
     const contract = app.platforms[key];
     const accounts = app.accounts.filter(item => item.platform === key);
-    const signedIn = item => !item.authorization || ["connected", "personal_connected"].includes(item.authorization);
-    const preferred = accounts.find(item => item.mode === "live" && signedIn(item)) || accounts.find(item => item.mode === "live");
+    const preferred = accounts.find(item => item.mode === "live" && availableVideoAccount(item)) || accounts.find(item => item.mode === "mock");
     options($("account"), accounts.map(item => [item.id, item.label + (item.mode === "live"
       ? item.personal ? " · 本人个人空间" : key === "libtv" ? " · 工作台不可生成" : " · 团队真实账号" : "")]), preferred?.id);
     options($("model"), contract.models);
@@ -1177,7 +1185,7 @@
     set("platform", settings?.platform);
     suggestedRefs = settings?.refs ? {platform:$("platform").value, ids:settings.refs} : undefined;
     platformChanged();
-    set("account", settings?.account);
+    if (availableVideoAccount(app.accounts.find(account => account.id === settings?.account))) set("account", settings.account);
     set("model", settings?.model);
     modelChanged(settings?.duration);
     set("duration", settings?.duration);

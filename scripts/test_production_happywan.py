@@ -7,6 +7,7 @@ import mimetypes
 import os
 import subprocess
 import threading
+import time
 import zipfile
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
@@ -1612,8 +1613,10 @@ def accept_collections(origin, store, evidence, calls):
                     "input_mode":"source", "schedule_mode":"normal", "revision":1, "refs":[reference],
                     "source_hash":auth.digest("私有历史正文隔离标记"), "account_label":"隔离历史账号", "budget":0,
                     "shots":[{"id":uid(), "raw":True, "prompt":"私有历史正文隔离标记"}]}
-        for data, remote, created in ((snapshot, ["fixture-accepted"], 10), (snapshot | {"ratio":"1:1"}, [], 11),
-                                      (snapshot | {"mode":"mock", "size":"1080p"}, ["fixture-mock"], 12)):
+        accepted_at = int(time.time()) - 3600
+        for data, remote, created in ((snapshot, ["fixture-accepted"], accepted_at),
+                                      (snapshot | {"ratio":"1:1"}, [], accepted_at + 1),
+                                      (snapshot | {"mode":"mock", "size":"1080p"}, ["fixture-mock"], accepted_at + 2)):
             conn.execute("INSERT INTO jobs VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
                          (uid(), *store.principal(user), project["id"], pack(data), uid(),
                           pack([{"id":uid(), "shot":data["shots"][0]["id"], "sample":1, "remote":remote,
@@ -1642,7 +1645,7 @@ def accept_collections(origin, store, evidence, calls):
         defaults = bootstrap["generation_defaults"]
         assert defaults["video"] == {"platform":"vidu", "model":"happywan", "size":"480p", "ratio":"9:16", "count":1,
                                      "account":history_account["id"], "refs":[board], "schedule_mode":"normal", "duration_mode":"auto"}
-        assert defaults["created"] == 10 and defaults["script"] is None
+        assert defaults["created"] == accepted_at and defaults["script"] is None
         assert "私有历史正文隔离标记" not in pack(defaults) and history_account["binding"] not in pack(defaults)
         assert api("/bootstrap", current=outsider)["generation_defaults"] is None
         editing = {"title":"集合 API 验收", "entries":[{"text":"总时长：6 秒\n选中的原文", "checked":True},
@@ -1657,12 +1660,32 @@ def accept_collections(origin, store, evidence, calls):
         quote = api("/plans", {"collection":key, "collection_revision":1, "entries":["tampered body"]})
         assert len(quote["spec"]["shots"]) == 1 and quote["spec"]["shots"][0]["prompt"] == editing["entries"][0]["text"]
         assert quote["spec"]["shots"][0]["duration"] == 6 and quote["quantity"] == 1
+        submitted = api("/jobs", {"plan":quote["id"], "budget":0, "confirm":True})
+        assert len(submitted["items"]) == 1 and submitted["spec"]["shots"][0]["prompt"] == editing["entries"][0]["text"]
+        assert api("/jobs", {"plan":quote["id"], "budget":0, "confirm":True})["id"] == submitted["id"]
+        stale_quote = api("/plans", {"collection":key, "collection_revision":1})
         api("/collections", editing | {"id":key, "revision":1, "title":"集合更新"})
         api("/collections", editing | {"id":key, "revision":1}, status=409)
-        api("/jobs", {"plan":quote["id"], "budget":0, "confirm":True}, status=409)
+        api("/jobs", {"plan":stale_quote["id"], "budget":0, "confirm":True}, status=409)
 
         with sync_playwright() as playwright:
             browser = playwright.chromium.launch(headless=True, args=["--no-sandbox"])
+            peer = browser.new_context()
+            peer.add_cookies([{"name":auth.LAN_SESSION, "value":outsider, "domain":urlsplit(origin).hostname,
+                               "path":auth.API, "httpOnly":True, "sameSite":"Strict"}])
+            peer.route("**/*", lambda route: route.continue_() if route.request.url.startswith(origin + "/") else route.abort())
+            empty_page = peer.new_page()
+            empty_page.goto(origin + auth.PAGE)
+            empty_page.get_by_role("tab", name="视频制作").click()
+            expect(empty_page.locator("#render-empty")).to_contain_text("新建或打开制作集合")
+            expect(empty_page.locator("#collection-select option")).to_have_count(1)
+            empty_page.get_by_role("button", name="新建集合").click()
+            empty_page.locator("#collection-name").fill("无项目集合")
+            empty_page.get_by_role("button", name="创建集合").click()
+            expect(empty_page.locator("#collection-title")).to_have_value("无项目集合")
+            expect(empty_page.locator("#video-default-source")).to_contain_text("没有可复用的实际接单")
+            expect(empty_page.locator("#size")).to_have_value("480p")
+            peer.close()
             for mobile in (False, True):
                 device = "mobile" if mobile else "desktop"
                 context = browser.new_context(viewport={"width":390 if mobile else 1440, "height":900},
@@ -1686,7 +1709,7 @@ def accept_collections(origin, store, evidence, calls):
                 expect(page.locator("#size")).to_have_value("480p")
                 expect(page.locator("#duration-mode")).to_have_value("auto")
                 expect(page.locator("#duration")).not_to_have_value("29")
-                expect(page.locator("#reference-list").get_by_role("checkbox", name="画板 1.png")).to_be_checked()
+                expect(page.locator(f"#reference-list input[value='{board}']")).to_be_checked()
                 page.locator("#account").select_option("mock-vidu")
                 page.locator("#generation-batch-files").set_input_files([
                     {"name":"集合甲.txt","mimeType":"text/plain","buffer":b"Duration: 6 s\nOriginal A"},
@@ -1699,6 +1722,7 @@ def accept_collections(origin, store, evidence, calls):
                 press(page.get_by_role("button", name="保存集合"))
                 expect(page.locator("#collection-state")).to_have_text("已保存")
                 if evidence:
+                    page.locator("#render-view > section").first.screenshot(path=evidence / f"{device}-collection-name.png")
                     page.locator("#generation").screenshot(path=evidence / f"{device}-collection-editor.png")
                 page.reload()
                 press(page.get_by_role("tab", name="视频制作"))
