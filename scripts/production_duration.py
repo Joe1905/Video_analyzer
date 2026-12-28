@@ -9,9 +9,10 @@ from production_auth import WorkbenchError
 
 MAX_ITEMS = 6
 CLOCK = r"(?:\d{1,3}:){0,2}\d{1,4}(?:[.,]\d{1,3})?"
-TOTAL = re.compile(rf"(?:总\s*时长|全片时长|成片时长|overall\s+duration|total\s+(?:duration|runtime)|duraci[oó]n\s+total)"
+TOTAL = re.compile(rf"(?:总\s*时长|全片时长|成片时长|视频时长|overall\s+duration|total\s+(?:duration|runtime)|duraci[oó]n\s+total"
+                   r"|^\s*(?:时长|duration|duraci[oó]n)\s*(?=[:：=]))"
                    rf"\s*[:：=]?\s*(?:约|about\s+)?(?P<duration>{CLOCK})\s*(?:秒|s(?:ec(?:onds?)?)?|segundos?)?",
-                   re.I)
+                   re.I | re.M)
 RANGE = re.compile(rf"(?m)^[ \t]*(?:[-*]\s+)?(?:\[|【)?[ \t]*(?P<start>{CLOCK})[ \t]*(?:秒|s)?[ \t]*"
                    rf"(?:-->|[-–—~～]|至|到)[ \t]*(?P<end>{CLOCK})(?P<unit>[ \t]*(?:秒|s\b|segundos?\b))?"
                    r"(?=$|[ \t\]】）(:：,，;；。])", re.I)

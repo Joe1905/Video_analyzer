@@ -200,15 +200,15 @@
     chooseAssetFolder(app.default_asset_product);
     options($("platform"), Object.entries(app.platforms).map(([key, value]) => [key, value.label]), app.live ? "jimeng" : "libtv");
     options($("ratio"), app.ratios, "9:16");
+    showView("library");
     platformChanged();
+    const initialSelection = selection;
     drawProjects();
     await Promise.all([refreshAssets(), loadPlatformStatus()]);
-    if (app.projects.length) await loadProject(app.projects[0].id);
-    if (location.hash === "#libtv-accounts") {
+    if (selection === initialSelection && app.projects.length) await loadProject(app.projects[0].id);
+    if (view === "library" && location.hash === "#libtv-accounts") {
       platformFocus = "libtv";
       showView("platforms");
-    } else {
-      showView("library");
     }
   }
   async function loadPeople(container) {
@@ -341,6 +341,8 @@
   }
   function clearProject() {
     ++selection;
+    ++generationPreviewSequence;
+    clearTimeout(generationPreviewTimer);
     closePreview();
     project = plan = undefined;
     shots = jobs = [];

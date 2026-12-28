@@ -1584,7 +1584,8 @@ class Workbench:
 
     @staticmethod
     def manuscript_keys(spec):
-        shared = {key: spec.get(key) for key in ("project", "platform", "binding", "mode", "model", "ratio", "size", "refs", "count")}
+        shared = {key: spec.get(key) for key in ("project", "platform", "binding", "mode", "model", "ratio", "size", "count")}
+        shared["refs"] = [[ref["id"], ref["blob"], ref["kind"]] for ref in spec["refs"]]
         return {auth.digest(pack({**shared, "duration":shot.get("duration", spec["duration"]), "prompt":shot["prompt"]}))
                 for shot in spec["shots"]}
 
