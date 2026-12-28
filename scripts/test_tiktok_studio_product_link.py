@@ -44,28 +44,37 @@ def main() -> None:
         page = browser.new_page()
         page.route("**/*", lambda route: route.abort())
         try:
-            page.set_content(f"""
-                <p>{label}</p>
-                <button onclick="document.querySelector('[role=dialog]').hidden=false">Add link</button>
-                <div role="dialog" hidden>
-                  <h2>Add product links</h2>
-                  <table><tr><td>{product_id}0</td><td>Wrong product</td></tr>
-                  <tr><td>{product_id}</td><td><input type="radio"></td></tr></table>
-                  <button onclick="document.querySelector('#detail').hidden=false">Next</button>
-                  <div id="detail" hidden>
-                    <p>Product name will appear on your video</p>
-                    <p>{label}</p>
-                    <input value="{label}">
-                    <button onclick="document.querySelector('[role=dialog]').hidden=true;
-                      const tag=document.createElement('span');
-                      tag.textContent=document.querySelector('#detail input').value;
-                      document.body.appendChild(tag)">Add</button>
-                  </div>
-                </div>
-            """)
-            assert publish._add_product_link(page, jobs[0]["product_link"], Path(directory)) is False
-            assert page.locator("input[type=radio]").is_checked()
-            assert page.get_by_text(label, exact=True).filter(visible=True).count() == 2
+            for default_name, linked_name in (
+                (label, label),
+                ("360° Spinning Lightsaber Toy,", "360 Spinning Lightsaber Toy"),
+                ("360° Spinning Toy, Red & Blue X Pack", "360 Spinning Toy, Red & Blue X"),
+            ):
+                page.set_content(f"""
+                    <p>{linked_name}</p>
+                    <div id="caption" contenteditable="true">Video caption: {default_name}</div>
+                    <button onclick="document.querySelector('[role=dialog]').hidden=false">Add link</button>
+                    <div role="dialog" hidden>
+                      <h2>Add product links</h2>
+                      <table><tr><td>{product_id}0</td><td>Wrong product</td></tr>
+                      <tr><td>{product_id}</td><td><input type="radio"></td></tr></table>
+                      <button onclick="document.querySelector('#detail').hidden=false">Next</button>
+                      <div id="detail" hidden>
+                        <p>Product name will appear on your video</p>
+                        <p>{default_name}</p>
+                        <input value="{default_name}" maxlength="30">
+                        <button onclick="const name=document.querySelector('#detail input').value;
+                          if(name.includes('°') || name.length > 30) return;
+                          document.querySelector('[role=dialog]').hidden=true;
+                          const tag=document.createElement('span');
+                          tag.textContent=name;
+                          document.body.appendChild(tag)">Add</button>
+                      </div>
+                    </div>
+                """)
+                assert publish._add_product_link(page, jobs[0]["product_link"], Path(directory)) is False
+                assert page.locator("input[type=radio]").is_checked()
+                assert page.get_by_text(linked_name, exact=True).filter(visible=True).count() == 2
+                assert page.locator("#caption").inner_text() == f"Video caption: {default_name}"
 
             # An existing description, hidden label, or shared title prefix is not a new binding.
             page.set_content(f"<p>{label}</p><span hidden>{label}</span><p>{label} OTHER</p>")
@@ -78,7 +87,7 @@ def main() -> None:
             assert publish._wait_for_linked_product(page, label, 10) is None
             page.set_content(f"<table><tr><td>{product_id}0</td></tr></table>")
             assert publish._find_product_row(page, product_id) is None
-            print("PASS: catalog deletion preserves queued and retryable jobs, exact ID binding and renamed labels")
+            print("PASS: exact ID binding, sanitized product labels, preserved captions and queued jobs")
         finally:
             browser.close()
 
