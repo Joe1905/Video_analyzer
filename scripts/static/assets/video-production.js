@@ -29,6 +29,10 @@
     library:"M4 5h6v6H4zm10 0h6v6h-6zM4 14h6v5H4zm10 0h6v5h-6z",
     folder:"M3 7h7l2 2h9v10H3z",
     play:"m9 6 10 6-10 6z",
+    generate:"M13 6H4v12h9zm0 4 6-3v10l-6-3m5-10h4m-2-2v4",
+    copy:"M8 8h12v12H8zM16 8V4H4v12h4",
+    download:"M12 4v11m-4-4 4 4 4-4M4 15v5h16v-5",
+    wand:"m4 19 11-11 3 3L7 22zm8-8 3 3m4-12v4m-2-2h4M7 4v4M5 6h4m12 9v4m-2-2h4",
     plus:"M12 5v14M5 12h14",
     close:"m6 6 12 12M18 6 6 18",
     upload:"M12 15V4m-4 4 4-4 4 4M4 15v4h16v-4",
@@ -638,6 +642,14 @@
     link.click();
     setTimeout(() => URL.revokeObjectURL(url), 1000);
   }
+  function segmentAction(glyph, label, listener) {
+    const control = button("", listener);
+    control.className = "happywan-action";
+    control.title = label;
+    control.setAttribute("aria-label", label);
+    control.append(icon(glyph));
+    return control;
+  }
   function drawHappywanResults(output, changed) {
     const results = $("happywan-results");
     results.hidden = !output;
@@ -647,10 +659,12 @@
     output.parts.forEach((part, index) => {
       const card = node("article", undefined, "inspector happywan-part");
       const header = node("div", undefined, "section-heading");
-      const actions = node("div", undefined, "actions");
+      const actions = node("div", undefined, "happywan-actions");
+      actions.setAttribute("role", "group");
+      actions.setAttribute("aria-label", "第 " + (index + 1) + " 段操作");
       header.append(node("h3", "第 " + (index + 1) + " 段 · " + part.seconds + " 秒"), actions);
       if (!part.unavailable) {
-        actions.append(button("用于生成", () => {
+        actions.append(segmentAction("generate", "用于生成", () => {
           generationInput("prompt");
           $("platform").value = "vidu";
           platformChanged();
@@ -660,20 +674,16 @@
           $("ratio").value = output.settings.ratio;
           drawRefs();
           showView("render", true);
-        }), button("复制本段", () => copyPrompt(part.text)), button("保存本段", () => downloadPrompt(part.text, index + 1)));
+        }), segmentAction("copy", "复制本段", () => copyPrompt(part.text)),
+        segmentAction("download", "保存本段", () => downloadPrompt(part.text, index + 1)));
       }
-      if (app.text_live && !part.unavailable) actions.append(button("修订本段", () => {
+      if (app.text_live && !part.unavailable) actions.append(segmentAction("wand", "修订本段", () => {
         happywanTarget = index + 1;
         $("happywan-revision-form").reset();
         $("happywan-revision-title").textContent = "修订第 " + happywanTarget + " 段";
         openDialog("happywan-revision-dialog");
       }));
-      const edit = button("", () => openHappywanEdit(index + 1));
-      edit.className = "icon-button";
-      edit.title = "手动编辑";
-      edit.setAttribute("aria-label", "手动编辑");
-      edit.append(icon("pencil"));
-      actions.append(edit);
+      actions.append(segmentAction("pencil", "手动编辑", () => openHappywanEdit(index + 1)));
       card.append(header);
       if (part.unavailable) card.append(node("p", "本段引用的素材已失效，请重新选择素材构建。", "muted"));
       if (part.uploads.length) card.append(node("p", part.uploads.map(ref => ref.tag + " " + ref.name).join(" · "), "muted"));
@@ -714,7 +724,7 @@
     if (app !== draft.workspace || project?.id !== draft.id || project.head !== revision) return;
     if (happywanEdit === draft) $("happywan-edit-dialog").close();
     showProject(detail);
-    $("happywan-results").querySelectorAll(".icon-button")[segment - 1]?.focus({preventScroll:true});
+    $("happywan-results").querySelectorAll('.happywan-action[aria-label="手动编辑"]')[segment - 1]?.focus({preventScroll:true});
     message("手动编辑已保存为新版本");
   });
   function drawHappywanInputs() {

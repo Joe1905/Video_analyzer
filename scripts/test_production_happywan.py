@@ -1014,13 +1014,47 @@ def accept_manual_and_results(origin, store, alice, bob, evidence, calls):
             original = rendered[0]["text"]
             updated = original.replace("「A」", "「Hola」")
             expect(cards).to_have_count(2)
+            labels = ["用于生成", "复制本段", "保存本段", "修订本段", "手动编辑"]
+            for part in cards.all():
+                controls = part.locator(".happywan-actions button")
+                assert controls.evaluate_all("(buttons) => buttons.map(button => button.getAttribute('aria-label'))") == labels
+                for label, control in zip(labels, controls.all()):
+                    expect(control).to_have_attribute("title", label)
+                    expect(control).to_have_text("")
+                    expect(control.locator(":scope > svg[aria-hidden=true] path")).to_have_count(1)
+                dimensions, appearances, paths = part.evaluate("""card => {
+                    const controls = [...card.querySelectorAll(".happywan-action")];
+                    const boundary = card.getBoundingClientRect();
+                    return [controls.map(button => {
+                        const {width, height, y, left, right} = button.getBoundingClientRect();
+                        return [width, height, y, left >= boundary.left && right <= boundary.right];
+                    }), controls.map(button => {
+                        const style = getComputedStyle(button);
+                        return [style.backgroundColor, style.borderTopWidth, style.boxShadow];
+                    }), controls.map(button => button.querySelector("path").getAttribute("d"))];
+                }""")
+                assert len({row[2] for row in dimensions}) == 1
+                assert all(width == height == 44 and within for width, height, _, within in dimensions)
+                assert appearances == [["rgba(0, 0, 0, 0)", "0px", "none"]] * len(labels)
+                assert len(set(paths)) == len(labels)
+            if evidence:
+                cards.first.locator(".section-heading").screenshot(path=evidence / f"{device}-segment-toolbar.png")
             pencil = cards.first.get_by_role("button", name="手动编辑")
-            expect(pencil.locator("svg[aria-hidden=true]")).to_have_count(1)
+            revise = cards.first.get_by_role("button", name="修订本段")
             if mobile:
-                press(cards.first.get_by_role("button", name="修订本段"))
+                press(revise)
                 press(page.locator("#happywan-revision-manual"))
             else:
-                press(pencil)
+                revise.focus()
+                expect(revise).to_be_focused()
+                page.keyboard.press("Enter")
+                expect(page.locator("#happywan-revision-dialog")).to_be_visible()
+                page.keyboard.press("Escape")
+                revise.focus()
+                page.keyboard.press("Tab")
+                expect(pencil).to_be_focused()
+                assert pencil.evaluate("(control) => getComputedStyle(control).outlineWidth") == "2px"
+                page.keyboard.press("Enter")
             editor = page.locator("#happywan-edit-dialog")
             textarea = editor.locator("textarea")
             expect(textarea).to_have_value(original)
@@ -1038,15 +1072,16 @@ def accept_manual_and_results(origin, store, alice, bob, evidence, calls):
                 editor.screenshot(path=evidence / f"{device}-manual-editor.png")
             press(editor.get_by_role("button", name="保存新版本"))
             expect(editor).to_be_hidden()
+            expect(pencil).to_be_focused()
             assert cards.first.locator("pre").text_content() == updated
             assert cards.nth(1).locator("pre").text_content() == rendered[1]["text"]
             call(path + "/happywan-edit", payload, 409)
             with page.expect_download() as saved:
                 press(cards.first.get_by_role("button", name="保存本段"))
             assert saved.value.path().read_text(encoding="utf-8") == updated
-            if not mobile:
-                press(cards.first.get_by_role("button", name="复制本段"))
-                assert page.evaluate("navigator.clipboard.readText()") == updated
+            press(cards.first.get_by_role("button", name="复制本段"))
+            expect(page.locator("#notice")).to_have_text("已复制提示词")
+            assert page.evaluate("navigator.clipboard.readText()") == updated
             page.reload()
             press(page.locator("#tab-story"))
             expect(cards.first.locator("pre")).to_contain_text("「Hola」")

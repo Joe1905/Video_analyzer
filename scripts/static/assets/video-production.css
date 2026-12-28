@@ -314,10 +314,9 @@ button.dialog-close .icon { width: 20px; height: 20px; }
   #media-dialog[data-subtitle-editor] .media-view { position: sticky; top: 58px; z-index: 3; padding-bottom: 8px; background: var(--paper); }
   #media-dialog[data-subtitle-editor] video { max-height: 32dvh; }
 }
-#happywan-edit-dialog button, .happywan-part .icon-button { min-height: 44px; }
+#happywan-edit-dialog button { min-height: 44px; }
 #happywan-edit-dialog { width: min(820px, calc(100% - 20px)); }
 #happywan-edit-text { max-height: 54dvh; font-size: 16px; line-height: 1.6; }
-.happywan-part .icon-button { min-width: 44px; }
 .dialog-actions { justify-content: flex-end; }
 #asset-actions-content { display: grid; gap: 8px; margin-top: 8px; }
 #history-dialog { width: min(850px, calc(100% - 20px)); }
@@ -381,6 +380,14 @@ button.dialog-close .icon { width: 20px; height: 20px; }
 .happywan-editor form, #happywan-pricing { display: grid; gap: 12px; }
 .happywan-editor h3 { margin: 0 0 12px; }
 .happywan-part .section-heading { flex-wrap: wrap; }
+.happywan-actions { display: flex; flex-wrap: nowrap; align-items: center; margin-inline-start: auto; }
+button.happywan-action {
+  width: 44px; height: 44px; min-height: 44px; padding: 0; flex: none;
+  border: 0; background: transparent; box-shadow: none;
+}
+button.happywan-action:hover, button.happywan-action:active { color: var(--accent); }
+button.happywan-action:active .icon { transform: scale(.88); }
+button.happywan-action .icon { width: 20px; height: 20px; }
 .happywan-part pre { white-space: pre-wrap; overflow-wrap: anywhere; line-height: 1.7; font: inherit; margin-bottom: 0; }
 #legacy-editor { padding: 12px; }
 #legacy-editor > .actions { padding-block: 12px; }
