@@ -449,6 +449,7 @@ def accept_browser(origin, video, evidence):
         page.get_by_role("button", name="新建", exact=True).click()
         page.locator("#title").fill("浏览器验收占位")
         page.get_by_role("button", name="建立草稿").click()
+        page.locator("#tab-story").click()
         expect(page.locator("#project-title")).to_have_text("浏览器验收占位")
         expect(page.locator("#legacy-editor")).to_be_hidden()
         page.locator("#happywan-topic").fill("选题占位")
@@ -545,7 +546,7 @@ def accept_project_icons(origin, evidence):
             title = "手机图标验收" if mobile else "桌面图标验收"
             page.locator("#title").fill(title)
             press(page.get_by_role("button", name="建立草稿"))
-            expect(page.locator("#project-title")).to_have_text(title)
+            expect(page.locator("#production-context")).to_contain_text(title)
             if mobile:
                 press(page.locator("#project-toggle"))
             page.locator("#project-search").fill(title)
@@ -566,7 +567,7 @@ def accept_project_icons(origin, evidence):
             expect(page.locator("#edit-project-dialog")).to_be_visible()
             page.locator("#edit-project-title").fill(title + "改名")
             press(page.get_by_role("button", name="保存资料", exact=True))
-            expect(page.locator("#project-title")).to_have_text(title + "改名")
+            expect(page.locator("#production-context")).to_contain_text(title + "改名")
             if not mobile:
                 edit.focus()
                 page.keyboard.press("Tab")
@@ -623,7 +624,7 @@ def accept_dialog_icons(origin, store, evidence):
             press(page.get_by_role("button", name="测试工作区", exact=True))
             expect(page.locator("#open-upload")).to_be_visible()
             ids = page.locator("dialog:has(button.dialog-close)").evaluate_all("(dialogs) => dialogs.map(dialog => dialog.id)")
-            assert len(ids) == 15 and page.locator("button[data-close]").count() == len(ids) + 2
+            assert len(ids) == 16 and page.locator("button[data-close]").count() == len(ids) + 2
             for key in ids:
                 dialog = page.locator("#" + key)
                 dialog.evaluate("(dialog) => dialog.showModal()")
@@ -682,7 +683,7 @@ def accept_dialog_icons(origin, store, evidence):
             expect(page.locator("#logout")).to_have_text("退出")
             context.close()
         browser.close()
-    print("PASS 15 SVG close controls at original sizes, desktop keyboard, mobile taps, upload, image and mock authorization")
+    print("PASS 16 SVG close controls at original sizes, desktop keyboard, mobile taps, upload, image and mock authorization")
 
 
 def review_portrait_subtitles(page, press, cover, device, evidence):
@@ -1109,7 +1110,10 @@ def accept_manual_and_results(origin, store, alice, bob, evidence, calls):
             press(page.locator("#tab-story"))
             expect(cards.first.locator("pre")).to_contain_text("「Hola」")
             press(cards.first.get_by_role("button", name="用于生成"))
+            page.locator("#platform").select_option("vidu")
+            page.locator("#model").select_option("happywan")
             page.locator("#account").select_option("mock-vidu")
+            page.locator("#generation-batch-rows input[type=checkbox]").first.uncheck()
             press(page.get_by_role("button", name="查看报价与确认单"))
             plan = page.locator("#confirm-dialog")
             expect(plan).to_be_visible()
@@ -1183,7 +1187,7 @@ def accept_manual_and_results(origin, store, alice, bob, evidence, calls):
             if not mobile:
                 peer = context.new_page()
                 peer.goto(origin + auth.PAGE)
-                press(page.locator("#tab-render"))
+                press(page.locator("#projects").get_by_role("button", name=project["title"]))
                 press(covers.first)
                 expect(modal).to_be_visible()
                 press(peer.locator("#switch-person"))
@@ -1302,7 +1306,7 @@ def accept_source_files_and_direct(origin, store, alice, bob, evidence, calls):
             geometry = """() => {
                 const pane = document.querySelector(".sidebar").getBoundingClientRect();
                 const main = document.querySelector(".studio-main").getBoundingClientRect();
-                const buttons = [...document.querySelectorAll(".project-button")].map(button => button.getBoundingClientRect());
+                const buttons = [...document.querySelectorAll("#projects .project-button")].map(button => button.getBoundingClientRect());
                 if (buttons.some(rect => rect.right > pane.right || rect.left < pane.left)) throw new Error("Project overflow");
                 return [main.x, main.width, ...buttons.map(rect => rect.width)];
             }"""
@@ -1340,8 +1344,9 @@ def accept_source_files_and_direct(origin, store, alice, bob, evidence, calls):
             press(page.locator("#new-project"))
             page.locator("#title").fill("浏览器导入原稿 " + device)
             press(creator.get_by_role("button", name="建立草稿"))
+            press(page.locator("#tab-story"))
             press(page.get_by_role("button", name="用原稿生成"))
-            expect(page.locator("#generation-input")).to_have_value("source")
+            expect(page.get_by_role("textbox", name="文案 1", exact=True)).to_have_value("中文\nEnglish\n¿Español?")
             press(page.get_by_role("button", name="查看报价与确认单"))
             confirm = page.locator("#confirm-dialog")
             expect(confirm).to_be_visible()
@@ -1499,11 +1504,12 @@ def accept_generation_batches(origin, store, alice, bob, evidence, calls):
             if mobile:
                 press(page.locator("#project-toggle"))
             press(page.get_by_role("button", name=empty["title"], exact=True))
+            press(page.locator("#tab-story"))
             expect(page.locator("#project-title")).to_have_text(empty["title"])
             press(page.get_by_role("button", name="已有失败草稿"))
             expect(page.locator("#happywan-saved-drafts")).to_contain_text("当前脚本版本没有失败草稿")
             page.locator("#happywan-failed-list-dialog .dialog-close").click()
-            press(page.locator("#tab-render"))
+            press(page.get_by_role("button", name=empty["title"], exact=True))
             expect(page.locator("#jobs")).to_contain_text("当前项目暂无生成任务")
             expect(page.locator("#generation-batch-summary")).to_contain_text("还没有文案")
             expect(page.locator("#generation-quote")).to_be_disabled()
@@ -1512,6 +1518,7 @@ def accept_generation_batches(origin, store, alice, bob, evidence, calls):
             if evidence:
                 page.locator("#render-layout").screenshot(path=evidence / f"{device}-batch-empty.png")
             press(page.get_by_role("button", name=current["title"], exact=True))
+            press(page.locator("#tab-story"))
             press(page.get_by_role("button", name="用原稿生成"))
             page.locator("#platform").select_option("vidu")
             page.locator("#model").select_option("happywan")
@@ -1526,8 +1533,8 @@ def accept_generation_batches(origin, store, alice, bob, evidence, calls):
             expect(page.locator("#size")).to_have_value("720p")
             page.locator("#platform").select_option("vidu")
             expect(board_check).not_to_be_checked()
-            page.locator("#generation-input").select_option("batch")
             page.locator("#model").select_option("happywan")
+            board_check.check()
             expect(board_check).to_be_checked()
             page.locator("#generation-batch-files").set_input_files([
                 {"name":"第一条.txt","mimeType":"text/plain","buffer":first.encode()},
@@ -1540,8 +1547,7 @@ def accept_generation_batches(origin, store, alice, bob, evidence, calls):
             press(page.get_by_text("粘贴多条文案", exact=True))
             page.locator("#generation-batch-paste").fill(third + "\n===下一条===\n" + first)
             press(page.get_by_role("button", name="加入本批次"))
-            expect(page.locator("#generation-batch-summary")).to_contain_text("4 条")
-            press(page.get_by_role("button", name="移除文案 4"))
+            expect(page.locator("#generation-batch-summary")).to_contain_text("3 条")
             press(page.get_by_role("button", name="移除文案 3"))
             expect(page.locator("#generation-batch-rows")).to_contain_text("自动匹配 15 秒")
             page.locator("#duration-mode").select_option("manual")
@@ -1676,18 +1682,18 @@ def accept_collections(origin, store, evidence, calls):
             peer.route("**/*", lambda route: route.continue_() if route.request.url.startswith(origin + "/") else route.abort())
             empty_page = peer.new_page()
             empty_page.goto(origin + auth.PAGE)
-            empty_page.get_by_role("tab", name="视频制作").click()
-            expect(empty_page.locator("#render-empty")).to_contain_text("新建或打开制作集合")
-            expect(empty_page.locator("#collection-select option")).to_have_count(1)
-            empty_page.get_by_role("button", name="新建集合").click()
-            empty_page.locator("#collection-name").fill("无项目集合")
-            empty_page.get_by_role("button", name="创建集合").click()
-            expect(empty_page.locator("#collection-title")).to_have_value("无项目集合")
-            expect(empty_page.locator("#video-default-source")).to_contain_text("没有可复用的实际接单")
-            expect(empty_page.locator("#size")).to_have_value("480p")
+            empty_page.get_by_role("link", name="生成文案").click()
+            expect(empty_page.locator("#story-empty")).to_be_visible()
+            empty_page.get_by_role("link", name="平台与账号").click()
+            expect(empty_page.locator("#platform-view")).to_be_visible()
+            empty_page.get_by_role("link", name="素材库").click()
+            expect(empty_page.locator("#assets")).to_be_visible()
+            assert api("/originals", current=outsider) == []
             peer.close()
             for mobile in (False, True):
                 device = "mobile" if mobile else "desktop"
+                target = store.create(user, {"title":"视频项目 " + device})
+                api("/projects/" + target["id"] + "/production", current=outsider, status=404)
                 context = browser.new_context(viewport={"width":390 if mobile else 1440, "height":900},
                                               is_mobile=mobile, has_touch=mobile)
                 context.add_cookies([{"name":auth.LAN_SESSION, "value":token, "domain":urlsplit(origin).hostname,
@@ -1695,13 +1701,33 @@ def accept_collections(origin, store, evidence, calls):
                 context.route("**/*", lambda route: route.continue_() if route.request.url.startswith(origin + "/") else route.abort())
                 page = context.new_page()
                 press = lambda locator: locator.tap() if mobile else locator.click()
+                errors = []
+                page.on("pageerror", lambda error: errors.append(str(error)))
                 page.goto(origin + auth.PAGE)
-                press(page.get_by_role("tab", name="视频制作"))
-                press(page.get_by_role("button", name="新建集合"))
-                title = "独立制作集合 " + device
-                page.locator("#collection-name").fill(title)
-                press(page.get_by_role("button", name="创建集合"))
-                expect(page.locator("#collection-title")).to_have_value(title)
+                nav = page.locator(".sidebar #workbench-navigation")
+                expect(nav.get_by_role("link")).to_have_count(3)
+                assert page.locator("#work-tabs, #collection-select, #generation-input").count() == 0
+                if mobile:
+                    press(page.locator("#project-toggle"))
+                press(nav.get_by_role("link", name="生成文案"))
+                page.locator("#story-project").select_option(project["id"])
+                expect(page.locator("#happywan-results pre")).to_have_text(saved_part["text"])
+                raw = "总时长：8.4 秒\n原稿第一行 " + device + "\n原稿第二行"
+                press(page.get_by_role("button", name="查看或编辑原稿"))
+                source = page.locator("#source-dialog")
+                source.locator("#source-text").fill(raw)
+                press(source.get_by_role("button", name="保存原稿"))
+                expect(source).to_be_hidden()
+                page.locator("#happywan-topic").fill("尚未保存的选题")
+                destination = page.get_by_role("button", name=target["title"], exact=True)
+                page.once("dialog", lambda confirmation: confirmation.dismiss())
+                press(destination)
+                expect(page.locator("#story-view")).to_be_visible()
+                expect(page.locator("#happywan-topic")).to_have_value("尚未保存的选题")
+                page.once("dialog", lambda confirmation: confirmation.accept())
+                press(destination)
+                expect(page.locator("#production-context")).to_contain_text(target["title"])
+                expect(destination).to_have_attribute("aria-current", "true")
                 expect(page.locator("#video-default-source")).to_contain_text("实际接单")
                 expect(page.locator("#platform")).to_have_value("vidu")
                 expect(page.locator("#account")).to_have_value(history_account["id"])
@@ -1710,47 +1736,68 @@ def accept_collections(origin, store, evidence, calls):
                 expect(page.locator("#duration-mode")).to_have_value("auto")
                 expect(page.locator("#duration")).not_to_have_value("29")
                 expect(page.locator(f"#reference-list input[value='{board}']")).to_be_checked()
-                page.locator("#account").select_option("mock-vidu")
-                page.locator("#generation-batch-files").set_input_files([
-                    {"name":"集合甲.txt","mimeType":"text/plain","buffer":b"Duration: 6 s\nOriginal A"},
-                    {"name":"集合乙.md","mimeType":"text/markdown","buffer":b"Duration: 8 s\nOriginal B"},
-                ])
-                expect(page.locator("#generation-batch-summary")).to_contain_text("已勾选 2 条")
-                press(page.get_by_role("checkbox", name="全选文案"))
-                expect(page.locator("#generation-quote")).to_be_disabled()
-                press(page.locator("#generation-batch-rows").get_by_role("checkbox").first)
-                press(page.get_by_role("button", name="保存集合"))
-                expect(page.locator("#collection-state")).to_have_text("已保存")
+                importer = page.locator("#production-import-dialog")
+                press(page.get_by_role("button", name="导入原稿", exact=True))
+                record = importer.locator("article").filter(has_text=project["title"])
+                press(record.get_by_text("预览原稿"))
+                expect(record.locator("pre")).to_have_text(raw)
+                expect(record.locator("pre")).not_to_contain_text("【连续时间轴】")
                 if evidence:
-                    page.locator("#render-view > section").first.screenshot(path=evidence / f"{device}-collection-name.png")
-                    page.locator("#generation").screenshot(path=evidence / f"{device}-collection-editor.png")
-                page.reload()
-                press(page.get_by_role("tab", name="视频制作"))
-                page.locator("#collection-select").select_option(label=title)
+                    importer.screenshot(path=evidence / f"{device}-project-original-import.png")
+                press(record.get_by_role("checkbox"))
+                press(importer.get_by_role("button", name="导入勾选原稿"))
+                first = page.get_by_role("textbox", name="文案 1", exact=True)
+                expect(first).to_have_value(raw)
+                edited = raw + "\n制作清单单独编辑"
+                first.fill(edited)
+                press(page.get_by_role("button", name="导入原稿", exact=True))
+                press(record.get_by_role("checkbox"))
+                press(importer.get_by_role("button", name="导入勾选原稿"))
                 expect(page.locator("#generation-batch-summary")).to_contain_text("已勾选 1 条")
-                expect(page.locator("#video-default-source")).to_contain_text("集合保存")
+                expect(page.locator("#generation-batch-import-status")).to_contain_text("跳过 1 条重复")
+                page.locator("#account").select_option("mock-vidu")
+                press(page.get_by_role("button", name="保存制作清单"))
+                expect(page.locator("#production-state")).to_have_text("已保存")
+                press(nav.get_by_role("link", name="素材库"))
+                press(destination)
+                expect(page.locator("#production-context")).to_contain_text(target["title"])
+                if evidence:
+                    page.screenshot(path=evidence / f"{device}-sidebar-production.png")
+                assert page.evaluate("document.documentElement.scrollWidth <= innerWidth")
+                press(nav.get_by_role("link", name="平台与账号"))
+                expect(nav.get_by_role("link", name="平台与账号")).to_have_attribute("aria-current", "page")
+                page.go_back()
+                expect(page.locator("#render-view")).to_be_visible()
+                page.reload()
+                expect(first).to_have_value(edited)
+                expect(page.locator("#video-default-source")).to_contain_text("项目保存")
                 press(page.get_by_role("button", name="查看报价与确认单"))
                 dialog = page.locator("#confirm-dialog")
                 expect(dialog).to_contain_text("1 条文案")
-                expect(dialog).to_contain_text("Original A")
-                expect(dialog).not_to_contain_text("Original B")
+                expect(dialog).to_contain_text("9 秒")
+                assert dialog.locator("#plan-prompts").text_content() == edited
                 if evidence:
-                    dialog.screenshot(path=evidence / f"{device}-collection-quote.png")
+                    dialog.screenshot(path=evidence / f"{device}-project-confirmation.png")
                 press(dialog.get_by_role("button", name="关闭"))
-                press(page.get_by_role("tab", name="生成文案"))
-                expect(page.locator("#happywan-topic")).to_be_visible()
+                press(nav.get_by_role("link", name="生成文案"))
+                page.locator("#story-project").select_option(project["id"])
                 expect(page.locator("#happywan-results pre")).to_have_text(saved_part["text"])
-                if evidence:
-                    page.locator("#story-view").screenshot(path=evidence / f"{device}-collection-script.png")
-                press(page.get_by_role("button", name="加入制作集合"))
-                page.locator("#collection-destination").select_option(label=title)
-                press(page.get_by_role("button", name="加入集合", exact=True))
-                expect(page.locator("#generation-batch-summary")).to_contain_text("已勾选 2 条")
-                expect(page.get_by_role("textbox", name="文案 3", exact=True)).to_have_value(saved_part["text"])
+                assert page.request.get(origin + auth.API + "/projects/" + project["id"] + "/original").json()["text"] == raw
+                press(page.get_by_role("button", name="加入视频项目"))
+                page.locator("#production-transfer-project").select_option(target["id"])
+                press(page.get_by_role("button", name="加入项目", exact=True))
+                expect(page.locator("#notice")).to_contain_text("已将提示词加入")
+                assert api("/projects/" + target["id"] + "/production")["entries"][1]["kind"] == "prompt"
+                page.goto(origin + auth.PAGE + "#collection=" + key)
+                expect(page.locator("#production-context")).to_contain_text("旧集合")
+                expect(page.locator("#jobs")).to_contain_text("选中的原文")
+                page.goto(origin + auth.PAGE + "#libtv-accounts")
+                expect(nav.get_by_role("link", name="平台与账号")).to_have_attribute("aria-current", "page")
+                assert not errors, errors
                 context.close()
             browser.close()
     assert calls == before
-    print("PASS desktop/mobile production collections, immutable selected entries, independent scripts and historical defaults")
+    print("PASS desktop/mobile sidebar, project production, exact script originals, duplicate imports, historical routes and defaults")
 
 
 def main():
