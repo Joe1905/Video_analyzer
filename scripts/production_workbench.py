@@ -311,6 +311,36 @@ class Workbench:
             "id": auth.digest(f"{project}:happywan:{index}")[:32], "number": index,
         } for index, part in enumerate(script["parts"], 1)]
 
+    def edit_happywan(self, user, key, body):
+        target = body.get("segment")
+        if type(target) is not int or target < 1:
+            raise WorkbenchError("请选择要手动编辑的分段")
+        with self.script_lock, self.db() as conn:
+            conn.execute("BEGIN IMMEDIATE")
+            project = self.project(conn, user, key)
+            source_hash = auth.digest(project["source"])
+            if type(body.get("base")) is not int or body["base"] != project["head"] or body.get("source_hash") != source_hash:
+                raise WorkbenchError("原稿或提示词已在其他页面更新。请先复制本次编辑内容，再刷新并核对新版本", 409)
+            if key in self.script_projects:
+                raise WorkbenchError("脚本正在处理，请等结果返回后再保存", 409)
+            row = conn.execute("SELECT script, source_hash FROM revisions WHERE project=? AND number=?",
+                               (key, project["head"])).fetchone()
+            script = json.loads(row["script"])
+            if not isinstance(script, dict) or script.get("format") != happywan.FORMAT or target > len(script["parts"]):
+                raise WorkbenchError("当前版本没有可手动编辑的 HappyWan 分段", 404)
+            parts, settings, manifest = list(script["parts"]), script["settings"], script["manifest"]
+            text = body.get("text")
+            parts[target - 1] = happywan.manual_part(parts[target - 1], settings, manifest, text)
+            parts[target - 1] = happywan.validate(parts, settings, manifest)[target - 1]
+            if happywan.render(parts[target - 1], settings, manifest)["text"] != text.replace("\r\n", "\n").strip():
+                raise WorkbenchError("部分文字不符合当前分段格式。请核对区间、语种标记及各行首尾空格", 422)
+            number, now = project["head"] + 1, time.time()
+            conn.execute("INSERT INTO revisions VALUES (?, ?, ?, ?, ?, ?)",
+                         (key, number, pack({**script, "parts": parts}), f"手动编辑 HappyWan 第 {target} 段",
+                          now, row["source_hash"]))
+            conn.execute("UPDATE projects SET head=?, updated=? WHERE id=?", (number, now, key))
+        return self.project_details(user, key)
+
     def happywan_failures(self, user, key):
         with self.db() as conn:
             project = self.project(conn, user, key)
@@ -1019,6 +1049,19 @@ class Workbench:
     def poster_path(self, blob):
         return self.root / "blobs" / f"{blob}.poster.jpg"
 
+    @staticmethod
+    def extract_poster(video, frame):
+        try:
+            subprocess.run(["ffmpeg", "-v", "error", "-nostdin", "-protocol_whitelist", "file",
+                            "-i", str(video), "-vf", "thumbnail=12,scale=480:480:force_original_aspect_ratio=decrease",
+                            "-frames:v", "1", "-q:v", "4", "-threads", "1", str(frame)],
+                           stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+                           timeout=12, check=True)
+            if not frame.is_file():
+                raise OSError("No video frame")
+        except (OSError, subprocess.SubprocessError) as exc:
+            raise WorkbenchError("视频封面暂不可用", 404) from exc
+
     def prepare_poster(self, user, key):
         config = self.config()
         with self.db() as conn:
@@ -1034,21 +1077,14 @@ class Workbench:
             _, preview = self.asset_paths(row["blob"], row["name"])
             if not preview.is_file():
                 raise WorkbenchError("视频封面暂不可用", 404)
-            try:
-                with tempfile.TemporaryDirectory(dir=target.parent) as folder:
-                    frame = Path(folder) / "frame.jpg"
-                    subprocess.run(["ffmpeg", "-v", "error", "-nostdin", "-protocol_whitelist", "file",
-                                    "-i", str(preview), "-vf", "thumbnail=12,scale=480:480:force_original_aspect_ratio=decrease",
-                                    "-frames:v", "1", "-q:v", "4", "-threads", "1", str(frame)],
-                                   stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
-                                   timeout=12, check=True)
-                    with self.asset_lock, self.db() as live:
-                        latest = self.asset(live, user, key, "view", self.config())
-                        if latest["blob"] != row["blob"]:
-                            raise WorkbenchError("素材已更新，请刷新", 404)
-                        frame.replace(target)
-            except (OSError, subprocess.SubprocessError) as exc:
-                raise WorkbenchError("视频封面暂不可用", 404) from exc
+            with tempfile.TemporaryDirectory(dir=target.parent) as folder:
+                frame = Path(folder) / "frame.jpg"
+                self.extract_poster(preview, frame)
+                with self.asset_lock, self.db() as live:
+                    latest = self.asset(live, user, key, "view", self.config())
+                    if latest["blob"] != row["blob"]:
+                        raise WorkbenchError("素材已更新，请刷新", 404)
+                    frame.replace(target)
 
     def manage_asset(self, user, key, body, action):
         config = self.config()
@@ -1590,6 +1626,21 @@ class Workbench:
             raise WorkbenchError("成片文件暂不可用", 404)
         return path, "video/mp4", ("模拟片段" if spec["mode"] == "mock" else f"{PRODUCT_NAME}片段") + "-" + item_id[:8] + ".mp4"
 
+    def job_poster(self, user, key, item_id):
+        video, _, _ = self.job_media(user, key, item_id)
+        stat = video.stat()
+        digest = auth.digest(f"{video}:{stat.st_ino}:{stat.st_size}:{stat.st_mtime_ns}")
+        target = self.root / "results" / f"{digest}.poster.jpg"
+        if not target.is_file():
+            with self.thumbnail_lock:
+                if not target.is_file():
+                    with tempfile.TemporaryDirectory(dir=target.parent) as folder:
+                        frame = Path(folder) / "frame.jpg"
+                        self.extract_poster(video, frame)
+                        self.job_media(user, key, item_id)
+                        frame.replace(target)
+        return target, "image/jpeg", "成片封面.jpg"
+
 
 def respond(handler, status, payload=None, *, location=None, cookies=(), html=False):
     body = (payload.encode() if html else pack(payload).encode()) if payload is not None else b""
@@ -1703,8 +1754,8 @@ def handle(handler, parsed, workbench, serve_file, render, directory):
             if not user["verified"] and handler.headers.get("X-Workbench-Context") != user["context"]:
                 raise WorkbenchError("工作区已切换，请重新载入页面", 409)
         asset = re.fullmatch(r"/assets/([a-f0-9]{32})(?:/(thumbnail|preview|original|download|replace|visibility|product|delete))?", path)
-        project = re.fullmatch(r"/projects/([a-f0-9]{32})(?:/(save|rewrite|restore|jobs|assets|source|source-preview|source-apply|happywan|happywan-failures|vidu-studio|edit|delete))?", path)
-        job = re.fullmatch(r"/jobs/([a-f0-9]{32})(?:/(advance|media/([a-f0-9]{32})))?", path)
+        project = re.fullmatch(r"/projects/([a-f0-9]{32})(?:/(save|rewrite|restore|jobs|assets|source|source-preview|source-apply|happywan|happywan-edit|happywan-failures|vidu-studio|edit|delete))?", path)
+        job = re.fullmatch(r"/jobs/([a-f0-9]{32})(?:/(advance|media|thumbnail)(?:/([a-f0-9]{32}))?)?", path)
         observation = re.fullmatch(r"/platform-status/((?:libtv-cli|jimeng|vidu)-[0-9]+)/refresh", path)
         if method in {"GET", "HEAD"}:
             if asset and asset[2] in {"thumbnail", "preview", "original", "download"}:
@@ -1715,9 +1766,11 @@ def handle(handler, parsed, workbench, serve_file, render, directory):
                     serve_file(handler, file, mime, name, file.stat().st_size, download=asset[2] == "download",
                                cache_control="private, no-store")
                 return True
-            if job and job[3]:
-                file, mime, name = workbench.job_media(user, job[1], job[3])
-                serve_file(handler, file, mime, name, file.stat().st_size, download=params.get("download") == "1",
+            if job and job[3] and job[2] in {"media", "thumbnail"}:
+                load = workbench.job_poster if job[2] == "thumbnail" else workbench.job_media
+                file, mime, name = load(user, job[1], job[3])
+                serve_file(handler, file, mime, name, file.stat().st_size,
+                           download=job[2] == "media" and params.get("download") == "1",
                            cache_control="private, no-store")
                 return True
             if method == "HEAD":
@@ -1782,6 +1835,8 @@ def handle(handler, parsed, workbench, serve_file, render, directory):
                     result = workbench.source(user, project[1], body, project[2])
                 elif project and project[2] == "happywan":
                     result = workbench.draft_happywan(user, project[1], body)
+                elif project and project[2] == "happywan-edit":
+                    result = workbench.edit_happywan(user, project[1], body)
                 elif project and project[2] == "vidu-studio":
                     result = workbench.studio_preview(user, project[1], body)
                 elif project and project[2] == "assets":
@@ -1796,7 +1851,7 @@ def handle(handler, parsed, workbench, serve_file, render, directory):
                     result = workbench.plan(user, body)
                 elif path == "/jobs":
                     result = workbench.confirm(user, body)
-                elif job and job[2] == "advance":
+                elif job and job[2] == "advance" and not job[3]:
                     result = workbench.advance(user, job[1])
                 else:
                     raise WorkbenchError("找不到该内容", 404)

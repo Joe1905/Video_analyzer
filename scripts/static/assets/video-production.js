@@ -13,7 +13,8 @@
   let assetFolder = "", uploadTarget = "", uploadFilesSelected = [];
   let view = "library", activeShot = "", stageChoice = "";
   let batches = [], activeBatch;
-  let happywanTarget, happywanVideo = "", happywanRefs = [];
+  let happywanTarget, happywanEdit, happywanVideo = "", happywanRefs = [];
+  let mediaTrigger;
   let studioRefs = [], studioDraft, studioEpoch = 0;
   let platformDirectory = [], platformFocus = "libtv";
   let libtvAuthorizationSlot;
@@ -226,6 +227,7 @@
       "asset-actions-content", "scope", "reference-list", "jobs", "comparison",
       "project-title", "brief", "rules", "plan-summary", "plan-prompts", "happywan-results", "happywan-refs",
       "happywan-video", "happywan-saved-drafts", "libtv-authorization-note", "libtv-team"]) $(id).replaceChildren();
+    closePreview();
     document.querySelectorAll("dialog[open]").forEach(dialog => dialog.close());
     $("happywan-form").reset();
     $("happywan-revision-form").reset();
@@ -327,6 +329,7 @@
   }
   function clearProject() {
     ++selection;
+    closePreview();
     project = plan = undefined;
     shots = jobs = [];
     activeShot = stageChoice = "";
@@ -384,6 +387,8 @@
   function showProject(detail) {
     if (project?.id !== detail.id || project?.head !== detail.head || project?.source_hash !== detail.source_hash) invalidateStudio();
     if (project?.id !== detail.id) {
+      closePreview();
+      if ($("happywan-edit-dialog").open) $("happywan-edit-dialog").close();
       activeShot = "";
       stageChoice = "";
       $("legacy-editor").open = false;
@@ -638,6 +643,12 @@
         $("happywan-revision-title").textContent = "修订第 " + happywanTarget + " 段";
         openDialog("happywan-revision-dialog");
       }));
+      const edit = button("", () => openHappywanEdit(index + 1));
+      edit.className = "icon-button";
+      edit.title = "手动编辑";
+      edit.setAttribute("aria-label", "手动编辑");
+      edit.append(icon("pencil"));
+      actions.append(edit);
       card.append(header);
       if (part.unavailable) card.append(node("p", "本段引用的素材已失效，请重新选择素材构建。", "muted"));
       if (part.uploads.length) card.append(node("p", part.uploads.map(ref => ref.tag + " " + ref.name).join(" · "), "muted"));
@@ -645,6 +656,35 @@
       results.append(card);
     });
   }
+  function openHappywanEdit(number) {
+    const part = project?.versions[0].happywan?.parts[number - 1];
+    if (!part) return;
+    happywanEdit = {workspace:app, id:project.id, base:project.head, source_hash:project.source_hash, segment:number};
+    $("happywan-edit-title").textContent = "手动编辑第 " + number + " 段";
+    $("happywan-edit-text").value = part.text;
+    openDialog("happywan-edit-dialog");
+  }
+  $("happywan-revision-manual").onclick = () => {
+    $("happywan-revision-dialog").close();
+    openHappywanEdit(happywanTarget);
+  };
+  $("happywan-edit-dialog").onclose = () => {
+    if ($("happywan-edit-dialog").open) return;
+    happywanEdit = undefined;
+    $("happywan-edit-form").reset();
+  };
+  onForm("happywan-edit-form", async () => {
+    const draft = happywanEdit;
+    if (!draft || app !== draft.workspace || project?.id !== draft.id) throw new Error("项目或工作区已切换");
+    const {base:revision, source_hash, segment} = draft;
+    const detail = await api("/projects/" + draft.id + "/happywan-edit",
+      {base:revision, source_hash, segment, text:$("happywan-edit-text").value});
+    if (app !== draft.workspace || project?.id !== draft.id || project.head !== revision) return;
+    if (happywanEdit === draft) $("happywan-edit-dialog").close();
+    showProject(detail);
+    $("happywan-results").querySelectorAll(".icon-button")[segment - 1]?.focus({preventScroll:true});
+    message("手动编辑已保存为新版本");
+  });
   function drawHappywanInputs() {
     const available = assets.filter(asset => asset.use);
     options($("happywan-video"), [["", "请选择参考视频"], ...available.filter(asset => asset.kind === "video")
@@ -1068,7 +1108,7 @@
 
   function drawPlatformStatus() {
     const current = platformDirectory.find(platform => platform.id === platformFocus);
-    const connectionCount = platform => platform.connected + "/" + platform.total + " 已连接";
+    const connectionCount = platform => "已连接 " + platform.connected + " 个账号";
     $("platform-at-a-glance").replaceChildren(...platformDirectory.map(platform => {
       const launch = button("", () => { platformFocus = platform.id; showView("platforms", true); });
       launch.dataset.platform = platform.id;
@@ -1088,10 +1128,7 @@
       pick.setAttribute("aria-pressed", String(platform === current));
       const name = node("span", undefined, "platform-card-name");
       name.append(node("strong", platform.label), node("span", platform.method, "status-pill"));
-      const pending = [platform.unconnected ? platform.unconnected + " 未授权" : "",
-        platform.unknown ? platform.unknown + " 待核验" : ""].filter(Boolean);
-      pick.append(name, node("span", connectionCount(platform), "platform-count"),
-        node("small", pending.join(" · ") || "真实账号"));
+      pick.append(name, node("span", connectionCount(platform), "platform-count"));
       return pick;
     }));
     $("platform-details").hidden = !current;
@@ -1238,16 +1275,46 @@
       job.items.forEach(item => {
         const row = node("div", undefined, "item");
         const shot = spec.shots.find(candidate => candidate.id === item.shot);
-        row.append(node("span", (shot?.timing || "片段") + " · 第 " + item.sample + " 份 · " +
-          (statuses[item.state] || item.state) + (item.message ? " · " + item.message : "")));
+        const label = (shot?.timing || "片段") + " · 第 " + item.sample + " 份";
+        const status = node("span", label + " · " + (statuses[item.state] || item.state)
+          + (item.message ? " · " + item.message : ""));
+        row.append(status);
         if (item.state === "succeeded") {
           const uri = base + "/jobs/" + job.id + "/media/" + item.id;
           const link = node("a", "下载", "button");
           link.href = uri + "?download=1";
+          const title = (spec.mode === "mock" ? "模拟成片" : "平台成片") + " · " + label;
+          const openResult = trigger => preview(title, "video", uri, link.href, trigger);
+          const cover = button("", () => openResult(cover));
+          cover.className = "result-cover";
+          cover.dataset.resultFocus = item.id + "-cover";
+          cover.setAttribute("aria-label", "预览成片封面 " + label);
+          const image = node("img");
+          image.alt = "";
+          image.loading = "lazy";
+          image.decoding = "async";
+          image.hidden = true;
+          const fallback = node("span", "加载封面", "result-cover-fallback");
+          fallback.setAttribute("aria-hidden", "true");
+          image.onload = () => {
+            cover.dataset.loaded = "true";
+            image.hidden = false;
+            fallback.hidden = true;
+          };
+          image.onerror = () => { fallback.textContent = "封面暂不可用"; };
+          image.src = base + "/jobs/" + job.id + "/thumbnail/" + item.id;
+          const play = node("span", undefined, "asset-play");
+          play.append(icon("play"));
+          cover.append(fallback, image, play);
+          const previewButton = button("预览成片", () => openResult(previewButton));
+          previewButton.dataset.resultFocus = item.id + "-button";
           const actions = node("div", undefined, "actions");
-          actions.append(button("预览成片", () => preview(spec.mode === "mock" ? "模拟成片 · 测试视频" : "平台成片",
-            "video", uri, link.href)), link);
-          row.append(actions);
+          actions.append(previewButton, link);
+          const summary = node("div", undefined, "result-summary");
+          summary.append(status, actions);
+          row.classList.add("has-result");
+          row.prepend(cover);
+          row.append(summary);
         }
         card.append(row);
       });
@@ -1263,27 +1330,48 @@
     jobs = jobs.map(job => job.id === id ? value : job);
     drawJobs();
   }
-  function preview(title, kind, src, download) {
+  function preview(title, kind, src, download, trigger) {
+    const dialog = $("media-dialog");
+    dialog.toggleAttribute("data-result", Boolean(trigger));
+    mediaTrigger = trigger?.dataset.resultFocus;
     $("media-title").textContent = title;
     $("media-error").hidden = true;
     $("player").hidden = kind !== "video";
     $("image-preview").hidden = kind !== "image";
     $(kind === "video" ? "player" : "image-preview").src = src;
     $("download").hidden = !download;
+    $("download").textContent = trigger ? "下载成片" : "下载原件";
     if (download) $("download").href = download;
     openDialog("media-dialog");
+    if (trigger) $("player").play().catch(() => { /* The native play control remains available. */ });
   }
-  $("media-dialog").onclose = () => {
+  function stopPreview(restoreFocus) {
     $("player").pause();
     $("player").removeAttribute("src");
     $("player").load();
     $("image-preview").removeAttribute("src");
     $("download").removeAttribute("href");
+    if (restoreFocus && mediaTrigger) {
+      $("jobs").querySelector('[data-result-focus="' + mediaTrigger + '"]')?.focus({preventScroll:true});
+    }
+    mediaTrigger = undefined;
+  }
+  function closePreview(restoreFocus = false) {
+    if (!$("media-dialog").open) return;
+    $("media-dialog").close();
+    stopPreview(restoreFocus);
+  }
+  $("media-dialog").oncancel = event => { event.preventDefault(); closePreview(true); };
+  $("media-dialog").onclose = () => {
+    if (!$("media-dialog").open && ($("player").hasAttribute("src") || $("image-preview").hasAttribute("src"))) stopPreview(false);
   };
   for (const id of ["player", "image-preview"]) $(id).onerror = () => {
     if ($("media-dialog").open && $(id).hasAttribute("src")) $("media-error").hidden = false;
   };
-  document.querySelectorAll("[data-close]").forEach(control => { control.onclick = () => control.closest("dialog").close(); });
+  document.querySelectorAll("[data-close]").forEach(control => {
+    const dialog = control.closest("dialog");
+    control.onclick = () => { if (dialog.id === "media-dialog") closePreview(true); else dialog.close(); };
+  });
   $("platform").onchange = platformChanged;
   $("model").onchange = () => modelChanged();
   $("account").onchange = accountChanged;

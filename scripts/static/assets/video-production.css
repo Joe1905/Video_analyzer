@@ -203,6 +203,13 @@ fieldset { border: 1px solid var(--rule); border-radius: 7px; padding: 5px 8px 8
 .choices label { overflow-wrap: anywhere; }
 .job, .comparison article { padding: 8px; border-radius: 7px; background: var(--surface); min-width: 0; }
 .item { display: flex; align-items: center; justify-content: space-between; gap: 6px; flex-wrap: wrap; padding: 7px 0; border-top: 1px solid var(--rule); overflow-wrap: anywhere; }
+.item.has-result { display: grid; grid-template-columns: auto minmax(0, 1fr); align-items: center; gap: 12px; }
+.result-summary { display: grid; justify-items: start; gap: 8px; }
+.result-cover { position: relative; display: grid; place-items: center; width: min(160px, 38vw); min-height: 74px; padding: 0; overflow: hidden; background: var(--stage); color: white; }
+.result-cover:hover { background: var(--stage); }
+.result-cover img { display: block; width: 100%; height: auto; max-height: 230px; object-fit: contain; }
+.result-cover-fallback { padding: 8px 4px 43px; font-size: 11px; }
+.result-cover:not([data-loaded="true"]) .asset-play { inset: auto auto 6px 50%; translate: -50% 0; }
 .job > p { margin-bottom: 5px; }
 .generation-account { display: flex; align-items: center; justify-content: space-between; gap: 5px; flex-wrap: wrap; font-size: 12px; padding: 5px 7px; border-radius: 6px; background: var(--surface); }
 
@@ -238,6 +245,13 @@ dialog .notice { margin: 7px 0; }
 #media-title, #asset-actions-name { min-width: 0; overflow-wrap: anywhere; }
 #media-dialog video, #media-dialog img { display: block; width: 100%; max-height: 69dvh; object-fit: contain; background: var(--stage); border-radius: 8px; }
 #media-dialog .actions { margin-top: 9px; }
+#media-dialog[data-result] { width: min(880px, calc(100% - 20px)); }
+#media-dialog[data-result] video { min-height: 120px; max-height: min(70dvh, calc(100dvh - 156px)); }
+#media-dialog [data-close], #happywan-edit-dialog button, .happywan-part .icon-button { min-height: 44px; }
+#happywan-edit-dialog { width: min(820px, calc(100% - 20px)); }
+#happywan-edit-text { max-height: 54dvh; line-height: 1.6; }
+.happywan-part .icon-button { min-width: 44px; }
+.dialog-actions { justify-content: flex-end; }
 #asset-actions-content { display: grid; gap: 8px; margin-top: 8px; }
 #history-dialog { width: min(850px, calc(100% - 20px)); }
 .comparison { display: grid; gap: 7px; margin-top: 9px; }

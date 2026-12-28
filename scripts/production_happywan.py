@@ -328,6 +328,18 @@ def validate(parts, settings, manifest, *, repair=False, target=None):
     return cleaned
 
 
+VOICE_LABELS = {"original": "原声", "offscreen": "画外音", "device": "画外音", "repeat": "跟读"}
+MANUAL_LIMIT = 160000
+
+
+def mouth_control(row):
+    return "".join(f" {person}的嘴巴自然闭合，嘴唇静止。" for person in row["visible"])
+
+
+def overview_prefix(part, settings):
+    return f"{part['seconds']:g}秒，{settings['ratio']}，{settings['camera']}，"
+
+
 def render(part, settings, manifest):
     assets = {item["id"]: item for item in manifest}
     counts = {}
@@ -345,12 +357,11 @@ def render(part, settings, manifest):
         voice = row["voice"]
         if voice:
             if voice["kind"] == "device":
-                for person in row["visible"]:
-                    text += f" {person}的嘴巴自然闭合，嘴唇静止。"
-            label = {"original": "原声", "offscreen": "画外音", "device": "画外音", "repeat": "跟读"}[voice["kind"]]
+                text += mouth_control(row)
+            label = VOICE_LABELS[voice["kind"]]
             text += f" {voice['speaker']}（{voice['language']}{label}）「{voice['text']}」"
         lines.append(text)
-    sections = [f"【概要】\n{part['seconds']:g}秒，{settings['ratio']}，{settings['camera']}，{part['goal']}",
+    sections = ["【概要】\n" + overview_prefix(part, settings) + part["goal"],
                 "【素材与现场】\n" + "\n".join([*refs, part["people"], part["environment"], "开场：" + part["opening"],
                                                   "全片只有一台米黄色机器。" + part["appearance"], part["device"]["detail"],
                                                   "米黄色机器的灯带全程常亮，播报时亮度稳定。"])]
@@ -358,6 +369,86 @@ def render(part, settings, manifest):
         sections.append("【声音与交流】\n" + part["sound"])
     sections.extend(["【连续时间轴】\n" + "\n".join(lines), "【全局控制】\n" + part["controls"]])
     return {"seconds": part["seconds"], "text": "\n\n".join(sections), "uploads": uploads}
+
+
+def edit_pair(text, first, second, label):
+    """Split two adjacent unlabelled fields without guessing a new boundary."""
+    if text.startswith(first + "\n"):
+        return first, text[len(first) + 1:]
+    if text.endswith("\n" + second):
+        return text[:-(len(second) + 1)], second
+    lines = text.split("\n")
+    boundary = first.count("\n") + 1
+    if len(lines) != boundary + second.count("\n") + 1:
+        invalid(f"{label}的分界无法识别。同时修改两项时，请各自保留原有行数")
+    return "\n".join(lines[:boundary]), "\n".join(lines[boundary:])
+
+
+def manual_part(original, settings, manifest, text):
+    if not isinstance(text, str) or len(text) > MANUAL_LIMIT:
+        invalid("本段正文过长或格式无效")
+    text = text.replace("\r\n", "\n").strip()
+    before = render(original, settings, manifest)
+    if text == before["text"]:
+        invalid("正文没有改动")
+    pattern = (r"【概要】\n(.+?)\n\n【素材与现场】\n(.+?)"
+               + (r"\n\n【声音与交流】\n(.+?)" if original["sound"] else "")
+               + r"\n\n【连续时间轴】\n(.+?)\n\n【全局控制】\n(.+)")
+    sections = re.fullmatch(pattern, text, re.S)
+    if not sections:
+        invalid("请保留原有小节标题、顺序和标题前的空行")
+    overview, scene, *rest = sections.groups()
+    timeline, controls = rest[-2:]
+    prefix = overview_prefix(original, settings)
+    if not overview.startswith(prefix):
+        invalid("请保留概要开头的时长、画幅和拍法")
+
+    refs = []
+    for ref, upload in zip(original["refs"], before["uploads"]):
+        # The last reference is adjacent to the unlabelled character description.
+        count = ref["use"].count("\n") + 1
+        value = scene.split("\n", count)
+        tag = upload["tag"] + " "
+        if not scene.startswith(tag) or len(value) <= count:
+            invalid(f"素材区须保留 {upload['tag']}、原有顺序和每项引用用途的行数")
+        refs.append({**ref, "use": "\n".join(value[:count])[len(tag):]})
+        scene = value[count]
+    details = re.fullmatch(
+        r"(.+?)\n开场：(.+?)\n全片只有一台米黄色机器。(.+?)"
+        r"\n米黄色机器的灯带全程常亮，播报时亮度稳定。", scene, re.S)
+    if not details:
+        invalid("请保留素材与现场中的「开场：」、机器数量与灯带约束")
+    setting, opening, device = details.groups()
+    people, environment = edit_pair(setting, original["people"], original["environment"], "人物和环境")
+    appearance, detail = edit_pair(device, original["appearance"], original["device"]["detail"], "外观和持握细节")
+
+    clock = r"(\d{1,2}(?:\.\d)?)-(\d{1,2}(?:\.\d)?)秒 "
+    spans = list(re.finditer("^" + clock, timeline, re.M))
+    if not spans or spans[0].start() or len(spans) != len(original["timeline"]):
+        invalid("请保留每条时间轴区间，格式为「起点-终点秒 动作」；可调整区间时间")
+    rows = []
+    for index, (span, row) in enumerate(zip(spans, original["timeline"]), 1):
+        end = spans[index].start() - 1 if index < len(spans) else len(timeline)
+        action = timeline[span.end():end]
+        voice = row["voice"]
+        if voice:
+            label = VOICE_LABELS[voice["kind"]]
+            mouth = mouth_control(row) if voice["kind"] == "device" else ""
+            speech = re.fullmatch(r"(.+?)" + re.escape(mouth + " " + voice["speaker"] + "（")
+                                  + r"([^（）\n]+)" + label + r"）「([^「」\n]+)」", action, re.S)
+            if not speech:
+                invalid(f"时间轴第 {index} 条须保留说话人、发声类型、口型约束及「」台词标记")
+            action, language, spoken = speech.groups()
+            if spoken != voice["text"] or language != voice["language"]:
+                voice = {**voice, "text": spoken, "language": language, "estimated_words": None,
+                         "measured_seconds": None,
+                         "pronunciations": voice.get("pronunciations", {}) if language == voice["language"] else {}}
+        rows.append({**row, "start": float(span[1]), "end": float(span[2]), "action": action, "voice": voice})
+    # The last visible action and the internal end state are distinct fields.
+    # Keep the unseen state and continuity data where the editor cannot infer it.
+    return {**original, "goal": overview[len(prefix):], "people": people, "environment": environment,
+            "opening": opening, "appearance": appearance, "device": {**original["device"], "detail": detail},
+            "refs": refs, "sound": rest[0] if original["sound"] else "", "timeline": rows, "controls": controls}
 
 
 def draft_prompt(context, *, legacy=False, product_naming=True):

@@ -280,7 +280,16 @@
     <label class="check"><input type="checkbox" id="happywan-revision-consent" required>确认一次文本模型请求与输出上限，费用按实际用量计</label>
     <label class="check"><input type="checkbox" id="happywan-revision-ai">本地校验后允许 AI 局部纠错。最多额外 2 次，每次输出上限 1024 token，按实际用量计费。</label>
     <button class="primary" type="submit">修订并保存</button>
+    <button type="button" id="happywan-revision-manual"><span data-icon="pencil"></span>手动编辑</button>
     <button type="button" id="happywan-revision-recover">恢复上次响应（不计费）</button>
+  </form>
+</dialog>
+<dialog id="happywan-edit-dialog" aria-labelledby="happywan-edit-title">
+  <form id="happywan-edit-form">
+    <h2 id="happywan-edit-title">手动编辑</h2>
+    <label>提示词正文<textarea id="happywan-edit-text" rows="16" maxlength="160000" spellcheck="false" required aria-describedby="happywan-edit-help"></textarea></label>
+    <p class="muted" id="happywan-edit-help">保留小节标题、素材编号和发声标记。可修改描述、台词和区间时间，保存时免费校验并创建新版本。</p>
+    <div class="actions dialog-actions"><button type="button" data-close>取消</button><button class="primary" type="submit">保存新版本</button></div>
   </form>
 </dialog>
 <dialog id="rewrite-dialog">
@@ -315,10 +324,10 @@
     <button type="submit" class="primary" id="confirm-submit">确认提交</button>
   </form>
 </dialog>
-<dialog id="media-dialog">
+<dialog id="media-dialog" aria-labelledby="media-title">
   <div class="section-heading"><h2 id="media-title">预览</h2><button data-close>关闭</button></div>
   <video id="player" controls playsinline preload="metadata" hidden></video><img id="image-preview" alt="" hidden>
-  <p id="media-error" class="notice" role="status" hidden>预览加载失败，请刷新素材库后重试。</p>
+  <p id="media-error" class="notice" role="status" hidden>预览加载失败，请关闭弹窗后重试。</p>
   <div class="actions"><a id="download" class="button" hidden>下载原件</a></div>
 </dialog>
 <dialog id="asset-actions-dialog">

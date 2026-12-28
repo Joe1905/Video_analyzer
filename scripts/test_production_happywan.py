@@ -4,6 +4,7 @@ import copy
 import json
 import mimetypes
 import os
+import subprocess
 import threading
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
@@ -15,6 +16,7 @@ import requests
 
 import production_auth as auth
 import production_happywan as happywan
+import production_platforms as platforms
 from production_workbench import Workbench, WorkbenchError, handle, pack, respond, uid
 
 
@@ -141,9 +143,19 @@ def fixture_asset(store, owner, name, kind, visibility="private"):
 
 def serve(store):
     class LocalHandler(BaseHTTPRequestHandler):
+        def serve_media(self, file, mime, name, size, *, download, cache_control):
+            self.send_response(200)
+            self.send_header("Content-Type", mime)
+            self.send_header("Content-Length", str(size))
+            self.send_header("Cache-Control", cache_control)
+            if download:
+                self.send_header("Content-Disposition", "attachment")
+            self.end_headers()
+            self.wfile.write(file.read_bytes())
+
         def do_GET(self):
             parsed = urlsplit(self.path)
-            handled = handle(self, parsed, store, lambda *args, **kwargs: respond(self, 404),
+            handled = handle(self, parsed, store, lambda _, *args, **kwargs: self.serve_media(*args, **kwargs),
                              lambda: (STATIC / "video_production.html").read_text(encoding="utf-8"),
                              lambda **kw: [{"id": "alice", "subject": "alice", "name": "测试工作区", "avatarUrl": ""}])
             if handled:
@@ -567,6 +579,165 @@ def accept_project_icons(origin, evidence):
     print("PASS desktop keyboard and mobile tap: edit, cancel deletion, confirm deletion and reload")
 
 
+def accept_manual_and_results(origin, store, alice, bob, evidence, calls):
+    from playwright.sync_api import expect, sync_playwright
+
+    before = list(calls)
+    request_url = origin + auth.API
+    user = {"tenant":"feishu-lan", "subject":"alice"}
+    project = store.create(user, {"title":"手动编辑与成片验收", "source":"隔离原稿保持"})
+    key = project["id"]
+    source_hash = project["source_hash"]
+    path = "/projects/" + key
+    settings = {"duration":60, "segment_durations":[30,30], "ratio":"9:16", "camera":"单机位", "sound_mode":"paired"}
+    first = duplex()
+    first.update(cut="transition", ending="测试接点")
+    second = duplex()
+    second["opening"] = first["ending"]
+    script = {"format":happywan.FORMAT, "settings":settings, "manifest":[],
+              "input":{"topic":"隔离验收", "mode":"topic", "use_source":False},
+              "parts":happywan.validate([first, second], settings, [])}
+    rendered = store.render_happywan(key, script)
+    job, portrait, landscape, broken = uid(), uid(), uid(), uid()
+    results = store.root.parent / platforms.SOCKET_FILE.parent / "workbench-results"
+    for item, dimensions in [(portrait, "180x320"), (landscape, "320x180")]:
+        folder = results / item
+        folder.mkdir(parents=True)
+        subprocess.run(["ffmpeg", "-v", "error", "-f", "lavfi", "-i", f"testsrc2=size={dimensions}:rate=12",
+                        "-t", "38" if item == portrait else "4", "-c:v", "libx264", "-preset", "ultrafast",
+                        "-pix_fmt", "yuv420p", "-movflags", "+faststart", str(folder / "result.mp4")], check=True)
+    shots = [{"id":item["id"], "timing":f"第 {item['number']} 段 · 38 秒"} for item in rendered]
+    spec = {"project":key, "title":project["title"], "platform":"vidu", "account_label":"隔离账号",
+            "mode":"live", "revision":2, "model":"happywan", "duration":38, "budget":0, "shots":shots, "refs":[]}
+    with store.db() as conn:
+        conn.execute("INSERT INTO revisions VALUES (?, 2, ?, '旧版测试提示词', 0, ?)", (key, pack(script), source_hash))
+        conn.execute("UPDATE projects SET head=2 WHERE id=?", (key,))
+        conn.execute("INSERT INTO jobs VALUES (?, 'feishu-lan', 'alice', ?, ?, ?, ?, 0)",
+                     (job, key, pack(spec), uid(), pack([
+                         {"id":item, "state":"succeeded", "shot":shots[index // 2]["id"], "sample":index % 2 + 1}
+                         for index, item in enumerate([portrait, landscape, broken])])))
+
+    def call(path, data=None, status=200, token=alice):
+        response = requests.request("GET" if data is None else "POST", request_url + path, json=data,
+                                    cookies={auth.LAN_SESSION:token},
+                                    headers={"Origin":origin, "X-Workbench-Context":auth.digest(token)})
+        assert response.status_code == status, (path, response.status_code, response.text)
+        return response
+
+    thumb = f"/jobs/{job}/thumbnail/"
+    frame = call(thumb + portrait)
+    assert frame.headers["Content-Type"] == "image/jpeg" and frame.content.startswith(b"\xff\xd8")
+    with patch.object(store, "extract_poster", side_effect=AssertionError("cover should be cached")):
+        assert call(thumb + portrait).content == frame.content
+    call(thumb + portrait, status=404, token=bob)
+    call(thumb + broken, status=404)
+    payload = {"base":2, "source_hash":source_hash, "segment":1, "text":rendered[0]["text"].replace("「A」", "「Hola」")}
+    call(path + "/happywan-edit", payload, 404, bob)
+    call(path + "/happywan-edit", payload | {"source_hash":"other"}, 409)
+
+    with sync_playwright() as playwright:
+        browser = playwright.chromium.launch(headless=True, channel=os.getenv("HAPPYWAN_TEST_BROWSER"), args=["--no-sandbox"])
+        for mobile in (False, True):
+            device = "mobile" if mobile else "desktop"
+            context = browser.new_context(viewport={"width":390 if mobile else 1440, "height":900},
+                                          is_mobile=mobile, has_touch=mobile,
+                                          permissions=["clipboard-read", "clipboard-write"])
+            context.add_cookies([{"name":auth.LAN_SESSION, "value":alice, "url":origin}])
+            context.route("**/*", lambda route: route.continue_() if route.request.url.startswith(origin + "/") else route.abort())
+            page = context.new_page()
+            press = lambda locator: locator.tap() if mobile else locator.click()
+            page.goto(origin + auth.PAGE)
+            if mobile:
+                press(page.locator("#project-toggle"))
+            press(page.locator("#projects").get_by_role("button", name=project["title"]))
+            press(page.locator("#tab-story"))
+            cards = page.locator(".happywan-part")
+            original = rendered[0]["text"]
+            updated = original.replace("「A」", "「Hola」")
+            expect(cards).to_have_count(2)
+            pencil = cards.first.get_by_role("button", name="手动编辑")
+            expect(pencil.locator("svg[aria-hidden=true]")).to_have_count(1)
+            if mobile:
+                press(cards.first.get_by_role("button", name="修订本段"))
+                press(page.locator("#happywan-revision-manual"))
+            else:
+                press(pencil)
+            editor = page.locator("#happywan-edit-dialog")
+            textarea = editor.locator("textarea")
+            expect(textarea).to_have_value(original)
+            textarea.fill("破坏标题的测试正文")
+            press(editor.get_by_role("button", name="取消"))
+            assert cards.first.locator("pre").text_content() == original
+            press(pencil)
+            textarea.fill("破坏标题的测试正文")
+            press(editor.get_by_role("button", name="保存新版本"))
+            expect(editor.get_by_role("alert")).to_contain_text("小节标题")
+            expect(textarea).to_have_value("破坏标题的测试正文")
+            textarea.fill(updated)
+            if evidence:
+                editor.screenshot(path=evidence / f"{device}-manual-editor.png")
+            press(editor.get_by_role("button", name="保存新版本"))
+            expect(editor).to_be_hidden()
+            assert cards.first.locator("pre").text_content() == updated
+            assert cards.nth(1).locator("pre").text_content() == rendered[1]["text"]
+            call(path + "/happywan-edit", payload, 409)
+            with page.expect_download() as saved:
+                press(cards.first.get_by_role("button", name="保存本段"))
+            assert saved.value.path().read_text(encoding="utf-8") == updated
+            if not mobile:
+                press(cards.first.get_by_role("button", name="复制本段"))
+                assert page.evaluate("navigator.clipboard.readText()") == updated
+            page.reload()
+            press(page.locator("#tab-story"))
+            expect(cards.first.locator("pre")).to_contain_text("「Hola」")
+            press(cards.first.get_by_role("button", name="用于生成"))
+            page.locator("#account").select_option("mock-vidu")
+            press(page.get_by_role("button", name="查看报价与确认单"))
+            plan = page.locator("#confirm-dialog")
+            expect(plan).to_be_visible()
+            assert plan.locator("#plan-prompts").text_content() == updated
+            press(plan.get_by_role("button", name="关闭"))
+
+            covers = page.locator(".result-cover")
+            expect(covers).to_have_count(3)
+            expect(covers.first.locator("img")).to_be_visible()
+            expect(covers.nth(1).locator("img")).to_be_visible()
+            expect(covers.last).to_contain_text("封面暂不可用")
+            assert not page.locator("#player").get_attribute("src")
+            if evidence:
+                page.locator("#job-panel").screenshot(path=evidence / f"{device}-result-covers.png")
+            modal = page.locator("#media-dialog")
+            player = page.locator("#player")
+            press(covers.first)
+            expect(modal).to_be_visible()
+            page.wait_for_function("document.getElementById('player').videoHeight > 0")
+            assert player.evaluate("(video) => video.videoHeight > video.videoWidth && !video.paused && video.playsInline")
+            assert page.evaluate("!document.fullscreenElement")
+            expect(modal.get_by_role("link", name="下载成片")).to_have_attribute("href", f"{auth.API}/jobs/{job}/media/{portrait}?download=1")
+            if evidence:
+                modal.screenshot(path=evidence / f"{device}-result-player.png")
+            if mobile:
+                press(modal.get_by_role("button", name="关闭"))
+            else:
+                page.keyboard.press("Escape")
+            assert player.evaluate("(video) => video.paused && !video.hasAttribute('src')")
+            expect(covers.first).to_be_focused()
+            press(page.get_by_role("button", name="预览成片", exact=True).nth(1))
+            page.wait_for_function("document.getElementById('player').videoWidth > 0")
+            assert player.evaluate("(video) => video.videoWidth > video.videoHeight")
+            press(modal.get_by_role("button", name="关闭"))
+            press(page.locator("#tab-story"))
+            press(page.locator("#history-button"))
+            page.locator("#history-select").select_option("2")
+            press(page.locator("#restore"))
+            expect(cards.first.locator("pre")).to_contain_text("「A」")
+            assert call(path).json()["source"] == "隔离原稿保持"
+            context.close()
+        browser.close()
+    assert calls == before, calls[len(before):]
+    print("PASS desktop/mobile manual edit without model calls, history, plan, private legacy result thumbnails and inline playback")
+
+
 def main():
     validate_contract()
     accept_analysis_adapter()
@@ -649,6 +820,7 @@ def main():
                 try:
                     accept_api(origin, store, alice, bob, video, blocked, calls)
                     accept_ai_and_projects(origin, store, alice, bob, video, calls)
+                    accept_manual_and_results(origin, store, alice, bob, evidence, calls)
                     accept_browser(origin, video, evidence)
                     accept_project_icons(origin, evidence)
                 finally:

@@ -1110,22 +1110,22 @@ def accept_platform_accounts(store, evidence):
             assert page.locator("#platform-at-a-glance button").count() == 3
             page.locator("#tab-platforms").click()
             snapshots = page.request.get(ORIGIN + auth.API + "/platform-status").json()
-            def check_ratio(platform):
+            def check_connections(platform):
                 key = platform["id"]
-                ratio = f'{platform["connected"]}/{platform["total"]} 已连接'
+                label = f'已连接 {platform["connected"]} 个账号'
                 assert platform["total"] == len(platform["accounts"])
                 assert all(account["mode"] == "real" for account in platform["accounts"])
-                expect(page.locator(f"#platform-summary [data-platform={key}] .platform-count")).to_have_text(ratio)
-                expect(page.locator(f"#platform-at-a-glance [data-platform={key}] small")).to_have_text(ratio)
+                expect(page.locator(f"#platform-summary [data-platform={key}] .platform-count")).to_have_text(label)
+                expect(page.locator(f"#platform-at-a-glance [data-platform={key}] small")).to_have_text(label)
 
             for platform in snapshots:
-                check_ratio(platform)
+                check_connections(platform)
             allowed = {"id", "label", "platform", "method", "mode", "configured", "state", "balance", "checked_at",
                        "balance_at", "attempted_at", "stale", "capability", "generation", "reason"}
             updated = page.request.get(ORIGIN + auth.API + "/platform-status").json()
             for platform in updated:
                 identifier = platform["id"]
-                check_ratio(platform)
+                check_connections(platform)
                 page.locator(f"#platform-summary [data-platform={identifier}]").click()
                 for account in platform["accounts"]:
                     row = page.locator(f'.platform-account[data-account="{account["id"]}"]')
@@ -1157,7 +1157,7 @@ def accept_platform_accounts(store, evidence):
             page.evaluate("window.scrollTo(0, 0)")
             assert page.evaluate("document.documentElement.scrollWidth <= innerWidth")
             for platform in updated:
-                check_ratio(platform)
+                check_connections(platform)
             assert not errs, errs
             if evidence:
                 page.screenshot(path=evidence / "studio-mobile-platform.png")
@@ -1170,10 +1170,13 @@ def accept_platform_accounts(store, evidence):
             page.route("**/api/video-production/platform-status", lambda route: route.fulfill(json=fixture))
             page.route(f'**/platform-status/{connected["id"]}/refresh', lambda route: route.fulfill(json=connected))
             page.locator(f'.platform-account[data-account="{connected["id"]}"] button').click()
-            check_ratio(jimeng)
+            check_connections(jimeng)
             expect(page.locator(f'.platform-account[data-account="{connected["id"]}"] .account-state')).to_have_text("授权过期")
+            jimeng["connected"] = 0
+            page.locator(f'.platform-account[data-account="{connected["id"]}"] button').click()
+            check_connections(jimeng)
             browser.close()
-        print("PASS platform ratios on desktop and mobile, real read-only refresh and isolated expiry transition")
+        print("PASS connected counts on desktop and mobile, read-only refresh, expiry and zero accounts")
     finally:
         cleanup_tenant(store, tenant)
 
