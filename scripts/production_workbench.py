@@ -1374,7 +1374,7 @@ class Workbench:
                 shots = [{"id": part["id"], "timing": f"第 {part['number']} 段 · {part['seconds']:g} 秒",
                           "raw": True, "prompt": part["text"], "visual": "", "dialogue": ""} for part in shots]
         if len(shots) * spec["count"] > durations.MAX_ITEMS:
-            raise WorkbenchError(f"每次最多提交 {durations.MAX_ITEMS} 份成片，请调整文案条数或每条份数")
+            raise WorkbenchError(f"每次最多提交 {durations.MAX_ITEMS} 份成片，请调整文案条数或每条份数", 422 if batch else 400)
         if any(len(self.prompt(shot)) > 10000 for shot in shots):
             raise WorkbenchError("单镜头生成提示超长")
         mode = account["mode"]
