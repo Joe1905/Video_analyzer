@@ -271,6 +271,7 @@ button.dialog-close .icon { width: 20px; height: 20px; }
 .subtitle-style-grid input { min-width: 0; width: 100%; min-height: 36px; }
 .subtitle-style-grid button { grid-column: span 2; }
 #media-dialog[data-subtitle-editor] { width: min(1140px, calc(100% - 20px)); }
+#media-dialog[data-subtitle-editor] > .section-heading { position: sticky; top: 0; z-index: 4; background: var(--paper); }
 .media-workspace > * { min-width: 0; }
 #subtitle-display { margin-inline-start: auto; }
 #subtitle-editor { display: grid; gap: 9px; padding: 11px; background: var(--surface); border-radius: 8px; }
@@ -301,7 +302,7 @@ button.dialog-close .icon { width: 20px; height: 20px; }
   #media-dialog[data-subtitle-editor] video { max-height: 67dvh; }
 }
 @media (max-width: 819px) {
-  #media-dialog[data-subtitle-editor] .media-view { position: sticky; top: 0; z-index: 3; padding-bottom: 8px; background: var(--paper); }
+  #media-dialog[data-subtitle-editor] .media-view { position: sticky; top: 58px; z-index: 3; padding-bottom: 8px; background: var(--paper); }
   #media-dialog[data-subtitle-editor] video { max-height: 32dvh; }
 }
 #happywan-edit-dialog button, .happywan-part .icon-button { min-height: 44px; }

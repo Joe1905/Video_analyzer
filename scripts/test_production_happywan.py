@@ -746,6 +746,8 @@ def review_subtitles(page, press, cover, device, evidence):
     expect(page.locator("#subtitle-y")).to_have_value("1560")
     first.fill("Una línea")
     verify_position(540, 1560, 60)
+    if evidence:
+        page.locator("#player-frame").screenshot(path=evidence / f"{device}-subtitles-default.png")
     first.fill(title)
     press(page.locator("#subtitle-style summary"))
     page.locator("#subtitle-size").fill("84")
@@ -762,7 +764,7 @@ def review_subtitles(page, press, cover, device, evidence):
     if evidence:
         modal.screenshot(path=evidence / f"{device}-subtitles-style.png")
     if evidence:
-        modal.screenshot(path=evidence / f"{device}-subtitles-editor.png")
+        editor.locator("#subtitle-cues").screenshot(path=evidence / f"{device}-subtitles-editor.png")
 
     file_input = page.locator("#subtitle-file")
     file_input.set_input_files({"name":"bad.srt", "mimeType":"application/octet-stream",
