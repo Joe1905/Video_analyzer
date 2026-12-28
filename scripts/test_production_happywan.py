@@ -728,7 +728,39 @@ def review_subtitles(page, press, cover, device, evidence):
     display.uncheck()
     assert player.evaluate("(video) => video.textTracks[0].mode") == "disabled"
     display.check()
-    page.wait_for_function("document.getElementById('player').textTracks[0].mode === 'showing'")
+    page.wait_for_function("!document.getElementById('subtitle-paint').hidden")
+    overlay = page.locator("#subtitle-overlay")
+    frame = page.locator("#subtitle-paint")
+    assert overlay.text_content() == title
+    expect(overlay).to_have_css("font-weight", "400")
+    expect(overlay).to_have_css("color", "rgb(255, 255, 255)")
+    def verify_position(x, y, size):
+        picture = frame.bounding_box()
+        caption = overlay.bounding_box()
+        assert abs((caption["y"] + caption["height"] - picture["y"]) - picture["height"] * y / 1920) < 2
+        assert abs((caption["x"] + caption["width"] / 2 - picture["x"]) - picture["width"] * x / 1080) < 2
+        expected_size = min(picture["width"] / 1080, picture["height"] / 1920) * size
+        assert abs(overlay.evaluate("(element) => parseFloat(getComputedStyle(element).fontSize)") - expected_size) < 0.1
+
+    verify_position(540, 1560, 60)
+    expect(page.locator("#subtitle-y")).to_have_value("1560")
+    first.fill("Una línea")
+    verify_position(540, 1560, 60)
+    first.fill(title)
+    press(page.locator("#subtitle-style summary"))
+    page.locator("#subtitle-size").fill("84")
+    page.locator("#subtitle-x").fill("600")
+    page.locator("#subtitle-y").fill("1450")
+    page.locator("#subtitle-color").fill("#ffee44")
+    verify_position(600, 1450, 84)
+    expect(overlay).to_have_css("color", "rgb(255, 238, 68)")
+    if device == "desktop":
+        press(page.get_by_role("button", name="全屏", exact=True))
+        page.wait_for_function("document.fullscreenElement?.id === 'player-frame'")
+        verify_position(600, 1450, 84)
+        page.evaluate("document.exitFullscreen()")
+    if evidence:
+        modal.screenshot(path=evidence / f"{device}-subtitles-style.png")
     if evidence:
         modal.screenshot(path=evidence / f"{device}-subtitles-editor.png")
 
@@ -739,6 +771,11 @@ def review_subtitles(page, press, cover, device, evidence):
     expect(first).to_have_value(title)
     press(editor.get_by_role("button", name="保存字幕"))
     expect(page.locator("#subtitle-state")).to_contain_text("已保存")
+    with page.expect_download() as ready:
+        press(editor.get_by_role("button", name="导出 ASS"))
+    ass = ready.value.path().read_text(encoding="utf-8")
+    assert "PlayResX: 1080" in ass and "PlayResY: 1920" in ass
+    assert "Caption,Arial Unicode MS,84,&H0044EEFF" in ass and r"\pos(600,1450)" in ass
     for extension in ("SRT", "VTT"):
         with page.expect_download() as ready:
             press(editor.get_by_role("button", name="导出 " + extension))
@@ -760,6 +797,10 @@ def review_subtitles(page, press, cover, device, evidence):
     press(cover)
     press(toggle)
     expect(first).to_have_value(title)
+    expect(page.locator("#subtitle-x")).to_have_value("600")
+    expect(page.locator("#subtitle-y")).to_have_value("1450")
+    expect(page.locator("#subtitle-size")).to_have_value("84")
+    expect(page.locator("#subtitle-color")).to_have_value("#ffee44")
     page.once("dialog", lambda confirmation: confirmation.dismiss())
     press(editor.get_by_role("button", name="从脚本提取"))
     expect(first).to_have_value(title)
@@ -790,10 +831,10 @@ def accept_manual_and_results(origin, store, alice, bob, evidence, calls):
     rendered = store.render_happywan(key, script)
     job, portrait, landscape, broken = uid(), uid(), uid(), uid()
     results = store.root.parent / platforms.SOCKET_FILE.parent / "workbench-results"
-    for item, dimensions in [(portrait, "180x320"), (landscape, "320x180")]:
+    for item, dimensions in [(portrait, "1080x1920"), (landscape, "320x180")]:
         folder = results / item
         folder.mkdir(parents=True)
-        subprocess.run(["ffmpeg", "-v", "error", "-f", "lavfi", "-i", f"testsrc2=size={dimensions}:rate=12",
+        subprocess.run(["ffmpeg", "-v", "error", "-f", "lavfi", "-i", f"testsrc2=size={dimensions}:rate=4",
                         "-t", "38" if item == portrait else "4", "-c:v", "libx264", "-preset", "ultrafast",
                         "-pix_fmt", "yuv420p", "-movflags", "+faststart", str(folder / "result.mp4")], check=True)
     shots = [{"id":item["id"], "timing":f"第 {item['number']} 段 · 38 秒", "raw":True, "prompt":item["text"]}
@@ -921,7 +962,8 @@ def accept_manual_and_results(origin, store, alice, bob, evidence, calls):
                 modal.screenshot(path=evidence / f"{device}-result-player.png")
             caption_text = review_subtitles(page, press, covers.first, device, evidence)
             result = call(captions + portrait).json()
-            assert result["cues"][0] == {"start":101, "end":1200, "text":caption_text}
+            assert result["cues"][0] == {"start":101, "end":1200, "text":caption_text, "timing":"manual"}
+            assert result["style"] == {"x":600, "y":1450, "size":84, "color":"#FFEE44"}
             assert not call(captions + landscape).json()["cues"]
             call(captions + portrait, {"revision":0, "cues":[]}, 409)
             if mobile:

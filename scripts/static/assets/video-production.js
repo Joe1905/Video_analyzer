@@ -1345,6 +1345,8 @@
     $("media-title").textContent = title;
     $("media-error").hidden = true;
     $("player").hidden = kind !== "video";
+    if (captionPath) $("player").setAttribute("controlslist", "nofullscreen");
+    else $("player").removeAttribute("controlslist");
     $("image-preview").hidden = kind !== "image";
     $(kind === "video" ? "player" : "image-preview").src = src;
     $("download").hidden = !download;

@@ -96,7 +96,7 @@ CREATE TABLE IF NOT EXISTS jobs(id TEXT PRIMARY KEY, tenant TEXT, owner TEXT, pr
                                 fingerprint TEXT, items TEXT, created REAL);
 CREATE UNIQUE INDEX IF NOT EXISTS job_dedup ON jobs(tenant, owner, fingerprint);
 CREATE INDEX IF NOT EXISTS job_project ON jobs(tenant, owner, project, created);
-CREATE TABLE IF NOT EXISTS job_subtitles(job TEXT, item TEXT, revision INTEGER NOT NULL, cues TEXT NOT NULL,
+CREATE TABLE IF NOT EXISTS job_subtitles(job TEXT, item TEXT, revision INTEGER NOT NULL, cues TEXT NOT NULL, style TEXT,
                                          PRIMARY KEY(job, item));
 """
 
@@ -196,6 +196,7 @@ class Workbench:
         self.initialize_lock = threading.Lock()
         self.asset_lock = threading.RLock()
         self.thumbnail_lock = threading.Lock()
+        self.subtitle_align_lock = threading.Lock()
         self.worker_slots = threading.BoundedSemaphore(2)
         self.libtv_browser = libtv_browser.LoginBrowser()
         self.script_slots = threading.BoundedSemaphore(2)
@@ -222,6 +223,8 @@ class Workbench:
                         init.execute("UPDATE assets SET product_id=? WHERE basic=1", (N1_PRODUCT,))
                     if "source_hash" not in {row[1] for row in init.execute("PRAGMA table_info(revisions)")}:
                         init.execute("ALTER TABLE revisions ADD COLUMN source_hash TEXT")
+                    if "style" not in {row[1] for row in init.execute("PRAGMA table_info(job_subtitles)")}:
+                        init.execute("ALTER TABLE job_subtitles ADD COLUMN style TEXT")
                 (self.root / "workbench.sqlite").chmod(0o600)
                 self.initialized = True
         conn = sqlite3.connect(self.root / "workbench.sqlite", timeout=10)
@@ -1638,7 +1641,8 @@ class Workbench:
         timeline = script["parts"][part["number"] - 1]["timeline"]
         start = happywan.ticks(timeline[0]["start"])
         cues = [{"start":(happywan.ticks(row["start"]) - start) * 100,
-                 "end":(happywan.ticks(row["end"]) - start) * 100, "text":row["voice"]["text"]}
+                 "end":(happywan.ticks(row["end"]) - start) * 100, "text":row["voice"]["text"],
+                 "language":row["voice"]["language"], "timing":"script"}
                 for row in timeline if row["voice"]]
         if not cues:
             return {"reason":"这份成片对应的脚本段没有发声台词，可导入字幕或手动添加。"}
@@ -1648,22 +1652,38 @@ class Workbench:
         if body is not None:
             video, _, _ = self.job_media(user, key, item_id)
             cues = subtitles.validate(body.get("cues"), subtitles.media_duration(video))
+            style = subtitles.style(body.get("style"))
         with self.db() as conn:
             if body is not None:
                 conn.execute("BEGIN IMMEDIATE")
             job, item = self.completed_job(conn, user, key, item_id)
-            row = conn.execute("SELECT revision, cues FROM job_subtitles WHERE job=? AND item=?",
+            row = conn.execute("SELECT revision, cues, style FROM job_subtitles WHERE job=? AND item=?",
                                (key, item_id)).fetchone()
             revision = row["revision"] if row else 0
             if body is None:
                 return {"revision":revision, "cues":json.loads(row["cues"]) if row else [],
+                        "style":json.loads(row["style"]) if row and row["style"] else subtitles.DEFAULT_STYLE,
                         "source":self.subtitle_source(conn, job, item)}
             if type(body.get("revision")) is not int or body["revision"] != revision:
                 raise WorkbenchError("字幕已在其他页面保存。请先导出当前修改，再关闭并重开成片核对新版本", 409)
-            conn.execute("""INSERT INTO job_subtitles VALUES (?, ?, ?, ?) ON CONFLICT(job, item)
-                            DO UPDATE SET revision=excluded.revision, cues=excluded.cues""",
-                         (key, item_id, revision + 1, pack(cues)))
+            conn.execute("""INSERT INTO job_subtitles VALUES (?, ?, ?, ?, ?) ON CONFLICT(job, item)
+                            DO UPDATE SET revision=excluded.revision, cues=excluded.cues, style=excluded.style""",
+                         (key, item_id, revision + 1, pack(cues), pack(style)))
         return {"revision":revision + 1}
+
+    def align_subtitles(self, user, key, item_id):
+        with self.db() as conn:
+            job, item = self.completed_job(conn, user, key, item_id)
+            source = self.subtitle_source(conn, job, item)
+        if not source.get("cues"):
+            raise WorkbenchError(source["reason"], 422)
+        video, _, _ = self.job_media(user, key, item_id)
+        if not self.subtitle_align_lock.acquire(blocking=False):
+            raise WorkbenchError("已有成片在做本地对齐，请稍后重试", 429)
+        try:
+            return subtitles.align(video, source["cues"])
+        finally:
+            self.subtitle_align_lock.release()
 
     def job_media(self, user, key, item_id):
         with self.db() as conn:
@@ -1808,7 +1828,7 @@ def handle(handler, parsed, workbench, serve_file, render, directory):
                 raise WorkbenchError("工作区已切换，请重新载入页面", 409)
         asset = re.fullmatch(r"/assets/([a-f0-9]{32})(?:/(thumbnail|preview|original|download|replace|visibility|product|delete))?", path)
         project = re.fullmatch(r"/projects/([a-f0-9]{32})(?:/(save|rewrite|restore|jobs|assets|source|source-preview|source-apply|happywan|happywan-edit|happywan-failures|vidu-studio|edit|delete))?", path)
-        job = re.fullmatch(r"/jobs/([a-f0-9]{32})(?:/(advance|media|thumbnail|subtitles)(?:/([a-f0-9]{32}))?)?", path)
+        job = re.fullmatch(r"/jobs/([a-f0-9]{32})(?:/(advance|media|thumbnail|subtitles|subtitle-align)(?:/([a-f0-9]{32}))?)?", path)
         observation = re.fullmatch(r"/platform-status/((?:libtv-cli|jimeng|vidu)-[0-9]+)/refresh", path)
         if method in {"GET", "HEAD"}:
             if asset and asset[2] in {"thumbnail", "preview", "original", "download"}:
@@ -1908,6 +1928,8 @@ def handle(handler, parsed, workbench, serve_file, render, directory):
                     result = workbench.confirm(user, body)
                 elif job and job[2] == "subtitles" and job[3]:
                     result = workbench.job_subtitles(user, job[1], job[3], body)
+                elif job and job[2] == "subtitle-align" and job[3]:
+                    result = workbench.align_subtitles(user, job[1], job[3])
                 elif job and job[2] == "advance" and not job[3]:
                     result = workbench.advance(user, job[1])
                 else:

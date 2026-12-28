@@ -4,6 +4,8 @@
   const $ = id => document.getElementById("subtitle-" + id);
   const maxCues = 500;
   const maxBytes = 160000;
+  const defaultStyle = {x:540, y:1560, size:60, color:"#FFFFFF"};
+  const timingLabels = {script:"脚本预估", audio:"音频匹配", manual:"手动校对", imported:"导入时码"};
   const encoder = new TextEncoder();
   const byStart = cues => [...cues].sort((a, b) => a.start - b.start);
   const seconds = ms => (ms / 1000).toFixed(3).replace(/\.?0+$/, "");
@@ -40,7 +42,7 @@
         if (!times) throw new Error("缺少开始或结束时间");
         const content = lines.map(line => line === "\u00a0" ? "" : line).join("\n");
         cues.push({start:timecode(times[1], vtt), end:timecode(times[2], vtt),
-          text:vtt ? content.replace(/&(amp|lt|gt|nbsp|lrm|rlm);/g, (_, name) => entities[name]) : content});
+          text:vtt ? content.replace(/&(amp|lt|gt|nbsp|lrm|rlm);/g, (_, name) => entities[name]) : content, timing:"imported"});
       } catch (error) {
         throw new Error("第 " + (cues.length + 1) + " 条字幕：" + error.message);
       }
@@ -74,11 +76,42 @@
     return (vtt ? "WEBVTT\n\n" : "") + blocks.join("\n\n") + "\n";
   }
 
+  function assExport(cues, style, video) {
+    const scale = Math.min(video.videoWidth / 1080, video.videoHeight / 1920) || 1;
+    const width = Math.round(video.videoWidth / scale) || 1080;
+    const height = Math.round(video.videoHeight / scale) || 1920;
+    const x = Math.round(style.x * width / 1080);
+    const y = Math.round(style.y * height / 1920);
+    const rgb = style.color.slice(1).match(/../g).reverse().join("");
+    const assTime = ms => clock(ms).slice(1, -1);
+    const events = byStart(cues).flatMap(cue => {
+      const lines = cue.text.split("\n");
+      return lines.map((line, index) => {
+        const bottom = Math.round(y - (lines.length - index - 1) * style.size * 1.12);
+        const text = line.replace(/\\/g, "\\\u2060").replace(/[{}]/g, brace => "\\" + brace);
+        return "Dialogue: 0," + assTime(Math.floor(cue.start / 10) * 10) + ","
+          + assTime(Math.ceil(cue.end / 10) * 10) + ",Caption,,0,0,0,,{\\an2\\pos(" + x + "," + bottom + ")}" + text;
+      });
+    });
+    return [
+      "[Script Info]", "ScriptType: v4.00+", "PlayResX: " + width, "PlayResY: " + height, "ScaledBorderAndShadow: yes", "",
+      "[V4+ Styles]",
+      "Format: Name, Fontname, Fontsize, PrimaryColour, SecondaryColour, OutlineColour, BackColour, Bold, Italic, Underline, StrikeOut, ScaleX, ScaleY, Spacing, Angle, BorderStyle, Outline, Shadow, Alignment, MarginL, MarginR, MarginV, Encoding",
+      "Style: Caption,Arial Unicode MS," + style.size + ",&H00" + rgb + ",&H00FFFFFF,&H00000000,&H00000000,0,0,0,0,100,100,0,0,1,4,0,2,0,0,0,1", "",
+      "[Events]", "Format: Layer, Start, End, Style, Name, MarginL, MarginR, MarginV, Effect, Text", ...events, "",
+    ].join("\n");
+  }
+
   window.createProductionSubtitles = (player, api) => {
     const dialog = player.closest("dialog");
-    let state, track, duration = 0, nextFrame;
+    const frame = document.getElementById("player-frame");
+    let state, track, duration = 0, nextFrame, nativeFullscreen = false;
     const rows = new Map();
-    const snapshot = () => JSON.stringify(byStart(state.cues));
+    const signature = (cues, style) => JSON.stringify({
+      cues:byStart(cues).map(({start, end, text, timing}) => [start, end, text, timing || "manual"]),
+      style:[style.x, style.y, style.size, style.color],
+    });
+    const snapshot = () => signature(state.cues, state.style);
     const dirty = () => state?.ready && (state.saved !== snapshot() || Boolean(state.invalid));
 
     function showMessage(text, error = false) {
@@ -88,7 +121,11 @@
     }
 
     function applyTrack() {
-      if (!track && state?.cues.length) track = player.addTextTrack("subtitles", "外挂字幕");
+      if (!track && state?.cues.length) {
+        track = player.addTextTrack("subtitles", "外挂字幕");
+        track.addEventListener("cuechange", paint);
+      }
+      paint();
       if (!track) return;
       // Hidden mode still exposes cues for removal when display is toggled off.
       track.mode = "hidden";
@@ -96,13 +133,42 @@
       for (const cue of state?.cues || []) {
         if (cue.text.trim()) track.addCue(new VTTCue(cue.start / 1000, cue.end / 1000, escapeVtt(cue.text)));
       }
-      track.mode = state?.cues.length && $("visible").checked ? "showing" : "disabled";
+      track.mode = state?.cues.length && $("visible").checked ? (nativeFullscreen ? "showing" : "hidden") : "disabled";
+    }
+
+    function paint() {
+      const now = player.currentTime * 1000;
+      const cues = state?.cues.filter(cue => cue.start <= now && now < cue.end) || [];
+      const paintbox = $("paint");
+      const text = $("overlay");
+      paintbox.hidden = nativeFullscreen || !$("visible").checked || !cues.length || !player.videoWidth;
+      if (paintbox.hidden) {
+        text.textContent = "";
+        return;
+      }
+      const bounds = player.getBoundingClientRect();
+      const base = frame.getBoundingClientRect();
+      const ratio = Math.min(bounds.width / player.videoWidth, bounds.height / player.videoHeight);
+      const width = player.videoWidth * ratio;
+      const height = player.videoHeight * ratio;
+      const scale = Math.min(width / 1080, height / 1920);
+      Object.assign(paintbox.style, {
+        left:bounds.left - base.left + (bounds.width - width) / 2 + "px",
+        top:bounds.top - base.top + (bounds.height - height) / 2 + "px",
+        width:width + "px", height:height + "px",
+      });
+      const {x, y, size, color} = state.style;
+      Object.assign(text.style, {left:x / 1080 * 100 + "%", top:y / 1920 * 100 + "%",
+        fontSize:size * scale + "px", color});
+      text.style.setProperty("--subtitle-stroke", 8 * scale + "px");
+      text.textContent = cues.map(cue => cue.text).join("\n");
     }
 
     function updatePlayback() {
       const ms = player.currentTime * 1000;
       $("playhead").style.left = Math.min(100, duration ? ms * 100 / duration : 0) + "%";
       for (const [cue, row] of rows) row.toggleAttribute("data-playing", cue.start <= ms && ms < cue.end);
+      paint();
     }
 
     function updateButtons() {
@@ -113,10 +179,12 @@
       $("display").hidden = !count;
       $("import").disabled = !ready || state.importing;
       $("extract").disabled = !ready || !state.source?.cues.length || state.importing;
+      $("align").disabled = !ready || !state.source?.cues.length || state.aligning;
       $("add").disabled = !ready || count >= maxCues;
       $("save").disabled = !ready || !dirty() || state.saving || state.importing;
       $("earlier").disabled = $("later").disabled = !ready || !count;
-      $("srt").disabled = $("vtt").disabled = !count;
+      $("srt").disabled = $("vtt").disabled = $("ass").disabled = !count;
+      for (const field of ["x", "y", "size", "color", "default-style"]) $(field).disabled = !state?.ready;
     }
 
     function updateTimes(typing) {
@@ -152,7 +220,7 @@
         row.toggleAttribute("data-selected", cue === state.selected);
         const time = document.createElement("button");
         time.type = "button";
-        time.textContent = seconds(cue.start) + " – " + seconds(cue.end) + " 秒";
+        cueLabel(time, cue);
         time.setAttribute("aria-label", "跳转第 " + (index + 1) + " 条字幕");
         time.onclick = () => { if (select(cue) && duration) player.currentTime = cue.start / 1000; };
         const remove = document.createElement("button");
@@ -178,6 +246,8 @@
         text.onfocus = () => select(cue);
         text.oninput = () => {
           cue.text = text.value;
+          if (cue.timing === "audio") cue.timing = "manual";
+          cueLabel(time, cue);
           applyTrack();
           updateButtons();
         };
@@ -188,13 +258,19 @@
       if (state?.selected) $("selected-label").textContent = "第 " + (ordered.indexOf(state.selected) + 1) + " 条字幕区间";
     }
 
+    function cueLabel(element, cue) {
+      const timing = document.createElement("small");
+      timing.textContent = timingLabels[cue.timing] || timingLabels.manual;
+      element.replaceChildren(seconds(cue.start) + " – " + seconds(cue.end) + " 秒", timing);
+    }
+
     function refreshListTimes() {
       const list = $("cues");
       const ordered = byStart(state.cues);
       ordered.forEach((cue, index) => {
         const row = rows.get(cue);
         const [time, remove, text] = row.children;
-        time.textContent = seconds(cue.start) + " – " + seconds(cue.end) + " 秒";
+        cueLabel(time, cue);
         time.setAttribute("aria-label", "跳转第 " + (index + 1) + " 条字幕");
         remove.setAttribute("aria-label", "删除第 " + (index + 1) + " 条字幕");
         text.setAttribute("aria-label", "第 " + (index + 1) + " 条字幕正文");
@@ -230,15 +306,20 @@
       draw();
     }
 
+    function fitted(cues) {
+      return cues.filter(cue => cue.start < duration).map(({start, end, text, timing}) =>
+        ({start, end:Math.min(end, duration), text, timing}));
+    }
+
     function extract(automatic = false) {
       const source = state.source;
       if (!source?.cues.length || !duration) return;
       if (!automatic && (state.cues.length || dirty()) && !window.confirm("用脚本台词替换当前字幕草稿？保存后才会更新已保存轨道。")) return;
-      const cues = source.cues.filter(cue => cue.start < duration).map(cue => ({...cue, end:Math.min(cue.end, duration)}));
+      const cues = fitted(source.cues);
       if (!cues.length) return showMessage("脚本台词均落在成片时长之外，可导入字幕或手动添加。", true);
       replace(cues);
       const adjusted = cues.length < source.cues.length || source.cues.some(cue => cue.end > duration);
-      showMessage("已从提交的脚本提取 " + cues.length + " 条台词。"
+      showMessage("已从提交的脚本提取 " + cues.length + " 条台词，时间为脚本预估。"
         + (adjusted ? "已裁齐片尾，片外台词未加入。" : "") + " 请按成片试听核对。");
     }
 
@@ -255,7 +336,9 @@
         const result = await api(session.path);
         if (state !== session) return;
         Object.assign(session, {cues:result.cues, source:result.source, revision:result.revision,
-          saved:JSON.stringify(byStart(result.cues)), selected:result.cues[0], ready:true});
+          style:result.style || {...defaultStyle}, selected:result.cues[0], ready:true});
+        session.saved = snapshot();
+        writeStyle();
         $("source").textContent = result.source?.cues.length
           ? "提交来源：脚本版本 " + result.source.revision + " · 第 " + result.source.segment + " 段"
           : result.source?.reason || "";
@@ -273,11 +356,15 @@
     function reset() {
       state = undefined;
       duration = 0;
+      if (document.fullscreenElement === frame) document.exitFullscreen().catch(() => {});
+      nativeFullscreen = false;
       cancelAnimationFrame(nextFrame);
       $("offset").value = "0.1";
       $("toggle").hidden = true;
+      $("fullscreen").hidden = true;
       $("toggle").setAttribute("aria-expanded", "false");
       $("editor").hidden = true;
+      $("style").open = false;
       dialog.removeAttribute("data-subtitle-editor");
       $("file").value = "";
       $("source").textContent = "";
@@ -290,6 +377,7 @@
       if (!path) return;
       state = {path, cues:[], ready:false};
       $("toggle").hidden = false;
+      $("fullscreen").hidden = false;
       load(state);
     }
 
@@ -306,6 +394,7 @@
         return false;
       }
       cue[edge] = ms;
+      cue.timing = "manual";
       state.invalid = "";
       showMessage("");
       updateTimes(typing);
@@ -320,7 +409,7 @@
       const step = $("offset").valueAsNumber;
       const delta = Math.round(step * 1000) * direction;
       if (!Number.isSafeInteger(delta) || !delta) return showMessage("请输入大于零的偏移秒数。", true);
-      const cues = byStart(state.cues).map(cue => ({...cue, start:cue.start + delta, end:cue.end + delta}));
+      const cues = byStart(state.cues).map(cue => ({...cue, start:cue.start + delta, end:cue.end + delta, timing:"manual"}));
       try {
         checkTrack(cues, duration);
       } catch (error) {
@@ -345,6 +434,29 @@
     $("visible").onchange = applyTrack;
     $("retry").onclick = () => load(state);
     $("extract").onclick = () => extract();
+    $("align").onclick = async () => {
+      const session = state;
+      const original = snapshot();
+      if (session.cues.length && !window.confirm("对齐会重新以提交时的台词为底稿。保留当前字幕请先保存或导出。继续对齐？")) return;
+      session.aligning = true;
+      updateButtons();
+      showMessage("正在本地识别音轨并逐句匹配，可能需要片刻。");
+      try {
+        const result = await api(session.path.replace("/subtitles/", "/subtitle-align/"), {});
+        if (state !== session) return;
+        if (snapshot() !== original || session.invalid) return showMessage("字幕在对齐期间已修改，保留你的修改。");
+        if (!result.matched) return showMessage("音轨没有可靠的逐句匹配，当前字幕未替换。请按成片听校。");
+        const cues = fitted(result.cues);
+        replace(cues);
+        showMessage("按音轨匹配 " + cues.filter(cue => cue.timing === "audio").length
+          + " 条；其余时码仍为脚本预估，请逐句听校。");
+      } catch (error) {
+        if (state === session && error.name !== "AbortError") showMessage(error.message, true);
+      } finally {
+        session.aligning = false;
+        if (state === session) updateButtons();
+      }
+    };
     $("import").onclick = () => $("file").click();
     $("file").onchange = async () => {
       const session = state;
@@ -380,7 +492,7 @@
     $("add").onclick = () => {
       if (state.invalid) return $(state.invalid).focus();
       const start = Math.max(0, Math.min(duration - 1, Math.round(player.currentTime * 1000)));
-      const cue = {start, end:Math.min(start + 2000, duration), text:""};
+      const cue = {start, end:Math.min(start + 2000, duration), text:"", timing:"manual"};
       state.cues.push(cue);
       state.selected = cue;
       $("visible").checked = true;
@@ -408,18 +520,53 @@
     };
     $("earlier").onclick = () => shift(-1);
     $("later").onclick = () => shift(1);
+    for (const edge of ["start", "end"]) {
+      $("use-" + edge).onclick = () => {
+        if (changeTime(edge, Math.round(player.currentTime * 1000))) refreshListTimes();
+      };
+    }
+    function writeStyle() {
+      for (const key of Object.keys(defaultStyle)) $(key).value = state.style[key];
+    }
+    for (const key of Object.keys(defaultStyle)) {
+      $(key).oninput = () => {
+        const input = $(key);
+        if (!input.validity.valid || !input.value) return;
+        state.style[key] = key === "color" ? input.value.toUpperCase() : input.valueAsNumber;
+        updateButtons();
+        paint();
+      };
+      $(key).onchange = () => { if (!$(key).validity.valid || !$(key).value) $(key).value = state.style[key]; };
+    }
+    $("default-style").onclick = () => {
+      state.style = {...defaultStyle};
+      writeStyle();
+      updateButtons();
+      paint();
+    };
+    $("fullscreen").onclick = async () => {
+      try {
+        if (frame.requestFullscreen) await frame.requestFullscreen();
+        else if (player.webkitEnterFullscreen) player.webkitEnterFullscreen();
+        else showMessage("当前浏览器未提供页内全屏。", true);
+      } catch {
+        if (player.webkitEnterFullscreen) player.webkitEnterFullscreen();
+        else showMessage("当前浏览器无法进入全屏。", true);
+      }
+    };
     $("save").onclick = async () => {
       const session = state;
       if (session.invalid) return $(session.invalid).focus();
       const cues = byStart(session.cues).map(cue => ({...cue}));
+      const style = {...session.style};
       session.saving = true;
       updateButtons();
       try {
         checkTrack(cues, duration);
-        const result = await api(session.path, {revision:session.revision, cues});
+        const result = await api(session.path, {revision:session.revision, cues, style});
         if (state !== session) return;
         session.revision = result.revision;
-        session.saved = JSON.stringify(cues);
+        session.saved = signature(cues, style);
         showMessage("字幕已保存。");
       } catch (error) {
         if (state === session && error.name !== "AbortError") showMessage(error.message, true);
@@ -428,13 +575,13 @@
         if (state === session) updateButtons();
       }
     };
-    for (const extension of ["srt", "vtt"]) {
+    for (const extension of ["srt", "vtt", "ass"]) {
       $(extension).onclick = () => {
         try {
           if (state.invalid) return $(state.invalid).focus();
           checkTrack(byStart(state.cues), duration);
-          const vtt = extension === "vtt";
-          const blob = new Blob([serialize(state.cues, vtt)], {type:vtt ? "text/vtt;charset=utf-8" : "application/x-subrip;charset=utf-8"});
+          const text = extension === "ass" ? assExport(state.cues, state.style, player) : serialize(state.cues, extension === "vtt");
+          const blob = new Blob([text], {type:extension === "vtt" ? "text/vtt;charset=utf-8" : "text/plain;charset=utf-8"});
           const url = URL.createObjectURL(blob);
           const link = document.createElement("a");
           link.href = url;
@@ -454,6 +601,10 @@
     });
     player.addEventListener("timeupdate", updatePlayback);
     player.addEventListener("seeking", updatePlayback);
+    player.addEventListener("webkitbeginfullscreen", () => { nativeFullscreen = true; applyTrack(); });
+    player.addEventListener("webkitendfullscreen", () => { nativeFullscreen = false; applyTrack(); });
+    new ResizeObserver(paint).observe(player);
+    document.addEventListener("fullscreenchange", paint);
     window.addEventListener("beforeunload", event => {
       if (dirty()) { event.preventDefault(); event.returnValue = ""; }
     });

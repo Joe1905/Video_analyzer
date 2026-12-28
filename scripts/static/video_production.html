@@ -329,11 +329,14 @@
   <div class="section-heading"><h2 id="media-title">预览</h2><button type="button" class="dialog-close" data-close aria-label="关闭" title="关闭"><span data-icon="close"></span></button></div>
   <div class="media-workspace">
     <div class="media-view">
-      <video id="player" controls playsinline preload="metadata" hidden></video><img id="image-preview" alt="" hidden>
+      <div id="player-frame"><video id="player" controls controlslist="nofullscreen" playsinline preload="metadata" hidden></video>
+        <div id="subtitle-paint" aria-hidden="true" hidden><p id="subtitle-overlay"></p></div>
+      </div><img id="image-preview" alt="" hidden>
       <p id="media-error" class="notice" role="status" hidden>预览加载失败，请关闭弹窗后重试。</p>
       <div class="actions">
         <a id="download" class="button" hidden>下载原件</a>
         <button type="button" id="subtitle-toggle" aria-expanded="false" aria-controls="subtitle-editor" hidden>字幕</button>
+        <button type="button" id="subtitle-fullscreen" hidden>全屏</button>
         <label class="check" id="subtitle-display" hidden><input type="checkbox" id="subtitle-visible">显示字幕</label>
       </div>
     </div>
@@ -343,11 +346,23 @@
         <input id="subtitle-file" type="file" accept=".srt,.vtt,text/vtt,application/x-subrip" hidden>
         <button type="button" id="subtitle-import">导入 SRT/VTT</button>
         <button type="button" id="subtitle-extract">从脚本提取</button>
+        <button type="button" id="subtitle-align">本地音频对齐</button>
         <button type="button" id="subtitle-add">添加字幕</button>
       </div>
       <p id="subtitle-source" class="muted"></p>
       <p id="subtitle-message" class="notice" role="status" hidden></p>
       <button type="button" id="subtitle-retry" hidden>重新读取</button>
+      <details id="subtitle-style">
+        <summary>字幕样式与位置</summary>
+        <div class="subtitle-style-grid">
+          <label>水平 X<input type="number" id="subtitle-x" min="0" max="1080" step="1"></label>
+          <label>底边 Y<input type="number" id="subtitle-y" min="0" max="1920" step="1"></label>
+          <label>字号（px）<input type="number" id="subtitle-size" min="18" max="160" step="1"></label>
+          <label>文字颜色<input type="color" id="subtitle-color"></label>
+          <button type="button" id="subtitle-default-style">恢复默认</button>
+        </div>
+        <p class="muted">位置和字号按 1080×1920 画面换算。ASS 保留样式，SRT 和 VTT 导出字幕与时间。</p>
+      </details>
       <div id="subtitle-timing">
         <div class="subtitle-scale" aria-hidden="true"><span>0 秒</span><span id="subtitle-duration"></span></div>
         <div id="subtitle-timeline" title="点击跳转"><div id="subtitle-markers"></div><span id="subtitle-playhead"></span></div>
@@ -359,6 +374,7 @@
             <button type="button" data-edge="start" data-step="100" aria-label="开始延后 0.1 秒">+0.1</button>
             <input type="range" id="subtitle-start-range" aria-label="拖动开始时间" min="0" step="1">
           </div>
+          <div class="actions"><button type="button" id="subtitle-use-start">用当前播放位置设开始</button><button type="button" id="subtitle-use-end">用当前播放位置设结束</button></div>
           <div class="subtitle-time">
             <label>结束（秒）<input type="number" id="subtitle-end" min="0" step="0.001"></label>
             <button type="button" data-edge="end" data-step="-100" aria-label="结束提前 0.1 秒">−0.1</button>
@@ -376,6 +392,7 @@
       <div class="actions subtitle-save-actions">
         <button type="button" id="subtitle-srt">导出 SRT</button>
         <button type="button" id="subtitle-vtt">导出 VTT</button>
+        <button type="button" id="subtitle-ass">导出 ASS</button>
         <button type="button" id="subtitle-save" class="primary">保存字幕</button>
       </div>
     </section>
