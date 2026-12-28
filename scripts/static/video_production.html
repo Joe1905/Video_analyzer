@@ -135,22 +135,42 @@
         <div id="render-layout" class="render-layout" hidden>
       <details id="generation" class="generation-panel" open>
         <summary>生成片段</summary>
-        <div class="section-heading"><p class="muted">选择已保存的镜头后核对账号、数量与预算。</p><span id="live-state" class="status-pill"></span></div>
+        <div class="section-heading"><span id="live-state" class="status-pill"></span></div>
         <p id="generation-source-note" class="muted"></p>
         <form id="generation-form">
-          <label>生成内容<select id="generation-input"><option value="prompt">分段提示词／分镜</option><option value="source">原稿全文</option></select></label>
+          <label>生成内容<select id="generation-input"><option value="prompt">分段提示词／分镜</option><option value="source">原稿全文</option><option value="batch">批量文案</option></select></label>
+          <section id="generation-batch" hidden aria-label="批量文案">
+            <div class="actions">
+              <input type="file" id="generation-batch-files" accept=".txt,.md,.docx,.pdf" multiple hidden>
+              <button type="button" id="generation-batch-import"><span data-icon="upload"></span>批量导入原稿</button>
+              <button type="button" id="generation-batch-add">添加一条</button>
+            </div>
+            <details class="source">
+              <summary>粘贴多条文案</summary>
+              <label>在两条文案之间单独一行写 <code>===下一条===</code><textarea id="generation-batch-paste" rows="4"></textarea></label>
+              <button type="button" id="generation-batch-split">加入本批次</button>
+            </details>
+            <p id="generation-batch-summary" class="muted" role="status"></p>
+            <div id="generation-batch-rows"></div>
+            <p id="generation-batch-import-status" class="muted" role="status"></p>
+            <ul id="generation-batch-import-errors" class="notice" hidden></ul>
+          </section>
           <div class="field-grid">
             <label>平台<select id="platform"></select></label><label>账号<select id="account"></select></label>
             <label>模型<select id="model"></select></label><label>比例<select id="ratio"></select></label>
-            <label>片段时长<select id="duration"></select></label><label>分辨率<select id="size"></select></label>
-            <label>每镜头份数<select id="count"><option>1</option><option>2</option><option>3</option></select></label>
+            <label id="duration-mode-field">时长方式<select id="duration-mode"><option value="auto">按文案自动匹配</option><option value="manual">统一手动时长</option></select></label>
+            <label><span id="generation-duration-label">片段时长（秒）</span><select id="duration"></select></label>
+            <label>分辨率<select id="size"></select><small id="generation-size-note" class="muted"></small></label>
+            <label><span id="generation-count-label">每镜头份数</span><select id="count"><option>1</option><option>2</option><option>3</option></select></label>
           </div>
           <div class="generation-account"><p id="generation-account-summary"></p><button id="view-platform-status" type="button" class="compact-button">查看接入状态</button></div>
           <p class="muted" id="platform-note"></p>
           <div class="actions"><button type="button" id="account-status">检查账号授权</button><span id="account-note" role="status"></span></div>
           <fieldset id="generation-scope"><legend>镜头范围</legend><div id="scope" class="choices"></div></fieldset>
-          <fieldset><legend>参考素材</legend><div id="reference-list" class="choices"></div></fieldset>
+          <fieldset><legend>参考素材</legend><p class="muted" id="generation-reference-note"></p><div id="reference-list" class="generation-refs"></div></fieldset>
+          <section id="generation-preview" aria-label="实际提交文案"></section>
           <label id="transient-label" class="check"><input type="checkbox" id="transient"> 模拟一次状态回查超时</label>
+          <label id="batch-failure-label" class="check" hidden><input type="checkbox" id="batch-failure"> 模拟首份未提交失败</label>
           <div class="actions"><button type="submit" class="primary">查看报价与确认单</button></div>
         </form>
       </details>
@@ -329,6 +349,7 @@
   <form id="confirm-form">
     <div class="section-heading"><h2>确认生成</h2><button type="button" class="dialog-close" data-close aria-label="关闭" title="关闭"><span data-icon="close"></span></button></div>
     <div id="plan-summary"></div><details id="plan-content"><summary id="plan-content-title">查看将使用的镜头提示词</summary><pre id="plan-prompts"></pre></details>
+    <section id="plan-batch" aria-label="逐条报价及文案" hidden></section>
     <button type="button" id="plan-copy-prompts" hidden>复制本次提示词</button>
     <a id="plan-official" class="button" target="_blank" rel="noopener noreferrer" hidden>在官方平台核价并确认</a>
     <label id="budget-field">本次积分预算<input type="number" id="budget" min="0" max="1000000" step="any" required></label>

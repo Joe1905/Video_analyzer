@@ -18,6 +18,7 @@ from production_auth import API, PAGE, SESSION, STATE, WorkbenchError
 import production_auth as auth
 import production_happywan as happywan
 import production_source_file as source_file
+import production_duration as durations
 import production_subtitles as subtitles
 import production_vidu_studio as vidu_studio
 import production_libtv_browser as libtv_browser
@@ -1235,9 +1236,22 @@ class Workbench:
         if user.get("team_live"):
             self.platform_status.refresh_libtv(config)
         accounts = self.accounts(user, config)
+        reference = config.get("default_generation_asset")
+        default_ref = None
+        if platforms.valid_id(reference):
+            with self.db() as conn:
+                try:
+                    candidate = self.asset(conn, user, reference, "use", config)
+                except WorkbenchError:
+                    pass
+                else:
+                    if candidate["kind"] == "image" and candidate["product_id"] == N1_PRODUCT:
+                        default_ref = reference
         return {"name": user["name"], "projects": self.projects(user), "platforms": platforms.CONTRACTS,
                 "ratios": platforms.RATIOS, "visibility": VISIBILITY, "manage": self.can_manage(user, config),
                 "asset_products": ASSET_PRODUCTS, "default_asset_product": N1_PRODUCT,
+                "default_generation_asset":default_ref, "default_generation_configured":platforms.valid_id(reference),
+                "generation_limit":durations.MAX_ITEMS,
                 "product_name": PRODUCT_NAME, "default_project_title": DEFAULT_PROJECT_TITLE,
                 "live": config.get("live") is True and any(item["mode"] == "live" for item in accounts.values()),
                 "text_live": self.text_allowed(user, config),
@@ -1289,6 +1303,7 @@ class Workbench:
         spec = platforms.parameters(platform, body)
         studio = body.get("studio")
         original = body.get("input_mode") == "source"
+        batch = body.get("input_mode") == "batch"
         with self.db() as conn:
             project = self.project(conn, user, body.get("project"))
             if body.get("revision") != project["head"]:
@@ -1297,7 +1312,21 @@ class Workbench:
             refs = self.refs(conn, user, body.get("refs", []), platform, config, spec["model"])
             if platform == "vidu" and spec["model"] == vidu_studio.MODEL and not refs:
                 raise WorkbenchError("请为 Vidu Q4 作业绑定至少一张已入库图片", 409)
-            if original:
+            if batch:
+                if studio is not None:
+                    raise WorkbenchError("批量文案不能同时使用 Vidu Studio 作业单", 422)
+                shots = []
+                for index, row in enumerate(self.duration_rows(body, platform, spec), 1):
+                    text = row.pop("text")
+                    if row["error"]:
+                        raise WorkbenchError(f"文案 {index}：{row['error']}", 422)
+                    shots.append({"id":auth.digest(f"{project['id']}:batch:{text}:{row['duration']}")[:32],
+                                  "timing":f"文案 {index}", "raw":True, "prompt":text, "visual":"", "dialogue":"",
+                                  "duration":row["duration"], "duration_note":row["note"]})
+                if len({shot["id"] for shot in shots}) != len(shots):
+                    raise WorkbenchError("批次中有相同文案和时长，请移除重复项。多份成片使用份数设置", 422)
+                spec["input_mode"] = "batch"
+            elif original:
                 if studio is not None or body.get("source_hash") != source_hash:
                     raise WorkbenchError("原稿或制作方式已变更，请重新加载后确认", 409)
                 text = project["source"]
@@ -1309,6 +1338,12 @@ class Workbench:
                 shots = [{"id":auth.digest(f"{project['id']}:source:{source_hash}")[:32], "timing":"原稿全文",
                           "raw":True, "prompt":text, "visual":"", "dialogue":""}]
                 spec["input_mode"] = "source"
+                if "duration_mode" in body:
+                    row = self.duration_rows({**body, "entries":[text]}, platform, spec)[0]
+                    if row["error"]:
+                        raise WorkbenchError(row["error"], 422)
+                    spec["duration"] = row["duration"]
+                    spec["duration_note"] = row["note"]
             elif studio is not None:
                 if (platform != "vidu" or spec["model"] != vidu_studio.MODEL or not isinstance(studio, dict)
                         or studio.get("source_hash") != source_hash):
@@ -1327,7 +1362,7 @@ class Workbench:
                         or len(set(selected)) != len(selected) or set(selected) - {shot["id"] for shot in choices}):
                     raise WorkbenchError("请选择至少一个有效片段")
                 shots = [shot for shot in choices if shot["id"] in selected]
-            if not original and studio is None and isinstance(script, dict):
+            if not original and not batch and studio is None and isinstance(script, dict):
                 uploads = {ref["id"]: ref["blob"] for ref in script["manifest"]}
                 for part in shots:
                     required = [item["id"] for item in part["uploads"]]
@@ -1338,8 +1373,8 @@ class Workbench:
                         raise WorkbenchError("所选时长短于原始提示词时间轴，请提高时长或选择其他模型", 409)
                 shots = [{"id": part["id"], "timing": f"第 {part['number']} 段 · {part['seconds']:g} 秒",
                           "raw": True, "prompt": part["text"], "visual": "", "dialogue": ""} for part in shots]
-        if len(shots) * spec["count"] > 6:
-            raise WorkbenchError("每次最多提交 6 个独立片段")
+        if len(shots) * spec["count"] > durations.MAX_ITEMS:
+            raise WorkbenchError(f"每次最多提交 {durations.MAX_ITEMS} 份成片，请调整文案条数或每条份数")
         if any(len(self.prompt(shot)) > 10000 for shot in shots):
             raise WorkbenchError("单镜头生成提示超长")
         mode = account["mode"]
@@ -1350,11 +1385,14 @@ class Workbench:
         if mode == "live":
             if config.get("live") is not True:
                 raise WorkbenchError("真实生成尚未开启", 409)
-            value = self.provider(account, "quote", spec, refs)
-            quote = platforms.quote_value(value.get("credits"))
-            quote_reason = value.get("detail") or "平台未返回可核对的免费报价"
-            if personal and value.get("state") != "personal_connected":
-                raise WorkbenchError("本人 LibTV 登录暂不可用，请刷新授权状态", 409)
+            for shot in shots if batch else [None]:
+                value = self.provider(account, "quote", {**spec, "duration":shot["duration"]} if shot else spec, refs)
+                quote = platforms.quote_value(value.get("credits"))
+                quote_reason = value.get("detail") or "平台未返回可核对的免费报价"
+                if personal and value.get("state") != "personal_connected":
+                    raise WorkbenchError("本人 LibTV 登录暂不可用，请刷新授权状态", 409)
+                if shot:
+                    shot.update(unit_price=quote, quote_note=quote_reason if quote is None else "")
             if spec["schedule_mode"] == "nopeak" and quote is not None and quote != 0:
                 quote, quote_reason = None, "普通闲时未返回零积分报价，请在官方页面核对额度档"
             if platform != "libtv":
@@ -1367,19 +1405,84 @@ class Workbench:
                     binding=account["binding"], mode=mode, unit_price=quote, balance_at_quote=balance, source_hash=source_hash,
                     transport=account.get("transport"), personal=personal,
                     transient=mode == "mock" and body.get("transient") is True)
+        if batch and mode == "mock":
+            for shot in shots:
+                shot.update(unit_price=0, quote_note="")
+            spec["mock_one_failure"] = body.get("mock_one_failure") is True
+        if batch:
+            prices = [shot["unit_price"] for shot in shots]
+            if any(price is None for price in prices):
+                quote_reason = "批次中有文案未返回可核对的报价"
+            spec["unit_price"] = None
+            spec["total_price"] = None if None in prices else sum(prices) * spec["count"]
         key = uid()
         with self.db() as conn:
             conn.execute("DELETE FROM plans WHERE expires<=?", (time.time(),))
             conn.execute("INSERT INTO plans VALUES (?, ?, ?, ?, ?)",
                          (key, *self.principal(user), pack(spec), time.time() + 600))
         quantity = len(shots) * spec["count"]
-        price = 0 if mode == "mock" else None if quote is None else quote * quantity
+        price = self.plan_price(spec)
+        unknown_charge = self.unknown_price(spec)
         enough = price is not None and (balance is None or balance >= price)
         return {"id": key, "spec": self.public_spec(spec), "quantity": quantity, "price": price, "balance": balance,
                 "reason": quote_reason if price is None else "该账号可查询的积分余额不足" if not enough else None,
                 "official_url": platforms.OFFICIAL_WEB.get(platform) if mode == "live" and price is None and not personal else None,
-                "unknown_charge": personal and price is None,
-                "can_submit": mode == "mock" or config.get("live") is True and (enough or personal and price is None)}
+                "unknown_charge": unknown_charge,
+                "can_submit": mode == "mock" or config.get("live") is True and (enough or unknown_charge)}
+
+    @staticmethod
+    def duration_rows(body, platform, spec):
+        entries = body.get("entries")
+        if not isinstance(entries, list) or not 1 <= len(entries) <= durations.MAX_ITEMS:
+            raise WorkbenchError(f"请填写 1 至 {durations.MAX_ITEMS} 条文案", 422)
+        contract = platforms.CONTRACTS[platform]
+        supported = contract.get("model_durations", {}).get(spec["model"], contract["durations"])
+        limit = vidu_studio.PROMPT_LIMIT if platform == "vidu" and spec["model"] == vidu_studio.MODEL else 10000
+        rows = []
+        for text in entries:
+            result = {"text":text, "error":"", "duration":None, "note":""}
+            try:
+                text = source_file.source_text(text)
+                if not text.strip() or len(text) > limit:
+                    raise WorkbenchError(f"请填写文案，{contract['label']} 所选模型最多 {limit} 字符（当前 {len(text)} 字符）", 422)
+                estimate = durations.estimate(text)
+                mode = body.get("duration_mode", "manual")
+                chosen = durations.choose(estimate, supported, spec["duration"], mode)
+                observation = estimate["note"] + (f" {estimate['seconds']:g} 秒" if estimate["seconds"] is not None else "")
+                head = "手动设置" if mode == "manual" else "按所选时长" if estimate["seconds"] is None else "自动匹配"
+                result.update(text=text, duration=chosen, note=f"{head} {chosen} 秒 · {observation}")
+            except WorkbenchError as error:
+                result["error"] = str(error)
+            rows.append(result)
+        return rows
+
+    def preview_durations(self, user, body):
+        with self.db() as conn:
+            project = self.project(conn, user, body.get("project"))
+        if body.get("input_mode") == "source":
+            body = {**body, "entries":[project["source"]]}
+        platform = body.get("platform")
+        if not isinstance(platform, str):
+            raise WorkbenchError("请选择平台", 422)
+        spec = platforms.parameters(platform, body)
+        return [{key: value for key, value in row.items() if key != "text"}
+                for row in self.duration_rows(body, platform, spec)]
+
+    @staticmethod
+    def plan_price(spec):
+        if spec["mode"] == "mock":
+            return 0
+        if spec.get("input_mode") == "batch":
+            return spec["total_price"]
+        return None if spec["unit_price"] is None else spec["unit_price"] * len(spec["shots"]) * spec["count"]
+
+    @staticmethod
+    def unknown_price(spec):
+        if not spec.get("personal") or spec["mode"] != "live":
+            return False
+        if spec.get("input_mode") == "batch":
+            return all(shot["unit_price"] is None for shot in spec["shots"])
+        return spec["unit_price"] is None
 
     @staticmethod
     def public_spec(spec):
@@ -1412,21 +1515,21 @@ class Workbench:
             spec = json.loads(plan["spec"])
             account = self.account(user, spec["account"], config, spec["binding"])
             personal = spec.get("personal") is True and bool(account.get("personal_owner"))
-            unknown_charge = personal and spec["unit_price"] is None and body.get("unknown_charge") is True
+            batch = spec.get("input_mode") == "batch"
+            unknown_charge = personal and self.unknown_price(spec) and body.get("unknown_charge") is True
             if not unknown_charge and budget is None:
                 raise WorkbenchError("请核对积分预算或明确同意费用未知")
             project = self.project(conn, user, spec["project"])
             original = spec.get("input_mode") == "source"
-            if (not original and project["head"] != spec["revision"]
-                    or spec.get("source_hash") != auth.digest(project["source"])):
+            if not batch and ((not original and project["head"] != spec["revision"])
+                              or spec.get("source_hash") != auth.digest(project["source"])):
                 raise WorkbenchError("脚本版本已更改，请重新报价", 409)
             if spec["refs"] != self.refs(conn, user, [ref["id"] for ref in spec["refs"]], spec["platform"], config, spec["model"]):
                 raise WorkbenchError("参考素材已变更，请重新报价", 409)
-            quantity = len(spec["shots"]) * spec["count"]
+            price = self.plan_price(spec)
             balance = spec.get("balance_at_quote")
             if spec["mode"] == "live" and (config.get("live") is not True or account["mode"] != "live"
-                    or not unknown_charge and (spec["unit_price"] is None or spec["unit_price"] * quantity > budget
-                    or balance is not None and spec["unit_price"] * quantity > balance)):
+                    or not unknown_charge and (price is None or price > budget or balance is not None and price > balance)):
                 raise WorkbenchError("当前未启用真实生成，或没有可核对且在预算内的平台报价", 409)
             fingerprint_data = {field: spec[field] for field in (
                 "project", "revision", "shots", "refs", "platform", "binding", "mode",
@@ -1438,11 +1541,24 @@ class Workbench:
                 fingerprint_data["schedule_mode"] = spec["schedule_mode"]
             if personal:
                 fingerprint_data["personal"] = True
+            if batch:
+                fingerprint_data = {"batch":sorted(self.manuscript_keys(spec))}
             fingerprint = auth.digest(pack(fingerprint_data))
             existing = conn.execute("SELECT * FROM jobs WHERE tenant=? AND owner=? AND fingerprint=?",
                                     (*self.principal(user), fingerprint)).fetchone()
             if existing:
                 return self.job_view(existing)
+            if batch or original:
+                current_keys = self.manuscript_keys(spec)
+                prior_jobs = conn.execute("SELECT spec FROM jobs WHERE tenant=? AND owner=? AND project=?",
+                                          (*self.principal(user), project["id"]))
+                for row in prior_jobs:
+                    submitted = json.loads(row["spec"])
+                    if submitted.get("input_mode") not in {"source", "batch"} or not (
+                            batch or submitted["input_mode"] == "batch"):
+                        continue
+                    if current_keys.intersection(self.manuscript_keys(submitted)):
+                        raise WorkbenchError("有文案已按相同设置建任务。请回查原任务，或移除已有文案后重新确认", 409)
             spec["budget"] = None if unknown_charge else budget
             spec["unknown_charge"] = unknown_charge
             real = spec["mode"] == "live"
@@ -1465,6 +1581,12 @@ class Workbench:
                     self.worker_slots.release()
                 raise
         return self.job_view(row)
+
+    @staticmethod
+    def manuscript_keys(spec):
+        shared = {key: spec.get(key) for key in ("project", "platform", "binding", "mode", "model", "ratio", "size", "refs", "count")}
+        return {auth.digest(pack({**shared, "duration":shot.get("duration", spec["duration"]), "prompt":shot["prompt"]}))
+                for shot in spec["shots"]}
 
     def run_confirmed(self, user, key, spec, account, confirmed):
         try:
@@ -1493,7 +1615,46 @@ class Workbench:
         spec = json.loads(row["spec"])
         items = json.loads(row["items"])
         return {"id": row["id"], "spec": self.public_spec(spec), "created": row["created"],
-                "items": [{key: value for key, value in item.items() if key not in {"remote", "claim"}} for item in items]}
+            "items": [{key: value for key, value in item.items() if key not in {"remote", "claim"}} for item in items]}
+
+    def retry_batch_item(self, user, key, item_id, body):
+        attempt = body.get("attempt")
+        if body.get("confirm") is not True or type(attempt) is not int or attempt < 0:
+            raise WorkbenchError("请确认仅重试这一份成片及原费用条件", 422)
+        with self.db() as conn:
+            conn.execute("BEGIN IMMEDIATE")
+            row = self.job(conn, user, key)
+            spec, items = json.loads(row["spec"]), json.loads(row["items"])
+            item = next((entry for entry in items if entry["id"] == item_id), None)
+            if not item or spec.get("input_mode") != "batch":
+                raise WorkbenchError("找不到可重试的批次成片", 404)
+            current = item.get("attempt", 0)
+            if attempt < current:
+                return self.job_view(row)
+            if attempt != current or not item.get("retry_safe") or item["state"] != "failed" or item["remote"]:
+                raise WorkbenchError("本项未确认可以重试，请回查原任务，避免重复扣费", 409)
+            real = spec["mode"] == "live"
+            config = self.config()
+            account = self.account(user, spec["account"], config, spec["binding"])
+            if real and (config.get("live") is not True or spec["refs"] != self.refs(
+                    conn, user, [ref["id"] for ref in spec["refs"]], spec["platform"], config, spec["model"])):
+                raise WorkbenchError("素材或真实生成权限已变更", 409)
+            if real and not self.worker_slots.acquire(blocking=False):
+                raise WorkbenchError("制作通道繁忙，未发起重试", 429)
+            try:
+                item.update(state="confirmed" if real else "queued", retry_safe=False, attempt=current + 1,
+                            message="已确认仅重试本项", started=time.time())
+                conn.execute("UPDATE jobs SET items=? WHERE id=?", (pack(items), key))
+                updated = self.job_view(self.job(conn, user, key))
+                conn.commit()
+                if real:
+                    threading.Thread(target=self.run_confirmed, args=(user, key, spec, account, [item]),
+                                     daemon=True, name="production-retry").start()
+                return updated
+            except Exception:
+                if real:
+                    self.worker_slots.release()
+                raise
 
     def jobs(self, user, project):
         with self.db() as conn:
@@ -1509,9 +1670,11 @@ class Workbench:
             spec, items = json.loads(row["spec"]), json.loads(row["items"])
             config = self.config()
             if spec["mode"] == "mock":
-                for item in items:
+                for index, item in enumerate(items):
                     state = item["state"]
-                    if state == "queued":
+                    if state == "queued" and index == 0 and spec.get("mock_one_failure") and not item.get("attempt"):
+                        item.update(state="failed", retry_safe=True, message="模拟失败：未向平台提交")
+                    elif state == "queued":
                         item.update(state="running", message="模拟平台已接单")
                     elif state == "running" and spec["transient"]:
                         item.update(state="query_error", message="模拟状态查询超时，刷新可续查原任务")
@@ -1526,7 +1689,8 @@ class Workbench:
                 now = time.time()
                 for item in items:
                     if item["state"] == "queued" or (item["state"] == "confirmed" and now - item["started"] > 480):
-                        item.update(state="failed", message="提交未开始，请核对原任务记录后决定后续操作")
+                        item.update(state="failed", retry_safe=spec.get("input_mode") == "batch",
+                                    message="提交未开始，请核对原任务记录后决定后续操作")
                     if item["state"] in {"submitting", "checking"} and now - item.get("started", now) > 100:
                         item.update(state="query_error" if item["remote"] else "unknown",
                                     message="上次请求中断，原任务不会自动重提")
@@ -1576,30 +1740,34 @@ class Workbench:
         if action == "submit":
             shot = next(shot for shot in spec["shots"] if shot["id"] == item["shot"])
             payload["prompt"] = self.prompt(shot)
+            payload["duration"] = shot.get("duration", spec["duration"])
+            unit_price = shot.get("unit_price", spec["unit_price"])
+            payload["unit_price"] = unit_price
+            retry_safe = spec.get("input_mode") == "batch"
             with self.asset_lock:
                 try:
                     with self.db() as conn:
                         refs = self.refs(conn, user, [ref["id"] for ref in spec["refs"]], spec["platform"], config, spec["model"])
                 except WorkbenchError:
-                    result.update(state="failed", message="参考素材权限已变更，请重新选择")
+                    result.update(state="failed", retry_safe=retry_safe, message="参考素材权限已变更，请重新选择")
                     return
                 if spec["refs"] != refs or config.get("live") is not True:
-                    result.update(state="failed", message="参考素材或真实生成开关已变更")
+                    result.update(state="failed", retry_safe=retry_safe, message="参考素材或真实生成开关已变更")
                     return
                 quote = self.provider(account, "quote", payload, refs)
                 current = platforms.quote_value(quote.get("credits"))
                 if spec.get("personal"):
                     if quote.get("state") != "personal_connected" or not spec.get("unknown_charge"):
-                        result.update(state="failed", message="个人授权失效或未确认未知费用")
+                        result.update(state="failed", retry_safe=retry_safe, message="个人授权失效或未确认未知费用")
                         return
-                elif current is None or current > spec["unit_price"]:
-                    result.update(state="failed", message="实时价格超出确认范围或无法核对")
+                elif current is None or unit_price is None or current > unit_price:
+                    result.update(state="failed", retry_safe=retry_safe, message="实时价格超出确认范围或无法核对")
                     return
                 if spec["platform"] != "libtv":
                     state = self.provider(account, "status")
                     balance = platforms.quote_value(state.get("balance"))
                     if state.get("state") != "connected" or balance is not None and balance < current:
-                        result.update(state="failed", message="账号授权失效或可查询积分不足")
+                        result.update(state="failed", retry_safe=retry_safe, message="账号授权失效或可查询积分不足")
                         return
                 response = self.provider(account, action, payload, refs, job=item["id"])
         else:
@@ -1648,11 +1816,12 @@ class Workbench:
         shot = next((shot for shot in spec["shots"] if shot["id"] == item["shot"]), None)
         revision = spec.get("revision")
         unavailable = {"reason":"这份成片没有可匹配的脚本对白时间轴，可导入字幕或手动添加。"}
-        if spec.get("input_mode") == "source" and shot and spec.get("source_hash") == auth.digest(shot["prompt"]):
+        if shot and (spec.get("input_mode") == "batch" or spec.get("input_mode") == "source"
+                     and spec.get("source_hash") == auth.digest(shot["prompt"])):
             cues = subtitles.from_manuscript(shot["prompt"])
             if not cues:
                 return {"reason":"本片使用确认时的原稿。原稿没有可核对的逐句时码、语种和发声人，请导入字幕或手动添加。"}
-            return {"revision":revision, "source_version":spec["source_hash"][:10], "cues":cues}
+            return {"revision":revision, "source_version":auth.digest(shot["prompt"])[:10], "cues":cues}
         if not shot or not shot.get("raw") or type(revision) is not int:
             return unavailable
         saved = conn.execute("SELECT script FROM revisions WHERE project=? AND number=?",
@@ -1854,7 +2023,7 @@ def handle(handler, parsed, workbench, serve_file, render, directory):
                 raise WorkbenchError("工作区已切换，请重新载入页面", 409)
         asset = re.fullmatch(r"/assets/([a-f0-9]{32})(?:/(thumbnail|preview|original|download|replace|visibility|product|delete))?", path)
         project = re.fullmatch(r"/projects/([a-f0-9]{32})(?:/(save|rewrite|restore|jobs|assets|source|source-preview|source-apply|happywan|happywan-edit|happywan-failures|vidu-studio|edit|delete))?", path)
-        job = re.fullmatch(r"/jobs/([a-f0-9]{32})(?:/(advance|media|thumbnail|subtitles|subtitle-align)(?:/([a-f0-9]{32}))?)?", path)
+        job = re.fullmatch(r"/jobs/([a-f0-9]{32})(?:/(advance|media|thumbnail|subtitles|subtitle-align|retry)(?:/([a-f0-9]{32}))?)?", path)
         observation = re.fullmatch(r"/platform-status/((?:libtv-cli|jimeng|vidu)-[0-9]+)/refresh", path)
         if method in {"GET", "HEAD"}:
             if asset and asset[2] in {"thumbnail", "preview", "original", "download"}:
@@ -1961,6 +2130,8 @@ def handle(handler, parsed, workbench, serve_file, render, directory):
                     result = workbench.platform_status.refresh(observation[1], config)
                 elif path == "/plans":
                     result = workbench.plan(user, body)
+                elif path == "/duration-preview":
+                    result = workbench.preview_durations(user, body)
                 elif path == "/jobs":
                     result = workbench.confirm(user, body)
                 elif job and job[2] == "subtitles" and job[3]:
@@ -1969,6 +2140,8 @@ def handle(handler, parsed, workbench, serve_file, render, directory):
                     result = workbench.align_subtitles(user, job[1], job[3])
                 elif job and job[2] == "advance" and not job[3]:
                     result = workbench.advance(user, job[1])
+                elif job and job[2] == "retry" and job[3]:
+                    result = workbench.retry_batch_item(user, job[1], job[3], body)
                 else:
                     raise WorkbenchError("找不到该内容", 404)
         else:

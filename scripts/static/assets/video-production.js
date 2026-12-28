@@ -19,6 +19,8 @@
   let platformDirectory = [], platformFocus = "libtv";
   let libtvAuthorizationSlot;
   const folderBatch = new Map();
+  const generationDrafts = new Map();
+  let generationPreviewTimer, generationPreviewSequence = 0, productBoardId;
   let requests = new AbortController();
   const selectionKey = "video-production.selection-change";
   const newId = () => Array.from(crypto.getRandomValues(new Uint8Array(16)),
@@ -249,6 +251,10 @@
     batches = [];
     activeBatch = undefined;
     folderBatch.clear();
+    generationDrafts.clear();
+    clearTimeout(generationPreviewTimer);
+    ++generationPreviewSequence;
+    productBoardId = undefined;
     platformDirectory = [];
     libtvAuthorizationSlot = undefined;
     platformFocus = "libtv";
@@ -403,6 +409,9 @@
       $("vidu-studio-form").reset();
       $("vidu-studio").open = false;
       studioRefs = [];
+      $("duration-mode").value = "auto";
+      $("batch-failure").checked = false;
+      $("generation-batch-paste").value = "";
       const saved = detail.versions[0].happywan;
       $("happywan-topic").value = saved?.input.topic ?? detail.brief;
       $("happywan-source").checked = saved?.input.use_source ?? Boolean(detail.custom_source || detail.versions[0].shots.length);
@@ -446,15 +455,22 @@
     const hasPrompt = Boolean(shots.length || project.versions[0].happywan?.parts.length);
     selector.options[0].disabled = !hasPrompt;
     selector.options[1].disabled = !hasSource;
-    if (hasSource && (preferred === "source" || !hasPrompt)) selector.value = "source";
-    else selector.value = "prompt";
+    if (preferred === "batch") selector.value = "batch";
+    else if (hasSource && (preferred === "source" || !hasPrompt)) selector.value = "source";
+    else selector.value = hasPrompt ? "prompt" : "batch";
     const original = selector.value === "source";
+    const batch = selector.value === "batch";
     $("generate-source").hidden = !hasSource;
-    $("generation-form").hidden = !hasPrompt && !hasSource;
-    $("generation-scope").hidden = original;
+    $("generation-form").hidden = false;
+    $("generation-scope").hidden = original || batch;
+    $("generation-batch").hidden = !batch;
+    $("duration-mode-field").hidden = !original && !batch;
+    $("generation-count-label").textContent = batch ? "每条文案份数" : "每镜头份数";
     $("generation-source-note").textContent = original ? "原稿全文将原样用于每份成片，可在确认单核对。"
-      : hasPrompt ? "将使用已保存的分段提示词或分镜，可在确认单核对全文。"
-      : "请先保存原稿，或在脚本区构建提示词。";
+      : batch ? "每份文件或每条文案独立制作，共用下方的生成设置。"
+      : "将使用已保存的分段提示词或分镜，可在确认单核对全文。";
+    if (batch) drawBatchDraft();
+    accountChanged();
     drawRefs();
   }
   $("generation-input").onchange = () => generationInput();
@@ -575,8 +591,11 @@
         return choice;
       }));
     } else {
-      $("scope").replaceChildren(...revision.shots.map((shot, index) =>
-        checkbox("镜头 " + (index + 1) + " · " + shot.timing, shot.id, index === 0)));
+      $("scope").replaceChildren(...revision.shots.map((shot, index) => {
+        const label = checkbox("镜头 " + (index + 1) + " · " + shot.timing, shot.id, index === 0);
+        label.querySelector("input").onchange = drawRefs;
+        return label;
+      }));
     }
   }
   function drawComparison() {
@@ -1096,14 +1115,18 @@
       ? item.personal ? " · 本人个人空间" : key === "libtv" ? " · 工作台不可生成" : " · 团队真实账号" : "")]), preferred?.id);
     options($("model"), contract.models);
     modelChanged();
-    options($("size"), contract.sizes, "720p");
+    options($("size"), contract.sizes, contract.sizes.includes("480p") ? "480p" : contract.sizes[0]);
+    $("generation-size-note").textContent = contract.sizes.includes("480p") ? "" :
+      "该平台不支持 480p。可选 " + contract.sizes.join("、");
     $("platform-note").textContent = contract.note;
     accountChanged();
     drawRefs();
   }
-  function modelChanged(duration = 5) {
+  function modelChanged(preferred = 5) {
     const contract = app.platforms[$("platform").value];
-    options($("duration"), contract.model_durations?.[$("model").value] || contract.durations, duration);
+    const values = contract.model_durations?.[$("model").value] || contract.durations;
+    options($("duration"), values, values.find(value => value >= preferred) ?? values.at(-1));
+    scheduleGenerationPreview();
   }
   function accountChanged() {
     const current = app.accounts.find(account => account.id === $("account").value);
@@ -1121,6 +1144,7 @@
         : status?.reason || "工作台暂时无法核验当前账号的制作状态。";
     }
     $("transient-label").hidden = !mock;
+    $("batch-failure-label").hidden = !(mock && $("generation-input").value === "batch");
   }
   $("view-platform-status").onclick = () => {
     platformFocus = $("platform").value;
@@ -1287,21 +1311,219 @@
     }
     $("libtv-authorization-note").textContent = result.detail || "团队暂未核验，原授权和本次登录均已保留。";
   }, $("libtv-team-confirm"));
+  function generationDraft() {
+    if (!generationDrafts.has(project.id)) generationDrafts.set(project.id, {entries:[], refs:new Map()});
+    return generationDrafts.get(project.id);
+  }
+  function generationParameters() {
+    return {project:project.id, revision:project.head, platform:$("platform").value, account:$("account").value,
+      model:$("model").value, ratio:$("ratio").value, size:$("size").value,
+      duration:Number($("duration").value), count:Number($("count").value)};
+  }
+  function promptPreview(label, text, note) {
+    const detail = node("details", undefined, "generation-text");
+    const letters = Array.from(text);
+    const preview = letters.length > 72 ? letters.slice(0, 72).join("") + "…" : text;
+    detail.append(node("summary", label + " · " + (preview || "未填写")),
+      node("pre", text));
+    if (note) detail.append(node("p", note, "muted"));
+    return detail;
+  }
+  function drawSubmissionPreview(results = []) {
+    if (!project) return;
+    const mode = $("generation-input").value;
+    const label = $("generation-duration-label");
+    label.textContent = mode !== "prompt" && $("duration-mode").value === "auto" ? "未识别时采用（秒）" : "片段时长（秒）";
+    let entries;
+    if (mode === "batch") entries = generationDraft().entries.map((entry, index) => ["文案 " + (index + 1), entry.text]);
+    else if (mode === "source") entries = [["原稿全文", project.source]];
+    else {
+      const ids = new Set(selected("scope"));
+      const version = project.versions[0];
+      entries = version.happywan ? version.happywan.parts.filter(part => ids.has(part.id))
+        .map(part => ["第 " + part.number + " 段", part.text]) : version.shots.filter(shot => ids.has(shot.id))
+        .map(shot => [shot.timing || "镜头", [shot.prompt, shot.visual, shot.dialogue].join("\n")]);
+    }
+    const region = $("generation-preview");
+    const old = [...region.querySelectorAll("details")];
+    region.replaceChildren(...(entries.length ? [node("strong", "本次实际提交的文案"),
+      ...entries.map(([name, text], index) => {
+        const detail = promptPreview(name, text, results[index]?.error || results[index]?.note);
+        detail.open = old[index]?.querySelector("summary").textContent === detail.querySelector("summary").textContent
+          && old[index].open;
+        return detail;
+      })] : []));
+    $("generation-batch-rows").querySelectorAll("[data-duration]").forEach((output, index) => {
+      const result = results[index];
+      output.textContent = result?.error || result?.note || "";
+      output.dataset.error = String(Boolean(result?.error));
+    });
+  }
+  function scheduleGenerationPreview() {
+    if (!project) return;
+    clearTimeout(generationPreviewTimer);
+    const sequence = ++generationPreviewSequence;
+    const mode = $("generation-input").value;
+    drawSubmissionPreview();
+    const entries = mode === "batch" ? generationDraft().entries.map(entry => entry.text) : [project.source];
+    if (mode === "prompt" || !entries.length || entries.some(text => Array.from(text).length > 16000)) return;
+    const params = {...generationParameters(), input_mode:mode, duration_mode:$("duration-mode").value};
+    if (mode === "batch") params.entries = entries;
+    generationPreviewTimer = setTimeout(async () => {
+      try {
+        const results = await api("/duration-preview", params);
+        if (sequence === generationPreviewSequence) drawSubmissionPreview(results);
+      } catch (error) {
+        if (sequence === generationPreviewSequence && error.name !== "AbortError") message(error.message, true);
+      }
+    }, 170);
+  }
+  function drawBatchDraft() {
+    const {entries, importing, errors = [], status = ""} = generationDraft();
+    const limit = app.generation_limit;
+    $("generation-batch-summary").textContent = entries.length + " 条 · 共 " + (entries.length * Number($("count").value))
+      + " 份 · 每批最多 " + limit + " 份";
+    $("generation-batch-import").disabled = Boolean(importing) || entries.length >= limit;
+    $("generation-batch-add").disabled = entries.length >= limit;
+    $("generation-batch-import-status").textContent = status;
+    $("generation-batch-import-errors").hidden = !errors.length;
+    $("generation-batch-import-errors").replaceChildren(...errors.map(error => node("li", error)));
+    $("generation-batch-rows").replaceChildren(...entries.map((entry, index) => {
+      const label = "文案 " + (index + 1);
+      const row = node("article", undefined, "generation-draft");
+      const head = node("div", undefined, "section-heading");
+      const remove = button("移除", () => {
+        generationDraft().entries.splice(index, 1);
+        drawBatchDraft();
+      });
+      remove.setAttribute("aria-label", "移除" + label);
+      head.append(node("strong", label + (entry.name ? " · " + entry.name : "")), remove);
+      const input = node("textarea");
+      input.rows = 3;
+      input.value = entry.text;
+      input.setAttribute("aria-label", label);
+      input.oninput = () => {
+        entry.text = input.value;
+        scheduleGenerationPreview();
+      };
+      const result = node("p", "", "muted");
+      result.dataset.duration = "";
+      if (entry.warning) row.append(node("p", entry.warning, "notice"));
+      row.append(head, input, result);
+      return row;
+    }));
+    scheduleGenerationPreview();
+  }
+  function appendBatchDraft(entries) {
+    const draft = generationDraft();
+    if (draft.entries.length + entries.length > app.generation_limit) {
+      throw new Error("文案数量超出上限，请先移除部分文案。未加入本次输入");
+    }
+    draft.entries.push(...entries);
+    drawBatchDraft();
+  }
+  $("generation-batch-add").onclick = () => run(() => {
+    appendBatchDraft([{text:""}]);
+    $("generation-batch-rows").querySelector("article:last-child textarea").focus();
+  });
+  $("generation-batch-split").onclick = () => run(() => {
+    const input = $("generation-batch-paste");
+    const entries = input.value.split(/\r?\n[ \t]*===下一条===[ \t]*\r?\n/).map(text => ({text}));
+    if (entries.some(entry => !entry.text.trim())) throw new Error("分隔符两侧须有文案。当前粘贴内容已保留");
+    appendBatchDraft(entries);
+    input.value = "";
+  });
+  $("generation-batch-import").onclick = () => $("generation-batch-files").click();
+  $("generation-batch-files").onchange = async event => {
+    const files = [...event.target.files];
+    event.target.value = "";
+    if (!files.length || !app || !project) return;
+    const workspace = app;
+    const projectId = project.id;
+    const draft = generationDraft();
+    if (draft.importing) return;
+    draft.importing = true;
+    draft.errors = [];
+    const current = () => app === workspace && project?.id === projectId && $("generation-input").value === "batch";
+    draft.status = "正在读取 " + files.length + " 份文件…";
+    drawBatchDraft();
+    let accepted = 0;
+    for (const file of files) {
+      if (app !== workspace) return;
+      try {
+        if (draft.entries.length >= workspace.generation_limit) throw new Error("本批次已达上限");
+        const entry = await api("/source-file?name=" + encodeURIComponent(file.name), file, true);
+        if (app !== workspace) return;
+        if (draft.entries.length >= workspace.generation_limit) throw new Error("本批次已达上限");
+        draft.entries.push({text:entry.source, name:entry.name, warning:entry.warning});
+        ++accepted;
+      } catch (error) {
+        if (error.name === "AbortError" || app !== workspace) return;
+        draft.errors.push(file.name + "：" + error.message);
+      }
+    }
+    draft.importing = false;
+    draft.status = "已加入 " + accepted + " 份文件" + (draft.errors.length ? " · " + draft.errors.length + " 份未加入" : "");
+    if (current()) drawBatchDraft();
+  };
+  $("duration-mode").onchange = $("duration").onchange = $("size").onchange = scheduleGenerationPreview;
+  $("count").onchange = () => {
+    if ($("generation-input").value === "batch") drawBatchDraft();
+    else scheduleGenerationPreview();
+  };
+
   function drawRefs() {
     const contract = app?.platforms[$("platform").value];
     if (!contract) return;
-    const parts = $("generation-input").value === "source" ? null : project?.versions[0].happywan?.parts;
+    const mode = $("generation-input").value;
+    const parts = mode === "prompt" ? project?.versions[0].happywan?.parts : null;
     const first = parts?.find(part => selected("scope").includes(part.id));
     const ordered = first?.uploads.map(ref => ref.id) || [];
-    const keep = new Set(parts ? ordered : project?.assets || []);
     const available = assets.filter(item => item.use && contract.refs.includes(item.kind));
-    if (ordered.length) available.sort((left, right) => {
-      const position = asset => ordered.includes(asset.id) ? ordered.indexOf(asset.id) : ordered.length;
+    const preferences = project ? generationDraft().refs : null;
+    const key = first?.id || mode;
+    const manual = preferences?.get(key);
+    const productImages = available.filter(asset => asset.kind === "image" && asset.product_id === app.default_asset_product);
+    const named = productImages.filter(asset => /^画板\s*1(?:\.png)?$/iu.test(asset.name.normalize("NFKC").trim()));
+    const pinned = productImages.find(asset => asset.id === (app.default_generation_asset || productBoardId));
+    const board = pinned || (!app.default_generation_configured && !productBoardId && named.length === 1 ? named[0] : null);
+    if (board) productBoardId = board.id;
+    const initial = ordered.length ? ordered : [...new Set([board?.id, ...(project?.assets || [])].filter(Boolean))]
+      .filter(id => available.some(asset => asset.id === id)).slice(0, contract.model_ref_limits?.[$("model").value] || contract.limit);
+    const keep = new Set(manual || initial);
+    if (initial.length) available.sort((left, right) => {
+      const position = asset => initial.includes(asset.id) ? initial.indexOf(asset.id) : initial.length;
       return position(left) - position(right);
     });
-    $("reference-list").replaceChildren(...available.map(asset => checkbox(asset.name, asset.id, keep.has(asset.id))));
+    $("generation-reference-note").textContent = ordered.length ? "当前分段沿用已绑定的参考素材顺序。"
+      : manual ? "保留了手动选择。"
+      : board ? "已默认选用产品图片「" + board.name + "」，可取消或替换。"
+      : named.length > 1 && !app.default_generation_configured && !productBoardId ? "产品库有重复的「画板 1」图片，请手动选择。"
+      : "当前找不到可用的产品图「画板 1」，可手动选择参考素材。";
+    $("reference-list").replaceChildren(...available.map(asset => {
+      const label = checkbox("", asset.id, keep.has(asset.id));
+      const input = label.querySelector("input");
+      input.onchange = () => {
+        const remembered = new Set(preferences?.get(key) || initial);
+        if (input.checked) remembered.add(asset.id);
+        else remembered.delete(asset.id);
+        preferences?.set(key, [...remembered]);
+        $("generation-reference-note").textContent = "保留了手动选择。";
+      };
+      if (asset.kind === "image") {
+        const image = node("img");
+        image.alt = "";
+        image.loading = "lazy";
+        image.src = base + "/assets/" + asset.id + "/thumbnail";
+        image.onerror = () => { image.hidden = true; };
+        label.append(image);
+      }
+      label.append(node("span", asset.name));
+      return label;
+    }));
     if (!available.length) $("reference-list").append(node("span", contract.limit
       ? "暂无该平台可引用的素材" : "这个平台的首版入口使用纯文本", "muted"));
+    scheduleGenerationPreview();
   }
   function drawJobs() {
     $("jobs").replaceChildren(...jobs.map(job => {
@@ -1313,21 +1535,44 @@
         "/" + job.items.length + " 完成"),
         button("回查原任务", () => advance(job.id)));
       const original = spec.input_mode === "source";
-      card.append(head, node("p", (original ? "原稿版本 " + spec.source_hash.slice(0, 10) : "脚本版本 " + spec.revision) + " · " + spec.model + " · " +
-        spec.duration + " 秒 · " + (spec.unknown_charge ? "费用未知，未设上限" : "预算 " + spec.budget + " 积分"), "muted"));
+      const batch = spec.input_mode === "batch";
+      const scope = batch ? spec.shots.length + " 条文案 · " + job.items.length + " 份"
+        : (original ? "原稿版本 " + spec.source_hash.slice(0, 10) : "脚本版本 " + spec.revision) + " · " + spec.duration + " 秒";
+      card.append(head, node("p", scope + " · " + spec.model + " · " + spec.size + " · "
+        + (spec.unknown_charge ? "费用未知，未设上限" : "预算 " + spec.budget + " 积分"), "muted"));
       if (original) {
         const source = node("details");
         source.className = "job-source";
         source.append(node("summary", "查看提交时的原稿"), node("pre", spec.shots[0].prompt));
         card.append(source);
       }
+      if (batch) {
+        const source = node("details", undefined, "job-source");
+        source.append(node("summary", "查看每条提交时的文案"),
+          ...spec.shots.map(shot => promptPreview(shot.timing + " · " + shot.duration + " 秒", shot.prompt, shot.duration_note)));
+        card.append(source);
+      }
       job.items.forEach(item => {
         const row = node("div", undefined, "item");
         const shot = spec.shots.find(candidate => candidate.id === item.shot);
-        const label = (shot?.timing || "片段") + " · 第 " + item.sample + " 份";
+        const label = (shot?.timing || "片段") + (batch && shot ? " · " + shot.duration + " 秒" : "") + " · 第 " + item.sample + " 份";
         const status = node("span", label + " · " + (statuses[item.state] || item.state)
           + (item.message ? " · " + item.message : ""));
         row.append(status);
+        if (batch && item.state === "failed" && item.retry_safe) {
+          row.append(button("仅重试本份", async () => {
+            const terms = shot.unit_price == null ? "费用未知，可能扣费，无法保证积分上限"
+              : "沿用原单份上限 " + shot.unit_price + " 积分";
+            if (!window.confirm("确认仅重试「" + label + "」？" + terms + "。")) return;
+            const workspace = app;
+            const current = project?.id;
+            const value = await api("/jobs/" + job.id + "/retry/" + item.id,
+              {confirm:true, attempt:item.attempt || 0});
+            if (workspace !== app || current !== project?.id) return;
+            jobs = jobs.map(entry => entry.id === value.id ? value : entry);
+            drawJobs();
+          }));
+        }
         if (item.state === "succeeded") {
           const uri = base + "/jobs/" + job.id + "/media/" + item.id;
           const link = node("a", "下载", "button");
@@ -1796,28 +2041,41 @@
     const value = await api("/plans", request);
     if (project?.id === settings.project && studioDraft?.settings === settings) showPlan(value);
   }, $("studio-quote"));
+  function generationRequest() {
+    const mode = $("generation-input").value;
+    const original = mode === "source";
+    const batch = mode === "batch";
+    if (dirty && !original && !batch) throw new Error("请先保存脚本");
+    const current = project;
+    if (batch && generationDraft().importing) throw new Error("请等原稿文件读取完成");
+    const source = original ? {input_mode:mode, source_hash:current.source_hash, duration_mode:$("duration-mode").value}
+      : batch ? {input_mode:mode, entries:generationDraft().entries.map(entry => entry.text),
+        duration_mode:$("duration-mode").value, mock_one_failure:$("batch-failure").checked}
+      : {shots:selected("scope")};
+    return {...generationParameters(), ...source, refs:selected("reference-list"), transient:$("transient").checked};
+  }
   onForm("generation-form", async () => {
-    const original = $("generation-input").value === "source";
-    if (dirty && !original) throw new Error("请先保存脚本");
     const workspace = app;
     const current = project;
-    const value = await api("/plans", {project:current.id, revision:current.head, account:$("account").value,
-      model:$("model").value, ratio:$("ratio").value, size:$("size").value,
-      duration:Number($("duration").value), count:Number($("count").value),
-      ...(original ? {input_mode:"source", source_hash:current.source_hash} : {shots:selected("scope")}),
-      refs:selected("reference-list"), transient:$("transient").checked});
-    if (workspace === app && current === project) showPlan(value);
+    const payload = generationRequest();
+    const value = await api("/plans", payload);
+    if (workspace === app && current === project) {
+      if (JSON.stringify(payload) !== JSON.stringify(generationRequest())) throw new Error("文案或参数已更改，请重新核价");
+      showPlan(value);
+    }
   });
   function showPlan(value) {
     plan = value;
     const spec = plan.spec;
     const original = spec.input_mode === "source";
+    const batch = spec.input_mode === "batch";
     const price = plan.price === null ? "报价未知" : "预计 " + plan.price + " 积分";
     $("plan-summary").replaceChildren(node("p", app.platforms[spec.platform].label + " · " + spec.account_label +
       " · " + (spec.mode === "mock" ? "受控模拟" : "真实平台") + " · " + price),
-    node("p", spec.model + " · " + spec.ratio + " · " + spec.size + " · " + spec.duration + " 秒" +
+    node("p", spec.model + " · " + spec.ratio + " · " + spec.size + (batch ? "" : " · " + spec.duration + " 秒") +
       (spec.schedule_mode === "nopeak" ? " · 普通闲时" : "")),
-    node("p", spec.title + (original ? " · 原稿版本 " + spec.source_hash.slice(0, 10) + " · 原稿全文"
+    node("p", spec.title + (batch ? " · " + spec.shots.length + " 条文案 · 每条 " + spec.count + " 份"
+      : original ? " · 原稿版本 " + spec.source_hash.slice(0, 10) + " · 原稿全文"
       : " · 脚本版本 " + spec.revision + " · " + spec.shots.length + " 个镜头") + " · 共 " + plan.quantity + " 份"),
     node("p", "参考素材：" + (spec.refs.map(ref => ref.name).join("、") || "无")),
     node("p", plan.balance == null ? "" : "该账号可查询余额 " + plan.balance + " 积分", "muted"),
@@ -1825,7 +2083,14 @@
     $("plan-prompts").textContent = spec.shots.map(shot => shot.raw ? shot.prompt
       : [shot.timing, shot.prompt, shot.visual, shot.dialogue].join("\n")).join("\n\n");
     $("plan-content-title").textContent = original ? "查看本次将提交的完整原稿" : "查看将使用的镜头提示词";
+    $("plan-content").hidden = batch;
     $("plan-content").open = original;
+    $("plan-batch").hidden = !batch;
+    $("plan-batch").replaceChildren(...(batch ? spec.shots.map(shot => {
+      const amount = shot.unit_price == null ? "费用未知" : (shot.unit_price * spec.count) + " 积分";
+      return promptPreview(shot.timing + " · " + shot.duration + " 秒 · " + spec.count + " 份 · " + amount,
+        shot.prompt, [shot.duration_note, shot.quote_note].filter(Boolean).join(" · "));
+    }) : []));
     $("budget").value = plan.price === null ? "" : String(plan.price);
     $("budget-field").hidden = Boolean(plan.unknown_charge);
     $("budget").disabled = Boolean(plan.unknown_charge);
@@ -1847,8 +2112,11 @@
     .map(shot => shot.raw ? shot.prompt : [shot.prompt, shot.visual, shot.dialogue].join("\n")).join("\n\n")), $("plan-copy-prompts"));
   onForm("confirm-form", async () => {
     if (!plan?.can_submit) return;
+    const workspace = app;
+    const projectId = project?.id;
     const job = await api("/jobs", {plan:plan.id, budget:plan.unknown_charge ? null : Number($("budget").value),
       confirm:$("consent").checked, unknown_charge:Boolean(plan.unknown_charge)});
+    if (workspace !== app || projectId !== project?.id) return;
     jobs = [job, ...jobs.filter(item => item.id !== job.id)];
     drawJobs();
     $("confirm-dialog").close();

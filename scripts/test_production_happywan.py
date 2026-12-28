@@ -1323,6 +1323,163 @@ def accept_source_files_and_direct(origin, store, alice, bob, evidence, calls):
     print("PASS TXT/MD/DOCX/PDF import, scanned rejection, exact raw prompt and immutable snapshot on all three adapters, desktop/mobile stable project tabs")
 
 
+def accept_generation_batches(origin, store, alice, bob, evidence, calls):
+    from PIL import Image
+    from playwright.sync_api import expect, sync_playwright
+
+    from production_duration import estimate
+
+    assert estimate("总时长：12.4 秒\n0–12.2秒，动作")["seconds"] == 12.4
+    assert estimate("00:00:01.080 --> 00:00:19.210\n镜头")["seconds"] == 19.21
+    assert estimate("总时长：12 秒\n0–12.2秒，动作")["kind"] == "conflict"
+    assert estimate("西语：Hola, necesito ayuda.\n英语：Please wait here.")["kind"] == "speech"
+    before = list(calls)
+    user = {"tenant":"feishu-lan", "subject":"alice"}
+    project = store.create(user, {"title":"接口批量文案验收"})
+    board = fixture_asset(store, "alice", "画板 1.png", "image", "shared")
+    with store.db() as conn:
+        conn.execute("UPDATE assets SET product_id=? WHERE id=?", ("neurobuddie-n1", board))
+        asset = conn.execute("SELECT blob, name FROM assets WHERE id=?", (board,)).fetchone()
+    for file in store.asset_paths(asset["blob"], asset["name"]):
+        Image.new("RGB", (160, 110), "#7f9578").save(file)
+    first = "总时长：8.4 秒\n镜头第一行。\n镜头第二行。"
+    second = "0–14.2秒，镜头。\n第二份原文。"
+    third = "总时长：9 秒\n隔离第三条。"
+
+    def api(path, payload=None, token=alice, status=200):
+        response = requests.request("GET" if payload is None else "POST", origin + auth.API + path,
+                                    json=payload, cookies={auth.LAN_SESSION:token},
+                                    headers={"Origin":origin, "X-Workbench-Context":auth.digest(token)})
+        assert response.status_code == status, (path, response.status_code, response.text)
+        return response.json()
+
+    request = {"project":project["id"], "revision":1, "account":"mock-vidu", "platform":"vidu", "model":"happywan",
+               "ratio":"9:16", "duration":20, "size":"480p", "count":1, "refs":[board],
+               "input_mode":"batch", "duration_mode":"auto", "entries":[first,second], "mock_one_failure":True,
+               "transient":True}
+    quote = api("/plans", request)
+    assert quote["price"] == 0 and quote["quantity"] == 2
+    assert [shot["duration"] for shot in quote["spec"]["shots"]] == [9,15]
+    assert [shot["prompt"] for shot in quote["spec"]["shots"]] == [first,second]
+    assert [shot["duration"] for shot in api("/plans", request | {"duration_mode":"manual"})["spec"]["shots"]] == [20,20]
+    assert "上限" in api("/plans", request | {"entries":["总时长：46.1 秒"]}, status=422)["error"]
+    assert "矛盾" in api("/plans", request | {"entries":["总时长：9 秒\n0–10秒，动作"]}, status=422)["error"]
+    api("/plans", request | {"entries":[first,first]}, status=422)
+    api("/plans", request, token=bob, status=404)
+    api("/plans", request | {"count":3, "entries":[first,second,third]}, status=422)
+    consent = {"plan":quote["id"], "budget":0, "confirm":True}
+    job = api("/jobs", consent)
+    assert api("/jobs", consent)["id"] == job["id"]
+    reordered = api("/plans", request | {"entries":[second,first]})
+    assert api("/jobs", consent | {"plan":reordered["id"]})["id"] == job["id"]
+    overlap = api("/plans", request | {"entries":[first,third]})
+    api("/jobs", consent | {"plan":overlap["id"]}, status=409)
+    resource = "/jobs/" + job["id"]
+    failed_id, other_id = [item["id"] for item in job["items"]]
+    api(resource + "/retry/" + failed_id, {"confirm":True,"attempt":0}, status=409)
+    job = api(resource + "/advance", {})
+    assert job["items"][0]["retry_safe"] and job["items"][1]["state"] == "running"
+    assert api(resource + "/advance", {})["items"][1]["state"] == "query_error"
+    api(resource + "/retry/" + other_id, {"confirm":True,"attempt":0}, status=409)
+    retry = api(resource + "/retry/" + failed_id, {"confirm":True,"attempt":0})
+    assert retry["items"][0]["id"] == failed_id and retry["items"][1]["id"] == other_id
+    assert api(resource + "/retry/" + failed_id, {"confirm":True,"attempt":0}) == retry
+    api(resource + "/retry/" + failed_id, {"confirm":True,"attempt":0}, token=bob, status=404)
+    with patch.object(store, "fixture", return_value=Path("/isolated/mock.mp4")):
+        for _ in range(3):
+            done = api(resource + "/advance", {})
+    assert [item["state"] for item in done["items"]] == ["succeeded","succeeded"]
+    captions = api(resource + "/subtitles/" + other_id)
+    assert "确认时的原稿" in captions["source"]["reason"]
+
+    # Exercise per-entry live quotes and prices without using network or starting a live worker.
+    fake_account = {"id":"fake", "mode":"live", "binding":"isolated-ref", "label":"隔离账号", "platform":"vidu"}
+    config = {**store.config(), "live":True}
+    observed = []
+
+    def provider(account, action, spec=None, refs=(), **kwargs):
+        if action == "quote":
+            observed.append(spec["duration"])
+            return {"credits":spec["duration"] * 2}
+        assert action == "status"
+        return {"state":"connected", "balance":100}
+
+    with patch.object(store, "config", return_value=config), patch.object(store, "account", return_value=fake_account), \
+            patch.object(store, "provider", side_effect=provider):
+        quoted = store.plan(user, request)
+        assert observed == [9,15] and quoted["price"] == 48
+        assert [shot["unit_price"] for shot in quoted["spec"]["shots"]] == [18,30]
+        with patch.object(store, "provider", side_effect=[{"credits":18}, {"credits":None}, {"state":"connected"}]):
+            unpriced = store.plan(user, request)
+        assert unpriced["price"] is None and not unpriced["can_submit"] and not unpriced["unknown_charge"]
+
+    with sync_playwright() as playwright:
+        browser = playwright.chromium.launch(headless=True, args=["--no-sandbox"])
+        for mobile in (False, True):
+            device = "mobile" if mobile else "desktop"
+            current = store.create(user, {"title":"批量浏览器验收 " + device, "source":first})
+            context = browser.new_context(viewport={"width":390 if mobile else 1440, "height":940},
+                                          is_mobile=mobile, has_touch=mobile)
+            context.add_cookies([{"name":auth.LAN_SESSION, "value":alice, "domain":urlsplit(origin).hostname,
+                                  "path":auth.API, "httpOnly":True, "sameSite":"Strict"}])
+            context.route("**/*", lambda route: route.continue_() if route.request.url.startswith(origin + "/") else route.abort())
+            page = context.new_page()
+            press = lambda locator: locator.tap() if mobile else locator.click()
+            page.goto(origin + auth.PAGE)
+            if mobile:
+                press(page.locator("#project-toggle"))
+            press(page.get_by_role("button", name=current["title"], exact=True))
+            press(page.get_by_role("button", name="用原稿生成"))
+            page.locator("#platform").select_option("vidu")
+            page.locator("#model").select_option("happywan")
+            board_check = page.locator("#reference-list").get_by_role("checkbox", name="画板 1.png")
+            expect(board_check).to_be_checked()
+            expect(page.locator("#generation-size-note")).to_have_text("")
+            expect(page.locator("#size")).to_have_value("480p")
+            expect(page.locator("#generation-preview")).to_contain_text("自动匹配 9 秒")
+            board_check.uncheck()
+            page.locator("#platform").select_option("jimeng")
+            expect(page.locator("#generation-size-note")).to_contain_text("720p、1080p")
+            expect(page.locator("#size")).to_have_value("720p")
+            page.locator("#platform").select_option("vidu")
+            expect(board_check).not_to_be_checked()
+            page.locator("#generation-input").select_option("batch")
+            page.locator("#model").select_option("happywan")
+            expect(board_check).to_be_checked()
+            page.locator("#generation-batch-files").set_input_files([
+                {"name":"第一条.txt","mimeType":"text/plain","buffer":first.encode()},
+                {"name":"第二条.md","mimeType":"text/markdown","buffer":second.encode()},
+                {"name":"损坏.docx","mimeType":"application/octet-stream","buffer":b"bad"},
+            ])
+            expect(page.locator("#generation-batch-import-errors")).to_contain_text("损坏.docx")
+            expect(page.get_by_role("textbox", name="文案 1", exact=True)).to_have_value(first)
+            expect(page.get_by_role("textbox", name="文案 2", exact=True)).to_have_value(second)
+            press(page.get_by_text("粘贴多条文案", exact=True))
+            page.locator("#generation-batch-paste").fill(third + "\n===下一条===\n" + first)
+            press(page.get_by_role("button", name="加入本批次"))
+            expect(page.locator("#generation-batch-summary")).to_contain_text("4 条")
+            press(page.get_by_role("button", name="移除文案 4"))
+            press(page.get_by_role("button", name="移除文案 3"))
+            expect(page.locator("#generation-batch-rows")).to_contain_text("自动匹配 15 秒")
+            page.locator("#duration-mode").select_option("manual")
+            page.locator("#duration").select_option("20")
+            expect(page.locator("#generation-batch-rows")).to_contain_text("手动设置 20 秒")
+            page.locator("#duration-mode").select_option("auto")
+            if evidence:
+                page.locator("#generation").screenshot(path=evidence / f"{device}-batch-editor.png")
+            press(page.get_by_role("button", name="查看报价与确认单"))
+            confirm = page.locator("#confirm-dialog")
+            expect(confirm).to_contain_text("2 条文案")
+            expect(confirm).to_contain_text("9 秒")
+            expect(confirm).to_contain_text("15 秒")
+            if evidence:
+                confirm.screenshot(path=evidence / f"{device}-batch-quote.png")
+            context.close()
+        browser.close()
+    assert calls == before
+    print("PASS batch duration detection, shared references, per-item pricing, idempotency, safe retries, desktop/mobile")
+
+
 def main():
     validate_contract()
     accept_analysis_adapter()
@@ -1408,6 +1565,7 @@ def main():
                     accept_dialog_icons(origin, store, evidence)
                     accept_manual_and_results(origin, store, alice, bob, evidence, calls)
                     accept_source_files_and_direct(origin, store, alice, bob, evidence, calls)
+                    accept_generation_batches(origin, store, alice, bob, evidence, calls)
                     accept_browser(origin, video, evidence)
                     accept_project_icons(origin, evidence)
                 finally:

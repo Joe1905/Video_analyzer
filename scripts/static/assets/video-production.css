@@ -215,6 +215,17 @@ fieldset { border: 1px solid var(--rule); border-radius: 7px; padding: 5px 8px 8
 .job > p { margin-bottom: 5px; }
 .job-source pre { max-height: 260px; overflow: auto; white-space: pre-wrap; overflow-wrap: anywhere; }
 .generation-account { display: flex; align-items: center; justify-content: space-between; gap: 5px; flex-wrap: wrap; font-size: 12px; padding: 5px 7px; border-radius: 6px; background: var(--surface); }
+#generation-batch { display: grid; gap: 8px; min-width: 0; }
+#generation-batch-rows, #generation-preview, #plan-batch { display: grid; gap: 7px; min-width: 0; }
+.generation-draft { background: var(--surface); border-radius: 7px; padding: 8px; display: grid; gap: 6px; }
+.generation-draft p { overflow-wrap: anywhere; }
+.generation-draft [data-error="true"] { color: #923825; }
+.generation-draft textarea { min-height: 75px; }
+.generation-refs { display: grid; grid-template-columns: repeat(auto-fit, minmax(min(100%, 145px), 1fr)); gap: 5px; }
+.generation-refs .check { min-width: 0; padding: 4px; border-radius: 6px; background: var(--paper); gap: 5px; }
+.generation-refs img { inline-size: 42px; block-size: 42px; flex: none; object-fit: contain; border-radius: 4px; }
+.generation-refs label span { overflow-wrap: anywhere; }
+.generation-text pre { margin: 6px 0 0; padding: 8px; background: var(--surface); border-radius: 6px; max-height: 260px; overflow: auto; white-space: pre-wrap; overflow-wrap: anywhere; }
 
 .platform-summary { display: grid; grid-template-columns: repeat(3,minmax(0,1fr)); gap: 10px; margin-top: 8px; }
 button.platform-card { display: grid; justify-content: stretch; justify-items: start; gap: 4px; padding: 11px; align-content: start; text-align: left; min-width: 0; }
