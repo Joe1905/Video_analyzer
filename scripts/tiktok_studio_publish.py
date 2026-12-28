@@ -2095,10 +2095,16 @@ def _add_product_link(page: Any, product_id: str, log_dir: Path) -> bool:
         detail_dialog.get_by_role("textbox"),
         detail_dialog.locator("input:not([type='hidden'])"),
     ])
-    if not product_name_input or not str(product_name_input.input_value() or "").strip():
+    if not product_name_input:
         raise ManualReviewRequired("商品名称确认页没有可用的默认商品名称")
+    default_name = product_name_input.input_value()
+    # TikTok rejects the degree sign; truncation can leave a dangling comma.
+    linked_name = _clean_text(default_name.replace("°", ""), 30).rstrip(" ,")
+    if not linked_name:
+        raise ManualReviewRequired("商品名称确认页没有可用的默认商品名称")
+    if linked_name != default_name:
+        product_name_input.fill(linked_name)
     # Identity was checked by product ID; this label only confirms the Add transition.
-    linked_name = str(product_name_input.input_value()).strip()
     previous_count = len(_linked_product_labels(page, linked_name))
     add_button = _first_visible([
         detail_dialog.get_by_role("button", name=re.compile(r"^add$|^添加$", re.I)),
