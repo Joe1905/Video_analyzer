@@ -73,6 +73,7 @@ CREATE TABLE IF NOT EXISTS projects(id TEXT PRIMARY KEY, tenant TEXT, owner TEXT
                                     source TEXT, head INTEGER, updated REAL);
 CREATE INDEX IF NOT EXISTS project_owner ON projects(tenant, owner, updated);
 CREATE TABLE IF NOT EXISTS project_trash(project TEXT PRIMARY KEY, deleted REAL NOT NULL);
+CREATE TABLE IF NOT EXISTS production_collections(project TEXT PRIMARY KEY, revision INTEGER NOT NULL, body TEXT NOT NULL);
 CREATE TABLE IF NOT EXISTS revisions(project TEXT, number INTEGER, script TEXT, reason TEXT, created REAL,
                                      PRIMARY KEY(project, number));
 CREATE TABLE IF NOT EXISTS assets(id TEXT PRIMARY KEY, tenant TEXT, owner TEXT, name TEXT, kind TEXT, blob TEXT,
@@ -99,6 +100,7 @@ CREATE TABLE IF NOT EXISTS jobs(id TEXT PRIMARY KEY, tenant TEXT, owner TEXT, pr
                                 fingerprint TEXT, items TEXT, created REAL);
 CREATE UNIQUE INDEX IF NOT EXISTS job_dedup ON jobs(tenant, owner, fingerprint);
 CREATE INDEX IF NOT EXISTS job_project ON jobs(tenant, owner, project, created);
+CREATE INDEX IF NOT EXISTS job_recent ON jobs(tenant, owner, created);
 CREATE TABLE IF NOT EXISTS job_subtitles(job TEXT, item TEXT, revision INTEGER NOT NULL, cues TEXT NOT NULL, style TEXT,
                                          PRIMARY KEY(job, item));
 """
@@ -283,7 +285,8 @@ class Workbench:
         with self.db() as conn:
             return [dict(row) for row in conn.execute("""
                 SELECT p.id, p.title, p.head, p.updated FROM projects AS p WHERE p.tenant=? AND p.owner=?
-                AND NOT EXISTS (SELECT 1 FROM project_trash WHERE project=p.id) ORDER BY p.updated DESC
+                AND NOT EXISTS (SELECT 1 FROM project_trash WHERE project=p.id)
+                AND NOT EXISTS (SELECT 1 FROM production_collections WHERE project=p.id) ORDER BY p.updated DESC
                 """, self.principal(user))]
 
     def project_details(self, user, key):
@@ -397,12 +400,71 @@ class Workbench:
                          (key, pack([]), "建立脚本项目", time.time()))
         return self.project_details(user, key)
 
+    def collections(self, user):
+        with self.db() as conn:
+            return [dict(row) for row in conn.execute(
+                """SELECT p.id, p.title, c.revision FROM production_collections c JOIN projects p ON p.id=c.project
+                   WHERE p.tenant=? AND p.owner=? ORDER BY p.updated DESC""", self.principal(user))]
+
+    def collection(self, conn, user, key):
+        project = self.project(conn, user, key)
+        row = conn.execute("SELECT revision, body FROM production_collections WHERE project=?", (key,)).fetchone()
+        if not row:
+            raise WorkbenchError("找不到制作集合", 404)
+        return {"id":key, "title":project["title"], "revision":row["revision"], **json.loads(row["body"])}
+
+    def save_collection(self, user, body):
+        name = clean(body.get("title"), 100, "集合名称")
+        entries = body.get("entries", [])
+        settings = body.get("settings")
+        if not isinstance(entries, list):
+            raise WorkbenchError("集合文案格式无效", 422)
+        if settings is not None and not isinstance(settings, dict):
+            raise WorkbenchError("集合参数格式无效", 422)
+        documents = []
+        for entry in entries:
+            if not isinstance(entry, dict) or type(entry.get("checked")) is not bool:
+                raise WorkbenchError("集合文案格式无效", 422)
+            documents.append({"text":source_file.source_text(entry.get("text")), "checked":entry["checked"],
+                              "name":clean(entry.get("name", ""), 160, "文案名称", False)})
+        config = self.config()
+        with self.db() as conn:
+            conn.execute("BEGIN IMMEDIATE")
+            if settings is not None:
+                account = self.account(user, clean(settings.get("account"), 64, "平台账号"), config)
+                platform = account["platform"]
+                values = platforms.parameters(platform, settings)
+                if settings.get("duration_mode") not in {"auto", "manual"}:
+                    raise WorkbenchError("请选择集合的时长策略", 422)
+                refs = self.refs(conn, user, settings.get("refs"), platform, config, values["model"])
+                settings = {**values, "platform":platform, "account":account["id"], "duration_mode":settings["duration_mode"],
+                            "refs":[ref["id"] for ref in refs]}
+            key = body.get("id")
+            now = time.time()
+            data = pack({"entries":documents, "settings":settings})
+            if key is None:
+                key = uid()
+                conn.execute("INSERT INTO projects VALUES (?, ?, ?, ?, '', '', 1, ?)",
+                             (key, *self.principal(user), name, now))
+                conn.execute("INSERT INTO production_collections VALUES (?, 1, ?)", (key, data))
+            else:
+                current = self.collection(conn, user, key)
+                if type(body.get("revision")) is not int or body["revision"] != current["revision"]:
+                    raise WorkbenchError("集合已在其他页面修改，请重新打开核对", 409)
+                if current["title"] != name or entries != current["entries"] or settings != current["settings"]:
+                    conn.execute("UPDATE projects SET title=?, updated=? WHERE id=?", (name, now, key))
+                    conn.execute("UPDATE production_collections SET body=?, revision=revision+1 WHERE project=?",
+                                 (data, key))
+            return self.collection(conn, user, key)
+
     def manage_project(self, user, key, action, body):
         if action == "delete" and body.get("confirm_permanent") is not True:
             raise WorkbenchError("请确认永久删除项目")
         with self.script_lock, self.db() as conn:
             conn.execute("BEGIN IMMEDIATE")
             project = self.project(conn, user, key)
+            if conn.execute("SELECT 1 FROM production_collections WHERE project=?", (key,)).fetchone():
+                raise WorkbenchError("请在制作集合中管理该内容", 409)
             if body.get("updated") != project["updated"]:
                 raise WorkbenchError("项目已在其他页面更新，请刷新后再操作", 409)
             if key in self.script_projects:
@@ -1252,6 +1314,7 @@ class Workbench:
                     if candidate["kind"] == "image" and candidate["product_id"] == N1_PRODUCT:
                         default_ref = reference
         return {"name": user["name"], "projects": self.projects(user), "platforms": platforms.CONTRACTS,
+                "collections":self.collections(user), "generation_defaults":self.generation_defaults(user, config, accounts),
                 "ratios": platforms.RATIOS, "visibility": VISIBILITY, "manage": self.can_manage(user, config),
                 "asset_products": ASSET_PRODUCTS, "default_asset_product": N1_PRODUCT,
                 "default_generation_asset":default_ref, "default_generation_configured":platforms.valid_id(reference),
@@ -1264,6 +1327,57 @@ class Workbench:
                 "accounts": [{key: item.get(key) for key in ("id", "label", "mode", "platform", "authorization")}
                              | {"personal":bool(item.get("personal_owner"))} for item in accounts.values()],
                 "template": TEMPLATE_VERSION}
+
+    def generation_defaults(self, user, config, accounts):
+        with self.db() as conn:
+            for row in conn.execute("""SELECT project, created, spec, items FROM jobs
+                    WHERE tenant=? AND owner=? ORDER BY created DESC""", self.principal(user)):
+                spec, items = json.loads(row["spec"]), json.loads(row["items"])
+                if (spec.get("mode") != "live" or spec.get("personal") and not user.get("private_libtv")
+                        or not any(item.get("remote") for item in items)):
+                    continue
+                platform = spec.get("platform")
+                if platform not in platforms.CONTRACTS:
+                    continue
+                contract = platforms.CONTRACTS[platform]
+                settings = {"platform":platform, "duration_mode":"auto", "schedule_mode":"normal"}
+                for key, choices in (("model", contract["models"]), ("size", contract["sizes"]), ("ratio", platforms.RATIOS)):
+                    if spec.get(key) in choices:
+                        settings[key] = spec[key]
+                if type(spec.get("count")) is int and 1 <= spec["count"] <= 3:
+                    settings["count"] = spec["count"]
+                if platform == "vidu" and settings.get("model") == "3.4" and spec.get("schedule_mode") == "nopeak":
+                    settings["schedule_mode"] = "nopeak"
+                current = accounts.get(spec.get("account"))
+                listed = {entry["id"]:entry["state"] for summary in self.platform_status.snapshot(config)
+                          for entry in summary["accounts"]}
+                status_key = current["id"].removeprefix("real-") if current else ""
+                if platform == "libtv" and status_key.startswith("libtv-"):
+                    status_key = "libtv-cli-" + status_key.removeprefix("libtv-")
+                if (current and current["mode"] == "live" and current["platform"] == platform
+                        and current["binding"] == spec.get("binding")
+                        and bool(current.get("personal_owner")) == bool(spec.get("personal"))
+                        and listed.get(status_key, current.get("authorization")) not in
+                        {"unconnected", "expired", "disconnected", "team_required"}):
+                    settings["account"] = current["id"]
+                try:
+                    refs = self.refs(conn, user, [ref["id"] for ref in spec.get("refs", [])], platform, config, settings.get("model"))
+                except WorkbenchError:
+                    pass
+                else:
+                    if [ref["blob"] for ref in refs] == [ref.get("blob") for ref in spec.get("refs", [])]:
+                        settings["refs"] = [ref["id"] for ref in refs]
+                draft = None
+                if spec.get("input_mode") not in {"source", "batch"} and type(spec.get("revision")) is int:
+                    saved = conn.execute("SELECT script FROM revisions WHERE project=? AND number=?",
+                                         (row["project"], spec["revision"])).fetchone()
+                    script = json.loads(saved["script"]) if saved else None
+                    if isinstance(script, dict) and script.get("format") == happywan.FORMAT:
+                        submitted = {shot["id"]:shot["prompt"] for shot in spec.get("shots", []) if shot.get("raw")}
+                        if any(submitted.get(part["id"]) == part["text"] for part in self.render_happywan(row["project"], script)):
+                            draft = {key:script["settings"].get(key) for key in ("ratio", "camera", "sound_mode")}
+                return {"created":row["created"], "video":settings, "script":draft}
+        return None
 
     @staticmethod
     def fixture(config):
@@ -1301,6 +1415,17 @@ class Workbench:
 
     def plan(self, user, body):
         config = self.config()
+        collection = None
+        if "collection" in body:
+            with self.db() as conn:
+                collection = self.collection(conn, user, body["collection"])
+            if body.get("collection_revision") != collection["revision"] or not collection["settings"]:
+                raise WorkbenchError("集合或参数已变更，请重新打开并保存", 409)
+            checked = [(index, entry) for index, entry in enumerate(collection["entries"], 1) if entry["checked"]]
+            body = {"project":collection["id"], "revision":1, "input_mode":"batch", **collection["settings"],
+                    "entries":[entry["text"] for _, entry in checked],
+                    "entry_names":[entry["name"] or f"集合第 {index} 条" for index, entry in checked],
+                    "transient":body.get("transient"), "mock_one_failure":body.get("mock_one_failure")}
         account = self.account(user, body.get("account"), config)
         platform = account["platform"]
         spec = platforms.parameters(platform, body)
@@ -1309,6 +1434,8 @@ class Workbench:
         batch = body.get("input_mode") == "batch"
         with self.db() as conn:
             project = self.project(conn, user, body.get("project"))
+            if collection is None and conn.execute("SELECT 1 FROM production_collections WHERE project=?", (project["id"],)).fetchone():
+                raise WorkbenchError("请先保存集合，再为勾选的文案核价", 409)
             if body.get("revision") != project["head"]:
                 raise WorkbenchError("请先加载并保存最新脚本", 409)
             source_hash = auth.digest(project["source"])
@@ -1424,6 +1551,8 @@ class Workbench:
                 quote_reason = "批次中有文案未返回可核对的报价"
             spec["unit_price"] = None
             spec["total_price"] = None if None in prices else sum(prices) * spec["count"]
+        if collection:
+            spec["collection_revision"] = collection["revision"]
         key = uid()
         with self.db() as conn:
             conn.execute("DELETE FROM plans WHERE expires<=?", (time.time(),))
@@ -1533,6 +1662,8 @@ class Workbench:
             if not unknown_charge and budget is None:
                 raise WorkbenchError("请核对积分预算或明确同意费用未知")
             project = self.project(conn, user, spec["project"])
+            if "collection_revision" in spec and self.collection(conn, user, project["id"])["revision"] != spec["collection_revision"]:
+                raise WorkbenchError("集合已变更，请重新核价", 409)
             original = spec.get("input_mode") == "source"
             if not batch and ((not original and project["head"] != spec["revision"])
                               or spec.get("source_hash") != auth.digest(project["source"])):
@@ -2056,6 +2187,7 @@ def handle(handler, parsed, workbench, serve_file, render, directory):
                 raise WorkbenchError("工作区已切换，请重新载入页面", 409)
         asset = re.fullmatch(r"/assets/([a-f0-9]{32})(?:/(thumbnail|preview|original|download|replace|visibility|product|delete))?", path)
         project = re.fullmatch(r"/projects/([a-f0-9]{32})(?:/(save|rewrite|restore|jobs|assets|source|source-preview|source-apply|happywan|happywan-edit|happywan-failures|vidu-studio|edit|delete))?", path)
+        collection = re.fullmatch(r"/collections/([a-f0-9]{32})", path)
         job = re.fullmatch(r"/jobs/([a-f0-9]{32})(?:/(advance|media|thumbnail|subtitles|retry)(?:/([a-f0-9]{32}))?)?", path)
         observation = re.fullmatch(r"/platform-status/((?:libtv-cli|jimeng|vidu)-[0-9]+)/refresh", path)
         if method in {"GET", "HEAD"}:
@@ -2082,6 +2214,9 @@ def handle(handler, parsed, workbench, serve_file, render, directory):
                 if "deleted" in params:
                     raise WorkbenchError("找不到该内容", 404)
                 result = workbench.projects(user)
+            elif collection:
+                with workbench.db() as conn:
+                    result = workbench.collection(conn, user, collection[1])
             elif path == "/platform-status":
                 if lan:
                     workbench.platform_status.refresh_libtv(config)
@@ -2122,7 +2257,7 @@ def handle(handler, parsed, workbench, serve_file, render, directory):
                     raise WorkbenchError("上传类型无效", 415)
                 result = workbench.upload(user, handler, params, length, asset[1] if asset else None)
             else:
-                limit = 8 * 1024 * 1024 if path in {"/plans", "/duration-preview"} else 384 * 1024
+                limit = 8 * 1024 * 1024 if path in {"/plans", "/duration-preview", "/collections"} else 384 * 1024
                 body = request_json(handler, length, limit)
                 if path == "/logout":
                     auth.clear_session(workbench.db, handler)
@@ -2130,6 +2265,8 @@ def handle(handler, parsed, workbench, serve_file, render, directory):
                     return True
                 if path == "/projects":
                     result = workbench.create(user, body)
+                elif path == "/collections":
+                    result = workbench.save_collection(user, body)
                 elif (route := re.fullmatch(r"/libtv-production/([12])/(authorize|bind-team)", path)):
                     if not lan:
                         raise WorkbenchError("请从开发版内网工作台进入", 403)

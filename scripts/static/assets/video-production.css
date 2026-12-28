@@ -221,6 +221,11 @@ fieldset { border: 1px solid var(--rule); border-radius: 7px; padding: 5px 8px 8
 .generation-draft p { overflow-wrap: anywhere; }
 .generation-draft [data-error="true"] { color: #923825; }
 .generation-draft textarea { min-height: 75px; }
+#collection-editor { display: flex; align-items: end; flex-wrap: wrap; gap: 8px; margin-block-start: 8px; }
+#collection-editor[hidden] { display: none; }
+#collection-editor > label { flex: 1 1 13rem; }
+#collection-select { min-width: min(16rem, 65vw); }
+.generation-draft .check { overflow-wrap: anywhere; }
 .generation-refs { display: grid; grid-template-columns: repeat(auto-fit, minmax(min(100%, 145px), 1fr)); gap: 5px; }
 .generation-refs .check { min-width: 0; padding: 4px; border-radius: 6px; background: var(--paper); gap: 5px; }
 .generation-refs img { inline-size: 42px; block-size: 42px; flex: none; object-fit: contain; border-radius: 4px; }

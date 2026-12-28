@@ -20,6 +20,7 @@
   let libtvAuthorizationSlot;
   const folderBatch = new Map();
   const generationDrafts = new Map();
+  let activeCollection, collectionJobs = [], priorProjectSettings, collectionDestination, collectionLoad = 0, suggestedRefs;
   let generationPreviewTimer, generationPreviewSequence = 0, productBoardId;
   let requests = new AbortController();
   const selectionKey = "video-production.selection-change";
@@ -200,8 +201,9 @@
     chooseAssetFolder(app.default_asset_product);
     options($("platform"), Object.entries(app.platforms).map(([key, value]) => [key, value.label]), app.live ? "jimeng" : "libtv");
     options($("ratio"), app.ratios, "9:16");
+    drawCollections();
     showView("library");
-    platformChanged();
+    applyGenerationSettings(app.generation_defaults?.video);
     const initialSelection = selection;
     drawProjects();
     await Promise.all([refreshAssets(), loadPlatformStatus()]);
@@ -252,6 +254,9 @@
     activeBatch = undefined;
     folderBatch.clear();
     generationDrafts.clear();
+    activeCollection = priorProjectSettings = collectionDestination = undefined;
+    collectionJobs = [];
+    ++collectionLoad;
     clearTimeout(generationPreviewTimer);
     ++generationPreviewSequence;
     productBoardId = undefined;
@@ -271,7 +276,7 @@
     $("story-empty").hidden = $("render-empty").hidden = false;
   }
   async function selectPerson(id) {
-    if (switching || !canLeave()) return;
+    if (switching || !canLeave() || !canLeaveCollection()) return;
     clearWorkspace();
     try {
       const response = await fetch(base + "/select", {method:"POST", headers:{"Content-Type":"application/json"},
@@ -343,20 +348,24 @@
   }
   function clearProject() {
     ++selection;
-    ++generationPreviewSequence;
-    clearTimeout(generationPreviewTimer);
-    closePreview();
-    project = plan = undefined;
+    if (!activeCollection) {
+      ++generationPreviewSequence;
+      clearTimeout(generationPreviewTimer);
+      closePreview();
+      plan = undefined;
+      $("jobs").replaceChildren();
+    }
+    project = undefined;
     shots = jobs = [];
     activeShot = stageChoice = "";
     dirty = loading = false;
-    $("editor").hidden = $("render-layout").hidden = true;
-    $("story-empty").hidden = $("render-empty").hidden = false;
+    $("editor").hidden = true;
+    $("story-empty").hidden = false;
     $("project-title").textContent = "";
-    $("jobs").replaceChildren();
     invalidateStudio();
     clearStage();
     drawProjects();
+    updateRenderScope();
   }
   let manageTarget;
   function openManagement(dialog) {
@@ -404,7 +413,7 @@
     const changedProject = project?.id !== detail.id;
     if (project?.id !== detail.id || project?.head !== detail.head || project?.source_hash !== detail.source_hash) invalidateStudio();
     if (changedProject) {
-      closePreview();
+      if (!activeCollection) closePreview();
       if ($("happywan-edit-dialog").open) $("happywan-edit-dialog").close();
       activeShot = "";
       stageChoice = "";
@@ -413,10 +422,19 @@
       $("vidu-studio-form").reset();
       $("vidu-studio").open = false;
       studioRefs = [];
-      $("duration-mode").value = "auto";
-      $("batch-failure").checked = false;
-      $("generation-batch-paste").value = "";
+      if (!activeCollection) {
+        $("batch-failure").checked = false;
+        $("generation-batch-paste").value = "";
+      }
       const saved = detail.versions[0].happywan;
+      const inherited = !saved && app.generation_defaults?.script;
+      $("script-default-source").hidden = !inherited;
+      if (inherited) {
+        $("script-default-source").textContent = "初始画幅、拍法和声音来自本工作区上次已接单的文案，可修改。";
+        if (inherited.ratio) $("happywan-ratio").value = inherited.ratio;
+        if (inherited.camera) $("happywan-camera").value = inherited.camera;
+        if (inherited.sound_mode) $("happywan-sound").value = inherited.sound_mode;
+      }
       $("happywan-topic").value = saved?.input.topic ?? detail.brief;
       $("happywan-source").checked = saved?.input.use_source ?? Boolean(detail.custom_source || detail.versions[0].shots.length);
       happywanVideo = saved?.input.reference || "";
@@ -435,8 +453,8 @@
     shots = project.versions[0].shots.map(shot => ({...shot}));
     if (!shots.some(shot => shot.id === activeShot)) activeShot = shots[0]?.id || "";
     dirty = false;
-    $("editor").hidden = $("render-layout").hidden = false;
-    $("story-empty").hidden = $("render-empty").hidden = true;
+    $("editor").hidden = false;
+    $("story-empty").hidden = true;
     $("project-title").textContent = project.title;
     $("revision-label").textContent = "版本 " + project.head;
     $("brief").textContent = project.brief ? "项目简述：" + project.brief : "项目简述未填写";
@@ -449,22 +467,24 @@
     drawProjects();
     drawShots();
     drawScope();
-    generationInput(changedProject ? "prompt" : $("generation-input").value);
+    updateRenderScope();
+    if (!activeCollection) generationInput(changedProject ? "prompt" : $("generation-input").value);
     drawAssets();
   }
   function generationInput(preferred = $("generation-input").value) {
-    if (!project) return;
+    if (!renderId()) return;
     const selector = $("generation-input");
-    const hasSource = Boolean(project.source.trim());
-    const hasPrompt = Boolean(shots.length || project.versions[0].happywan?.parts.length);
+    const hasSource = Boolean(project?.source.trim());
+    const hasPrompt = Boolean(shots.length || project?.versions[0].happywan?.parts.length);
     selector.options[0].disabled = !hasPrompt;
     selector.options[1].disabled = !hasSource;
-    if (preferred === "batch") selector.value = "batch";
+    if (activeCollection || preferred === "batch") selector.value = "batch";
     else if (hasSource && (preferred === "source" || !hasPrompt)) selector.value = "source";
     else selector.value = hasPrompt ? "prompt" : "batch";
     const original = selector.value === "source";
     const batch = selector.value === "batch";
     $("generate-source").hidden = !hasSource;
+    $("generation-input-field").hidden = Boolean(activeCollection);
     $("generation-form").hidden = false;
     $("generation-scope").hidden = original || batch;
     $("generation-batch").hidden = !batch;
@@ -479,6 +499,7 @@
   }
   $("generation-input").onchange = () => generationInput();
   $("generate-source").onclick = () => {
+    if (!useProjectGeneration()) return;
     generationInput("source");
     $("generation").open = true;
     showView("render", true);
@@ -688,6 +709,7 @@
       header.append(node("h3", "第 " + (index + 1) + " 段 · " + part.seconds + " 秒"), actions);
       if (!part.unavailable) {
         actions.append(segmentAction("generate", "用于生成", () => {
+          if (!useProjectGeneration()) return;
           generationInput("prompt");
           $("platform").value = "vidu";
           platformChanged();
@@ -708,6 +730,9 @@
       }));
       actions.append(segmentAction("pencil", "手动编辑", () => openHappywanEdit(index + 1)));
       card.append(header);
+      if (!part.unavailable) card.append(button("加入制作集合", () => openCollectionDialog({
+        name:project.title + " · 第 " + (index + 1) + " 段", text:part.text, checked:true,
+      })));
       if (part.unavailable) card.append(node("p", "本段引用的素材已失效，请重新选择素材构建。", "muted"));
       if (part.uploads.length) card.append(node("p", part.uploads.map(ref => ref.tag + " " + ref.name).join(" · "), "muted"));
       card.append(node("pre", part.text));
@@ -1135,7 +1160,43 @@
     const contract = app.platforms[$("platform").value];
     const values = contract.model_durations?.[$("model").value] || contract.durations;
     options($("duration"), values, values.find(value => value >= preferred) ?? values.at(-1));
+    const nopeak = $("platform").value === "vidu" && $("model").value === "3.4";
+    $("generation-schedule-field").hidden = !nopeak;
+    if (!nopeak) $("generation-schedule").value = "normal";
     scheduleGenerationPreview();
+  }
+  function applyGenerationSettings(settings) {
+    const set = (id, value) => {
+      if (value != null && [...$(id).options].some(option => option.value === String(value))) $(id).value = String(value);
+    };
+    $("platform").value = app.live ? "jimeng" : "libtv";
+    $("ratio").value = "9:16";
+    $("count").value = "1";
+    $("duration-mode").value = "auto";
+    $("generation-schedule").value = "normal";
+    set("platform", settings?.platform);
+    suggestedRefs = settings?.refs ? {platform:$("platform").value, ids:settings.refs} : undefined;
+    platformChanged();
+    set("account", settings?.account);
+    set("model", settings?.model);
+    modelChanged(settings?.duration);
+    set("duration", settings?.duration);
+    set("size", settings?.size);
+    set("ratio", settings?.ratio);
+    set("count", settings?.count);
+    set("duration-mode", settings?.duration_mode);
+    if (!$("generation-schedule-field").hidden) set("generation-schedule", settings?.schedule_mode);
+    const note = $("video-default-source");
+    note.hidden = false;
+    const history = app.generation_defaults;
+    note.textContent = activeCollection?.settings ? "已加载集合保存的参数，可修改。"
+      : history ? "初始设置来自本工作区 " + timeLabel(history.created) + " 的实际接单，可修改。时长按每条文案重新匹配。"
+      : "当前工作区没有可复用的实际接单，已使用工作台默认设置。";
+    if (settings && (!settings.account || settings.account !== $("account").value)) {
+      note.textContent += " 原账号当前不可用，请核对下方实际选用的账号。";
+    }
+    accountChanged();
+    drawRefs();
   }
   function accountChanged() {
     const current = app.accounts.find(account => account.id === $("account").value);
@@ -1320,14 +1381,137 @@
     }
     $("libtv-authorization-note").textContent = result.detail || "团队暂未核验，原授权和本次登录均已保留。";
   }, $("libtv-team-confirm"));
+  function renderId() { return activeCollection?.id || project?.id; }
+  function renderJobs() { return activeCollection ? collectionJobs : jobs; }
+  function setRenderJobs(list) {
+    if (activeCollection) collectionJobs = list;
+    else jobs = list;
+    drawJobs();
+  }
+  function drawCollections() {
+    options($("collection-select"), [["", "选择已保存集合"], ...app.collections.map(item => [item.id, item.title])], activeCollection?.id || "");
+  }
+  function updateRenderScope() {
+    $("collection-editor").hidden = !activeCollection;
+    $("collection-project").hidden = !activeCollection || !project;
+    $("render-layout").hidden = !renderId();
+    $("render-empty").hidden = Boolean(renderId());
+    $("vidu-studio").hidden = Boolean(activeCollection);
+  }
+  function collectionSnapshot() {
+    const {entries} = activeCollection;
+    return {title:$("collection-title").value,
+      entries:entries.map(({text, name, checked}) => ({text, name:name || "", checked:checked !== false})),
+      settings:{...generationParameters(), refs:selected("reference-list"), duration_mode:$("duration-mode").value}};
+  }
+  function updateCollectionState() {
+    if (activeCollection) $("collection-state").textContent = JSON.stringify(collectionSnapshot()) === activeCollection.saved
+      ? "已保存" : "有未保存修改";
+  }
+  function canLeaveCollection() {
+    return !activeCollection || JSON.stringify(collectionSnapshot()) === activeCollection.saved
+      || window.confirm("集合有未保存修改，确定离开？");
+  }
+  async function loadCollection(id) {
+    const workspace = app;
+    const operation = ++collectionLoad;
+    const [detail, list] = await Promise.all([api("/collections/" + id), api("/projects/" + id + "/jobs")]);
+    if (app !== workspace || operation !== collectionLoad) return;
+    if (!activeCollection && project) priorProjectSettings = {...generationParameters(), mode:$("generation-input").value,
+      refs:selected("reference-list"), duration_mode:$("duration-mode").value};
+    closePreview();
+    activeCollection = {...detail, refs:new Map()};
+    collectionJobs = list;
+    $("collection-title").value = detail.title;
+    $("batch-failure").checked = $("transient").checked = false;
+    $("generation-batch-paste").value = "";
+    updateRenderScope();
+    drawCollections();
+    generationInput("batch");
+    applyGenerationSettings(detail.settings || app.generation_defaults?.video);
+    activeCollection.saved = JSON.stringify(collectionSnapshot());
+    updateCollectionState();
+    drawJobs();
+    showView("render", true);
+  }
+  function useProjectGeneration() {
+    ++collectionLoad;
+    if (!activeCollection) return true;
+    if (!canLeaveCollection()) return false;
+    closePreview();
+    activeCollection = undefined;
+    collectionJobs = [];
+    updateRenderScope();
+    drawCollections();
+    generationInput(priorProjectSettings?.mode || "prompt");
+    applyGenerationSettings(priorProjectSettings || app.generation_defaults?.video);
+    priorProjectSettings = undefined;
+    drawJobs();
+    return true;
+  }
+  async function saveActiveCollection() {
+    const target = activeCollection;
+    if (!target || target.importing) throw new Error("请等待文件导入完成");
+    const payload = collectionSnapshot();
+    const saved = await api("/collections", {...payload, id:target.id, revision:target.revision});
+    if (activeCollection !== target) return;
+    target.revision = saved.revision;
+    target.settings = saved.settings;
+    target.saved = JSON.stringify(payload);
+    app.collections = [{id:saved.id, title:saved.title}, ...app.collections.filter(item => item.id !== saved.id)];
+    drawCollections();
+    updateCollectionState();
+    return saved;
+  }
+  function openCollectionDialog(entry) {
+    if (!canLeaveCollection()) return;
+    collectionDestination = entry;
+    $("collection-dialog-title").textContent = entry ? "加入制作集合" : "新建制作集合";
+    $("collection-destination-field").hidden = !entry;
+    options($("collection-destination"), [["", "新建集合"], ...app.collections.map(item => [item.id, item.title])],
+      entry ? activeCollection?.id || "" : "");
+    $("collection-name").value = "";
+    $("collection-destination").onchange();
+    openDialog("collection-dialog");
+  }
+  $("collection-destination").onchange = () => {
+    const existing = Boolean($("collection-destination").value);
+    $("collection-name-field").hidden = existing;
+    $("collection-name").required = !existing;
+    $("collection-dialog-submit").textContent = existing ? "加入集合" : "创建集合";
+  };
+  onForm("collection-form", async () => {
+    const workspace = app;
+    const chosen = $("collection-destination").value;
+    const old = chosen ? await api("/collections/" + chosen) : null;
+    if (app !== workspace) return;
+    const saved = await api("/collections", {id:old?.id, revision:old?.revision, title:old?.title || $("collection-name").value,
+      settings:old?.settings || null, entries:[...(old?.entries || []), ...(collectionDestination ? [collectionDestination] : [])]});
+    if (app !== workspace) return;
+    app.collections = [{id:saved.id, title:saved.title}, ...app.collections.filter(item => item.id !== saved.id)];
+    $("collection-dialog").close();
+    await loadCollection(saved.id);
+    if (activeCollection?.id === saved.id && !saved.settings) await saveActiveCollection();
+  });
+  $("collection-new").onclick = () => openCollectionDialog();
+  $("collection-project").onclick = useProjectGeneration;
+  $("collection-select").onchange = () => run(async () => {
+    const id = $("collection-select").value;
+    if (!id || id === activeCollection?.id || !canLeaveCollection()) { drawCollections(); return; }
+    await loadCollection(id);
+  });
+  $("collection-title").oninput = updateCollectionState;
+  $("collection-save").onclick = () => run(saveActiveCollection, $("collection-save"));
+  $("generation-form").addEventListener("change", updateCollectionState);
   function generationDraft() {
+    if (activeCollection) return activeCollection;
     if (!generationDrafts.has(project.id)) generationDrafts.set(project.id, {entries:[], refs:new Map()});
     return generationDrafts.get(project.id);
   }
   function generationParameters() {
-    return {project:project.id, revision:project.head, platform:$("platform").value, account:$("account").value,
+    return {project:renderId(), revision:activeCollection ? 1 : project?.head, platform:$("platform").value, account:$("account").value,
       model:$("model").value, ratio:$("ratio").value, size:$("size").value,
-      duration:Number($("duration").value), count:Number($("count").value)};
+      duration:Number($("duration").value), count:Number($("count").value), schedule_mode:$("generation-schedule").value};
   }
   function promptPreview(label, text, note) {
     const detail = node("details", undefined, "generation-text");
@@ -1339,12 +1523,13 @@
     return detail;
   }
   function drawSubmissionPreview(results = []) {
-    if (!project) return;
+    if (!renderId()) return;
     const mode = $("generation-input").value;
     const label = $("generation-duration-label");
     label.textContent = mode !== "prompt" && $("duration-mode").value === "auto" ? "未识别时采用（秒）" : "片段时长（秒）";
     let entries;
-    if (mode === "batch") entries = generationDraft().entries.map((entry, index) => ["文案 " + (index + 1), entry.text]);
+    if (mode === "batch") entries = generationDraft().entries.flatMap((entry, index) => entry.checked === false ? []
+      : [["文案 " + (index + 1), entry.text, results[index]]]);
     else if (mode === "source") entries = [["原稿全文", project.source]];
     else {
       const ids = new Set(selected("scope"));
@@ -1356,8 +1541,9 @@
     const region = $("generation-preview");
     const old = [...region.querySelectorAll("details")];
     region.replaceChildren(...(entries.length ? [node("strong", "本次实际提交的文案"),
-      ...entries.map(([name, text], index) => {
-        const detail = promptPreview(name, text, results[index]?.error || results[index]?.note);
+      ...entries.map(([name, text, row], index) => {
+        const result = mode === "batch" ? row : results[index];
+        const detail = promptPreview(name, text, result?.error || result?.note);
         detail.open = old[index]?.querySelector("summary").textContent === detail.querySelector("summary").textContent
           && old[index].open;
         return detail;
@@ -1369,19 +1555,22 @@
     });
   }
   function scheduleGenerationPreview() {
-    if (!project) return;
+    if (!renderId()) return;
     clearTimeout(generationPreviewTimer);
     const sequence = ++generationPreviewSequence;
     const mode = $("generation-input").value;
     const status = $("generation-duration-status");
     status.hidden = true;
     drawSubmissionPreview();
-    const entries = mode === "batch" ? generationDraft().entries.map(entry => entry.text) : [project.source];
-    const pending = entries.map((text, index) => ({text, index})).filter(entry => entry.text.trim());
-    $("generation-quote").disabled = mode === "batch" ? !entries.length || pending.length !== entries.length
+    const entries = mode === "batch" ? generationDraft().entries : [{text:project?.source || ""}];
+    const picked = entries.flatMap((entry, index) => entry.checked === false ? [] : [{text:entry.text, index}]);
+    const pending = picked.filter(entry => entry.text.trim());
+    $("generation-quote").disabled = mode === "batch" ? !picked.length || pending.length !== picked.length
       : mode === "source" ? !pending.length : !selected("scope").length;
+    updateCollectionState();
     if (mode === "prompt" || !pending.length) return;
-    const results = entries.map(text => text.trim() ? {} : {error:"请填写这条文案，或移除该空条目"});
+    const results = entries.map(entry => entry.checked === false ? {note:"未勾选"} :
+      entry.text.trim() ? {} : {error:"请填写这条文案，或移除该空条目"});
     const valid = pending.filter(({text, index}) => {
       if (Array.from(text).length <= 16000) return true;
       results[index] = {error:"原稿超出 16000 字符，请调整这条文案"};
@@ -1406,8 +1595,12 @@
   }
   function drawBatchDraft() {
     const {entries, importing, errors = [], status = ""} = generationDraft();
-    $("generation-batch-summary").textContent = entries.length ? entries.length + " 条 · 共 " + (entries.length * Number($("count").value))
-      + " 份 · 确认后逐份排队" : "还没有文案。可导入文件、粘贴多条或添加一条。";
+    const picked = entries.filter(entry => entry.checked !== false).length;
+    $("generation-batch-summary").textContent = entries.length ? entries.length + " 条 · 已勾选 " + picked + " 条 · 共 "
+      + (picked * Number($("count").value)) + " 份 · 确认后逐份排队" : "还没有文案。可导入文件、粘贴多条或添加一条。";
+    $("generation-batch-all").disabled = !entries.length;
+    $("generation-batch-all").checked = Boolean(picked) && picked === entries.length;
+    $("generation-batch-all").indeterminate = picked > 0 && picked < entries.length;
     $("generation-batch-import").disabled = Boolean(importing);
     $("generation-batch-import-status").textContent = status;
     $("generation-batch-import-errors").hidden = !errors.length;
@@ -1421,7 +1614,13 @@
         drawBatchDraft();
       });
       remove.setAttribute("aria-label", "移除" + label);
-      head.append(node("strong", label + (entry.name ? " · " + entry.name : "")), remove);
+      const choose = checkbox(label + (entry.name ? " · " + entry.name : ""), String(index), entry.checked !== false);
+      choose.querySelector("input").onchange = event => {
+        entry.checked = event.target.checked;
+        drawBatchDraft();
+        $("generation-batch-rows").querySelectorAll("input[type=checkbox]")[index]?.focus({preventScroll:true});
+      };
+      head.append(choose, remove);
       const input = node("textarea");
       input.rows = 3;
       input.value = entry.text;
@@ -1443,6 +1642,10 @@
     draft.entries.push(...entries);
     drawBatchDraft();
   }
+  $("generation-batch-all").onchange = event => {
+    generationDraft().entries.forEach(entry => { entry.checked = event.target.checked; });
+    drawBatchDraft();
+  };
   $("generation-batch-add").onclick = () => run(() => {
     appendBatchDraft([{text:""}]);
     $("generation-batch-rows").querySelector("article:last-child textarea").focus();
@@ -1458,14 +1661,14 @@
   $("generation-batch-files").onchange = async event => {
     const files = [...event.target.files];
     event.target.value = "";
-    if (!files.length || !app || !project) return;
+    if (!files.length || !app || !renderId()) return;
     const workspace = app;
-    const projectId = project.id;
+    const projectId = renderId();
     const draft = generationDraft();
     if (draft.importing) return;
     draft.importing = true;
     draft.errors = [];
-    const current = () => app === workspace && project?.id === projectId && $("generation-input").value === "batch";
+    const current = () => app === workspace && renderId() === projectId && $("generation-input").value === "batch";
     draft.status = "正在读取 " + files.length + " 份文件…";
     drawBatchDraft();
     let accepted = 0;
@@ -1499,7 +1702,7 @@
     const first = parts?.find(part => selected("scope").includes(part.id));
     const ordered = first?.uploads.map(ref => ref.id) || [];
     const available = assets.filter(item => item.use && contract.refs.includes(item.kind));
-    const preferences = project ? generationDraft().refs : null;
+    const preferences = renderId() ? generationDraft().refs : null;
     const key = first?.id || mode;
     const manual = preferences?.get(key);
     const productImages = available.filter(asset => asset.kind === "image" && asset.product_id === app.default_asset_product);
@@ -1507,8 +1710,11 @@
     const pinned = productImages.find(asset => asset.id === (app.default_generation_asset || productBoardId));
     const board = pinned || (!app.default_generation_configured && !productBoardId && named.length === 1 ? named[0] : null);
     if (board) productBoardId = board.id;
-    const initial = ordered.length ? ordered : [...new Set([board?.id, ...(project?.assets || [])].filter(Boolean))]
-      .filter(id => available.some(asset => asset.id === id)).slice(0, contract.model_ref_limits?.[$("model").value] || contract.limit);
+    const limit = contract.model_ref_limits?.[$("model").value] ?? contract.limit;
+    const reused = suggestedRefs?.platform === $("platform").value ? suggestedRefs.ids : null;
+    const reusable = reused && reused.length <= limit && reused.every(id => available.some(asset => asset.id === id));
+    const initial = ordered.length ? ordered : reusable ? reused : [...new Set([board?.id, ...(activeCollection ? [] : project?.assets || [])].filter(Boolean))]
+      .filter(id => available.some(asset => asset.id === id)).slice(0, limit);
     const keep = new Set(manual || initial);
     if (initial.length) available.sort((left, right) => {
       const position = asset => initial.includes(asset.id) ? initial.indexOf(asset.id) : initial.length;
@@ -1516,6 +1722,8 @@
     });
     $("generation-reference-note").textContent = ordered.length ? "当前分段沿用已绑定的参考素材顺序。"
       : manual ? "保留了手动选择。"
+      : reusable ? (activeCollection?.settings ? "已加载集合参考素材，可修改。" : "沿用上次实际接单的参考素材，可修改。")
+      : reused ? "原参考素材当前不可用，请核对已回退的选择。"
       : board ? "已默认选用产品图片「" + board.name + "」，可取消或替换。"
       : named.length > 1 && !app.default_generation_configured && !productBoardId ? "产品库有重复的「画板 1」图片，请手动选择。"
       : "当前找不到可用的产品图「画板 1」，可手动选择参考素材。";
@@ -1528,6 +1736,7 @@
         else remembered.delete(asset.id);
         preferences?.set(key, [...remembered]);
         $("generation-reference-note").textContent = "保留了手动选择。";
+        updateCollectionState();
       };
       if (asset.kind === "image") {
         const image = node("img");
@@ -1545,7 +1754,8 @@
     scheduleGenerationPreview();
   }
   function drawJobs() {
-    $("jobs").replaceChildren(...jobs.map(job => {
+    const list = renderJobs();
+    $("jobs").replaceChildren(...list.map(job => {
       const spec = job.spec;
       const card = node("article", undefined, "job");
       const head = node("div", undefined, "section-heading");
@@ -1584,12 +1794,11 @@
               : "沿用原单份上限 " + shot.unit_price + " 积分";
             if (!window.confirm("确认仅重试「" + label + "」？" + terms + "。")) return;
             const workspace = app;
-            const current = project?.id;
+            const current = renderId();
             const value = await api("/jobs/" + job.id + "/retry/" + item.id,
               {confirm:true, attempt:item.attempt || 0});
-            if (workspace !== app || current !== project?.id) return;
-            jobs = jobs.map(entry => entry.id === value.id ? value : entry);
-            drawJobs();
+            if (workspace !== app || current !== renderId()) return;
+            setRenderJobs(renderJobs().map(entry => entry.id === value.id ? value : entry));
           }));
         }
         if (item.state === "succeeded") {
@@ -1632,21 +1841,20 @@
       });
       return card;
     }));
-    if (!jobs.length) $("jobs").append(node("p", "当前项目暂无生成任务", "muted"));
+    if (!list.length) $("jobs").append(node("p", activeCollection ? "当前集合暂无生成任务" : "当前项目暂无生成任务", "muted"));
     if (view === "story") drawStage();
   }
   async function advance(id) {
-    const current = project?.id;
+    const current = renderId();
     const workspace = app;
     let value;
     try { value = await api("/jobs/" + id + "/advance", {}); }
     catch (error) {
-      if (workspace !== app || current !== project?.id) return;
+      if (workspace !== app || current !== renderId()) return;
       throw error;
     }
-    if (current !== project?.id) return;
-    jobs = jobs.map(job => job.id === id ? value : job);
-    drawJobs();
+    if (workspace !== app || current !== renderId()) return;
+    setRenderJobs(renderJobs().map(job => job.id === id ? value : job));
   }
   function preview(title, kind, src, download, trigger, captionPath) {
     const dialog = $("media-dialog");
@@ -1697,7 +1905,7 @@
     control.onclick = () => { if (dialog.id === "media-dialog") closePreview(true); else dialog.close(); };
   });
   $("platform").onchange = platformChanged;
-  $("model").onchange = () => modelChanged();
+  $("model").onchange = () => { modelChanged(); drawRefs(); };
   $("account").onchange = accountChanged;
   $("reload-assets").onclick = () => run(refreshAssets, $("reload-assets"));
   const openCreate = () => {
@@ -1770,11 +1978,11 @@
       result.balance == null ? "" : result.balance + " 积分", result.scope, result.detail || result.error].filter(Boolean).join(" · ");
   }, $("account-status"));
   $("reload-jobs").onclick = () => run(async () => {
-    const current = project.id;
+    const current = renderId();
     const list = await api("/projects/" + current + "/jobs");
-    if (current === project?.id) { jobs = list; drawJobs(); }
+    if (current === renderId()) setRenderJobs(list);
   }, $("reload-jobs"));
-  $("logout").onclick = () => run(async () => { if (canLeave()) { await api("/logout", {}); location.reload(); } }, $("logout"));
+  $("logout").onclick = () => run(async () => { if (canLeave() && canLeaveCollection()) { await api("/logout", {}); location.reload(); } }, $("logout"));
   $("switch-person").onclick = () => run(async () => {
     await loadPeople("switch-people");
     openDialog("people-dialog");
@@ -2073,25 +2281,34 @@
     if (dirty && !original && !batch) throw new Error("请先保存脚本");
     const current = project;
     if (batch && generationDraft().importing) throw new Error("请等原稿文件读取完成");
+    if (activeCollection) return {collection:activeCollection.id, collection_revision:activeCollection.revision,
+      transient:$("transient").checked, mock_one_failure:$("batch-failure").checked};
+    const checked = batch ? generationDraft().entries.filter(entry => entry.checked !== false) : [];
     const source = original ? {input_mode:mode, source_hash:current.source_hash, duration_mode:$("duration-mode").value}
-      : batch ? {input_mode:mode, entries:generationDraft().entries.map(entry => entry.text),
-        entry_names:generationDraft().entries.map(entry => entry.name || ""),
+      : batch ? {input_mode:mode, entries:checked.map(entry => entry.text),
+        entry_names:checked.map(entry => entry.name || ""),
         duration_mode:$("duration-mode").value, mock_one_failure:$("batch-failure").checked}
       : {shots:selected("scope")};
     return {...generationParameters(), ...source, refs:selected("reference-list"), transient:$("transient").checked};
   }
   onForm("generation-form", async () => {
     const workspace = app;
-    const current = project;
+    const current = renderId();
+    const before = activeCollection && JSON.stringify(collectionSnapshot());
+    if (activeCollection) {
+      if (!await saveActiveCollection() || workspace !== app || current !== renderId()) return;
+      if (before !== JSON.stringify(collectionSnapshot())) throw new Error("集合有新的修改，请重新报价");
+    }
     const payload = generationRequest();
     let value;
     try { value = await api("/plans", payload); }
     catch (error) {
-      if (workspace !== app || current !== project) return;
+      if (workspace !== app || current !== renderId()) return;
       throw error;
     }
-    if (workspace === app && current === project) {
-      if (JSON.stringify(payload) !== JSON.stringify(generationRequest())) throw new Error("文案或参数已更改，请重新核价");
+    if (workspace === app && current === renderId()) {
+      if (JSON.stringify(payload) !== JSON.stringify(generationRequest())
+          || before && before !== JSON.stringify(collectionSnapshot())) throw new Error("文案或参数已更改，请重新核价");
       showPlan(value);
     }
   });
@@ -2144,18 +2361,17 @@
   onForm("confirm-form", async () => {
     if (!plan?.can_submit) return;
     const workspace = app;
-    const projectId = project?.id;
+    const projectId = renderId();
     const job = await api("/jobs", {plan:plan.id, budget:plan.unknown_charge ? null : Number($("budget").value),
       confirm:$("consent").checked, unknown_charge:Boolean(plan.unknown_charge)});
-    if (workspace !== app || projectId !== project?.id) return;
-    jobs = [job, ...jobs.filter(item => item.id !== job.id)];
-    drawJobs();
+    if (workspace !== app || projectId !== renderId()) return;
+    setRenderJobs([job, ...renderJobs().filter(item => item.id !== job.id)]);
     $("confirm-dialog").close();
     $("job-panel").scrollIntoView({block:"nearest"});
   });
   setInterval(async () => {
-    if (loading || polling || switching || !project || document.hidden) return;
-    const pending = jobs.filter(job => job.items.some(item => ["queued", "confirmed", "running", "submitting", "checking"].includes(item.state)));
+    if (loading || polling || switching || !renderId() || document.hidden) return;
+    const pending = renderJobs().filter(job => job.items.some(item => ["queued", "confirmed", "running", "submitting", "checking"].includes(item.state)));
     if (!pending.length) return;
     polling = true;
     try { for (const job of pending) await advance(job.id); }

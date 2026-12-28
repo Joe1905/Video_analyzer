@@ -622,7 +622,7 @@ def accept_dialog_icons(origin, store, evidence):
             press(page.get_by_role("button", name="测试工作区", exact=True))
             expect(page.locator("#open-upload")).to_be_visible()
             ids = page.locator("dialog:has(button.dialog-close)").evaluate_all("(dialogs) => dialogs.map(dialog => dialog.id)")
-            assert len(ids) == 14 and page.locator("button[data-close]").count() == len(ids) + 2
+            assert len(ids) == 15 and page.locator("button[data-close]").count() == len(ids) + 2
             for key in ids:
                 dialog = page.locator("#" + key)
                 dialog.evaluate("(dialog) => dialog.showModal()")
@@ -681,7 +681,7 @@ def accept_dialog_icons(origin, store, evidence):
             expect(page.locator("#logout")).to_have_text("退出")
             context.close()
         browser.close()
-    print("PASS 14 SVG close controls at original sizes, desktop keyboard, mobile taps, upload, image and mock authorization")
+    print("PASS 15 SVG close controls at original sizes, desktop keyboard, mobile taps, upload, image and mock authorization")
 
 
 def review_portrait_subtitles(page, press, cover, device, evidence):
@@ -1584,6 +1584,151 @@ def accept_generation_batches(origin, store, alice, bob, evidence, calls):
     print("PASS batch duration detection, shared references, per-item pricing, idempotency, safe retries, desktop/mobile")
 
 
+def accept_collections(origin, store, evidence, calls):
+    from PIL import Image
+    from playwright.sync_api import expect, sync_playwright
+
+    before = list(calls)
+    user = {"tenant":"feishu-lan", "subject":"collections-author"}
+    token = auth.issue_session(store.db, *store.principal(user), "集合隔离作者", verified=False)
+    outsider = auth.issue_session(store.db, "feishu-lan", "collections-peer", "集合隔离同事", verified=False)
+    board = fixture_asset(store, user["subject"], "画板 1.png", "image")
+    project = store.create(user, {"title":"文案独立流程验收"})
+    settings = {"duration":30, "segment_durations":[30], "ratio":"9:16", "camera":"隔离单机位",
+                "sound_mode":"paired", "confirmed":""}
+    script = {"format":happywan.FORMAT, "settings":settings, "manifest":[],
+              "input":{"mode":"topic", "topic":"隔离选题", "use_source":False},
+              "parts":happywan.validate([duplex()], settings, [])}
+    saved_part = store.render_happywan(project["id"], script)[0]
+    history_account = {"id":"history-vidu", "platform":"vidu", "mode":"live", "binding":uid(), "label":"隔离真实账号"}
+    with store.db() as conn:
+        conn.execute("UPDATE assets SET product_id=? WHERE id=?", ("neurobuddie-n1", board))
+        reference = dict(conn.execute("SELECT id, name, kind, blob FROM assets WHERE id=?", (board,)).fetchone())
+        conn.execute("INSERT INTO revisions VALUES (?, 2, ?, '隔离提示词', 1, ?)",
+                     (project["id"], pack(script), project["source_hash"]))
+        conn.execute("UPDATE projects SET head=2 WHERE id=?", (project["id"],))
+        snapshot = {"platform":"vidu", "account":history_account["id"], "binding":history_account["binding"],
+                    "model":"happywan", "ratio":"9:16", "size":"480p", "duration":29, "count":1, "mode":"live",
+                    "input_mode":"source", "schedule_mode":"normal", "revision":1, "refs":[reference],
+                    "source_hash":auth.digest("私有历史正文隔离标记"), "account_label":"隔离历史账号", "budget":0,
+                    "shots":[{"id":uid(), "raw":True, "prompt":"私有历史正文隔离标记"}]}
+        for data, remote, created in ((snapshot, ["fixture-accepted"], 10), (snapshot | {"ratio":"1:1"}, [], 11),
+                                      (snapshot | {"mode":"mock", "size":"1080p"}, ["fixture-mock"], 12)):
+            conn.execute("INSERT INTO jobs VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
+                         (uid(), *store.principal(user), project["id"], pack(data), uid(),
+                          pack([{"id":uid(), "shot":data["shots"][0]["id"], "sample":1, "remote":remote,
+                                 "state":"failed"}]), created))
+    for path in store.asset_paths(reference["blob"], reference["name"]):
+        Image.new("RGB", (120, 80), "#738c8b").save(path)
+
+    def api(path, data=None, current=token, status=200):
+        response = requests.request("GET" if data is None else "POST", origin + auth.API + path, json=data,
+                                    cookies={auth.LAN_SESSION:current},
+                                    headers={"Origin":origin, "X-Workbench-Context":auth.digest(current)})
+        assert response.status_code == status, (path, response.status_code, response.text)
+        return response.json()
+
+    real_accounts = store.accounts
+
+    def accounts(principal, config):
+        mapped = real_accounts(principal, config)
+        if principal["subject"] == user["subject"]:
+            mapped[history_account["id"]] = history_account
+        return mapped
+
+    # Reuse only actually accepted settings, never previous manuscript text, billing data or chosen clip duration.
+    with patch.object(store, "accounts", side_effect=accounts):
+        bootstrap = api("/bootstrap")
+        defaults = bootstrap["generation_defaults"]
+        assert defaults["video"] == {"platform":"vidu", "model":"happywan", "size":"480p", "ratio":"9:16", "count":1,
+                                     "account":history_account["id"], "refs":[board], "schedule_mode":"normal", "duration_mode":"auto"}
+        assert defaults["created"] == 10 and defaults["script"] is None
+        assert "私有历史正文隔离标记" not in pack(defaults) and history_account["binding"] not in pack(defaults)
+        assert api("/bootstrap", current=outsider)["generation_defaults"] is None
+        editing = {"title":"集合 API 验收", "entries":[{"text":"总时长：6 秒\n选中的原文", "checked":True},
+                                                     {"text":"未选择的原文", "checked":False}],
+                   "settings":defaults["video"] | {"account":"mock-vidu", "duration":15}}
+        collection = api("/collections", editing)
+        key = collection["id"]
+        api("/collections/" + key, current=outsider, status=404)
+        api("/collections", editing | {"id":key, "revision":1}, current=outsider, status=404)
+        api("/plans", {"collection":key, "collection_revision":1}, current=outsider, status=404)
+        assert key not in {entry["id"] for entry in api("/projects")}
+        quote = api("/plans", {"collection":key, "collection_revision":1, "entries":["tampered body"]})
+        assert len(quote["spec"]["shots"]) == 1 and quote["spec"]["shots"][0]["prompt"] == editing["entries"][0]["text"]
+        assert quote["spec"]["shots"][0]["duration"] == 6 and quote["quantity"] == 1
+        api("/collections", editing | {"id":key, "revision":1, "title":"集合更新"})
+        api("/collections", editing | {"id":key, "revision":1}, status=409)
+        api("/jobs", {"plan":quote["id"], "budget":0, "confirm":True}, status=409)
+
+        with sync_playwright() as playwright:
+            browser = playwright.chromium.launch(headless=True, args=["--no-sandbox"])
+            for mobile in (False, True):
+                device = "mobile" if mobile else "desktop"
+                context = browser.new_context(viewport={"width":390 if mobile else 1440, "height":900},
+                                              is_mobile=mobile, has_touch=mobile)
+                context.add_cookies([{"name":auth.LAN_SESSION, "value":token, "domain":urlsplit(origin).hostname,
+                                      "path":auth.API, "httpOnly":True, "sameSite":"Strict"}])
+                context.route("**/*", lambda route: route.continue_() if route.request.url.startswith(origin + "/") else route.abort())
+                page = context.new_page()
+                press = lambda locator: locator.tap() if mobile else locator.click()
+                page.goto(origin + auth.PAGE)
+                press(page.get_by_role("tab", name="视频制作"))
+                press(page.get_by_role("button", name="新建集合"))
+                title = "独立制作集合 " + device
+                page.locator("#collection-name").fill(title)
+                press(page.get_by_role("button", name="创建集合"))
+                expect(page.locator("#collection-title")).to_have_value(title)
+                expect(page.locator("#video-default-source")).to_contain_text("实际接单")
+                expect(page.locator("#platform")).to_have_value("vidu")
+                expect(page.locator("#account")).to_have_value(history_account["id"])
+                expect(page.locator("#model")).to_have_value("happywan")
+                expect(page.locator("#size")).to_have_value("480p")
+                expect(page.locator("#duration-mode")).to_have_value("auto")
+                expect(page.locator("#duration")).not_to_have_value("29")
+                expect(page.locator("#reference-list").get_by_role("checkbox", name="画板 1.png")).to_be_checked()
+                page.locator("#account").select_option("mock-vidu")
+                page.locator("#generation-batch-files").set_input_files([
+                    {"name":"集合甲.txt","mimeType":"text/plain","buffer":b"Duration: 6 s\nOriginal A"},
+                    {"name":"集合乙.md","mimeType":"text/markdown","buffer":b"Duration: 8 s\nOriginal B"},
+                ])
+                expect(page.locator("#generation-batch-summary")).to_contain_text("已勾选 2 条")
+                press(page.get_by_role("checkbox", name="全选文案"))
+                expect(page.locator("#generation-quote")).to_be_disabled()
+                press(page.locator("#generation-batch-rows").get_by_role("checkbox").first)
+                press(page.get_by_role("button", name="保存集合"))
+                expect(page.locator("#collection-state")).to_have_text("已保存")
+                if evidence:
+                    page.locator("#generation").screenshot(path=evidence / f"{device}-collection-editor.png")
+                page.reload()
+                press(page.get_by_role("tab", name="视频制作"))
+                page.locator("#collection-select").select_option(label=title)
+                expect(page.locator("#generation-batch-summary")).to_contain_text("已勾选 1 条")
+                expect(page.locator("#video-default-source")).to_contain_text("集合保存")
+                press(page.get_by_role("button", name="查看报价与确认单"))
+                dialog = page.locator("#confirm-dialog")
+                expect(dialog).to_contain_text("1 条文案")
+                expect(dialog).to_contain_text("Original A")
+                expect(dialog).not_to_contain_text("Original B")
+                if evidence:
+                    dialog.screenshot(path=evidence / f"{device}-collection-quote.png")
+                press(dialog.get_by_role("button", name="关闭"))
+                press(page.get_by_role("tab", name="生成文案"))
+                expect(page.locator("#happywan-topic")).to_be_visible()
+                expect(page.locator("#happywan-results pre")).to_have_text(saved_part["text"])
+                if evidence:
+                    page.locator("#story-view").screenshot(path=evidence / f"{device}-collection-script.png")
+                press(page.get_by_role("button", name="加入制作集合"))
+                page.locator("#collection-destination").select_option(label=title)
+                press(page.get_by_role("button", name="加入集合", exact=True))
+                expect(page.locator("#generation-batch-summary")).to_contain_text("已勾选 2 条")
+                expect(page.get_by_role("textbox", name="文案 3", exact=True)).to_have_value(saved_part["text"])
+                context.close()
+            browser.close()
+    assert calls == before
+    print("PASS desktop/mobile production collections, immutable selected entries, independent scripts and historical defaults")
+
+
 def main():
     validate_contract()
     accept_analysis_adapter()
@@ -1676,6 +1821,7 @@ def main():
                         accept_manual_and_results(origin, store, alice, bob, evidence, calls)
                         accept_source_files_and_direct(origin, store, alice, bob, evidence, calls)
                         accept_generation_batches(origin, store, alice, bob, evidence, calls)
+                    accept_collections(origin, store, evidence, calls)
                     accept_browser(origin, video, evidence)
                     accept_project_icons(origin, evidence)
                 finally:
