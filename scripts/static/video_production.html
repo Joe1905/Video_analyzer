@@ -196,7 +196,7 @@
 </main>
 <dialog id="upload-dialog">
   <form id="asset-upload">
-    <div class="section-heading dialog-heading"><div><p class="breadcrumb" id="upload-destination"></p><h2>批量上传素材</h2></div><button type="button" data-close>关闭</button></div>
+    <div class="section-heading dialog-heading"><div><p class="breadcrumb" id="upload-destination"></p><h2>批量上传素材</h2></div><button type="button" class="dialog-close" data-close aria-label="关闭" title="关闭"><span data-icon="close"></span></button></div>
     <input id="asset-file" type="file" hidden multiple accept=".jpg,.jpeg,.png,.mp4">
     <button id="choose-upload-files" type="button" class="drop-zone"><span data-icon="upload"></span><span>选择文件 <small>也可拖放到此处</small></span></button>
     <p id="upload-selection" class="muted" role="status"></p>
@@ -206,13 +206,13 @@
   </form>
 </dialog>
 <dialog id="people-dialog">
-  <div class="section-heading"><h2>切换工作区</h2><button data-close>关闭</button></div>
+  <div class="section-heading"><h2>切换工作区</h2><button type="button" class="dialog-close" data-close aria-label="关闭" title="关闭"><span data-icon="close"></span></button></div>
   <p class="muted">切换后将显示所选人员的项目和可访问素材。</p>
   <div id="switch-people" class="people"></div>
 </dialog>
 <dialog id="create-dialog">
   <form id="create-form">
-    <div class="section-heading"><h2>新建脚本项目</h2><button type="button" data-close>关闭</button></div>
+    <div class="section-heading"><h2>新建脚本项目</h2><button type="button" class="dialog-close" data-close aria-label="关闭" title="关闭"><span data-icon="close"></span></button></div>
     <label>项目名称<input id="title" required maxlength="100"></label>
     <label>项目简述<textarea id="new-brief" maxlength="2000"></textarea></label>
     <label>原稿（可选）<textarea id="new-source" maxlength="16000"></textarea></label>
@@ -221,7 +221,7 @@
 </dialog>
 <dialog id="edit-project-dialog">
   <form id="edit-project-form">
-    <div class="section-heading"><h2>编辑项目</h2><button type="button" data-close>关闭</button></div>
+    <div class="section-heading"><h2>编辑项目</h2><button type="button" class="dialog-close" data-close aria-label="关闭" title="关闭"><span data-icon="close"></span></button></div>
     <label>项目名称<input id="edit-project-title" required maxlength="100"></label>
     <label>项目简述<textarea id="edit-project-brief" maxlength="2000" rows="4"></textarea></label>
     <button type="submit" class="primary">保存资料</button>
@@ -236,7 +236,7 @@
   </form>
 </dialog>
 <dialog id="libtv-authorization-dialog">
-  <div class="section-heading"><h2>LibTV CLI 登录授权</h2><button type="button" data-close>关闭</button></div>
+  <div class="section-heading"><h2>LibTV CLI 登录授权</h2><button type="button" class="dialog-close" data-close aria-label="关闭" title="关闭"><span data-icon="close"></span></button></div>
   <p id="libtv-authorization-note"></p>
   <pre id="libtv-authorization-forward" hidden></pre>
   <a id="libtv-authorization-link" class="button" target="_blank" rel="noopener noreferrer">打开授权入口</a>
@@ -245,19 +245,19 @@
 </dialog>
 <dialog id="source-dialog">
   <form id="source-form">
-    <div class="section-heading"><h2>项目原稿</h2><button type="button" data-close>关闭</button></div>
+    <div class="section-heading"><h2>项目原稿</h2><button type="button" class="dialog-close" data-close aria-label="关闭" title="关闭"><span data-icon="close"></span></button></div>
     <p class="muted">保存后可以在脚本区复用原稿。</p>
     <label>原稿正文<textarea id="source-text" rows="12" maxlength="16000"></textarea></label>
     <button class="primary" type="submit">保存原稿</button>
   </form>
 </dialog>
 <dialog id="happywan-failed-list-dialog">
-  <div class="section-heading"><h2>已有失败草稿</h2><button type="button" data-close>关闭</button></div>
+  <div class="section-heading"><h2>已有失败草稿</h2><button type="button" class="dialog-close" data-close aria-label="关闭" title="关闭"><span data-icon="close"></span></button></div>
   <div id="happywan-saved-drafts" class="project-list"></div>
 </dialog>
 <dialog id="happywan-failure-dialog">
   <form id="happywan-failure-form">
-    <div class="section-heading"><h2 id="happywan-failure-title">核对恢复来源</h2><button type="button" data-close>关闭</button></div>
+    <div class="section-heading"><h2 id="happywan-failure-title">核对恢复来源</h2><button type="button" class="dialog-close" data-close aria-label="关闭" title="关闭"><span data-icon="close"></span></button></div>
     <div id="happywan-failure-source"></div>
     <p id="happywan-failure-note" role="status"></p>
     <div id="happywan-recovery-preview"></div>
@@ -274,7 +274,7 @@
 </dialog>
 <dialog id="happywan-revision-dialog">
   <form id="happywan-revision-form">
-    <div class="section-heading"><h2 id="happywan-revision-title">局部修订</h2><button type="button" data-close>关闭</button></div>
+    <div class="section-heading"><h2 id="happywan-revision-title">局部修订</h2><button type="button" class="dialog-close" data-close aria-label="关闭" title="关闭"><span data-icon="close"></span></button></div>
     <label>修改要求<textarea id="happywan-revision-note" required maxlength="2000" rows="5"></textarea></label>
     <label>文本输出 token 上限<input type="number" id="happywan-revision-budget" min="1024" max="12288" value="4096" required></label>
     <label class="check"><input type="checkbox" id="happywan-revision-consent" required>确认一次文本模型请求与输出上限，费用按实际用量计</label>
@@ -294,7 +294,7 @@
 </dialog>
 <dialog id="rewrite-dialog">
   <form id="rewrite-form">
-    <div class="section-heading"><h2>局部重制</h2><button type="button" data-close>关闭</button></div>
+    <div class="section-heading"><h2>局部重制</h2><button type="button" class="dialog-close" data-close aria-label="关闭" title="关闭"><span data-icon="close"></span></button></div>
     <p id="rewrite-mode" class="muted"></p>
     <label>本镜头重制要求<textarea id="rewrite-note" required maxlength="2000"></textarea></label>
     <div id="rewrite-real-options" hidden>
@@ -309,13 +309,13 @@
   </form>
 </dialog>
 <dialog id="history-dialog">
-  <div class="section-heading"><h2>版本对照</h2><button data-close>关闭</button></div>
+  <div class="section-heading"><h2>版本对照</h2><button type="button" class="dialog-close" data-close aria-label="关闭" title="关闭"><span data-icon="close"></span></button></div>
   <div class="actions"><label>历史版本<select id="history-select"></select></label><button id="restore">恢复为新版本</button></div>
   <div id="comparison" class="comparison"></div>
 </dialog>
 <dialog id="confirm-dialog">
   <form id="confirm-form">
-    <div class="section-heading"><h2>确认生成</h2><button type="button" data-close>关闭</button></div>
+    <div class="section-heading"><h2>确认生成</h2><button type="button" class="dialog-close" data-close aria-label="关闭" title="关闭"><span data-icon="close"></span></button></div>
     <div id="plan-summary"></div><details><summary>查看将使用的镜头提示词</summary><pre id="plan-prompts"></pre></details>
     <button type="button" id="plan-copy-prompts" hidden>复制本次提示词</button>
     <a id="plan-official" class="button" target="_blank" rel="noopener noreferrer" hidden>在官方平台核价并确认</a>
@@ -325,13 +325,13 @@
   </form>
 </dialog>
 <dialog id="media-dialog" aria-labelledby="media-title">
-  <div class="section-heading"><h2 id="media-title">预览</h2><button data-close>关闭</button></div>
+  <div class="section-heading"><h2 id="media-title">预览</h2><button type="button" class="dialog-close" data-close aria-label="关闭" title="关闭"><span data-icon="close"></span></button></div>
   <video id="player" controls playsinline preload="metadata" hidden></video><img id="image-preview" alt="" hidden>
   <p id="media-error" class="notice" role="status" hidden>预览加载失败，请关闭弹窗后重试。</p>
   <div class="actions"><a id="download" class="button" hidden>下载原件</a></div>
 </dialog>
 <dialog id="asset-actions-dialog">
-  <div class="section-heading"><h2>素材操作</h2><button data-close>关闭</button></div>
+  <div class="section-heading"><h2>素材操作</h2><button type="button" class="dialog-close" data-close aria-label="关闭" title="关闭"><span data-icon="close"></span></button></div>
   <p id="asset-actions-name"></p>
   <div id="asset-actions-content"></div>
 </dialog>

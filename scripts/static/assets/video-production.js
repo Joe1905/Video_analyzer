@@ -30,6 +30,7 @@
     folder:"M3 7h7l2 2h9v10H3z",
     play:"m9 6 10 6-10 6z",
     plus:"M12 5v14M5 12h14",
+    close:"m6 6 12 12M18 6 6 18",
     upload:"M12 15V4m-4 4 4-4 4 4M4 15v4h16v-4",
     refresh:"M19 9a7 7 0 0 0-12-3L4 9m0-5v5h5m-4 6a7 7 0 0 0 12 3l3-3m0 5v-5h-5",
     chevron:"m6 9 6 6 6-6",

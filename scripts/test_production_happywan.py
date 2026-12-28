@@ -580,6 +580,94 @@ def accept_project_icons(origin, evidence):
     print("PASS desktop keyboard and mobile tap: edit, cancel deletion, confirm deletion and reload")
 
 
+def accept_dialog_icons(origin, store, evidence):
+    from PIL import Image
+    from playwright.sync_api import expect, sync_playwright
+
+    name = "关闭按钮测试.png"
+    asset = fixture_asset(store, "alice", name, "image")
+    with store.db() as conn:
+        blob = conn.execute("SELECT blob FROM assets WHERE id=?", (asset,)).fetchone()[0]
+    for file in store.asset_paths(blob, name):
+        Image.new("RGB", (320, 200), "#6d8782").save(file)
+
+    with sync_playwright() as playwright:
+        browser = playwright.chromium.launch(headless=True, channel=os.getenv("HAPPYWAN_TEST_BROWSER"), args=["--no-sandbox"])
+        for mobile in (False, True):
+            device = "mobile" if mobile else "desktop"
+            context = browser.new_context(viewport={"width":390 if mobile else 1440, "height":900},
+                                          is_mobile=mobile, has_touch=mobile)
+            context.route("**/*", lambda route: route.continue_() if route.request.url.startswith(origin + "/") else route.abort())
+            page = context.new_page()
+            page.route("**/libtv-production/*/authorize", lambda route: route.fulfill(
+                json={"secure_entry":"/video-production#libtv-accounts", "detail":"隔离授权弹窗验收"}))
+            press = lambda locator: locator.tap() if mobile else locator.click()
+            page.goto(origin + auth.PAGE)
+            press(page.get_by_role("button", name="测试工作区", exact=True))
+            expect(page.locator("#open-upload")).to_be_visible()
+            ids = page.locator("dialog:has(button.dialog-close)").evaluate_all("(dialogs) => dialogs.map(dialog => dialog.id)")
+            assert len(ids) == 14 and page.locator("button[data-close]").count() == len(ids) + 2
+            for key in ids:
+                dialog = page.locator("#" + key)
+                dialog.evaluate("(dialog) => dialog.showModal()")
+                close = dialog.get_by_role("button", name="关闭", exact=True)
+                expect(close).to_have_attribute("title", "关闭")
+                expect(close).to_have_text("")
+                expect(close.locator(":scope > svg[aria-hidden=true] path")).to_have_count(1)
+                expected = 44 if key == "media-dialog" else 36
+                size = close.bounding_box()
+                assert size["width"] == size["height"] == expected
+                appearance = """button => {
+                    const style = getComputedStyle(button);
+                    const icon = button.firstElementChild.getBoundingClientRect();
+                    const {x, y, width, height} = button.getBoundingClientRect();
+                    return [style.backgroundColor, style.borderTopWidth, style.boxShadow,
+                            icon.x + icon.width / 2 - x - width / 2, icon.y + icon.height / 2 - y - height / 2];
+                }"""
+                assert close.evaluate(appearance) == ["rgba(0, 0, 0, 0)", "0px", "none", 0, 0]
+                press(close)
+                expect(dialog).to_be_hidden()
+
+            press(page.locator("#open-upload"))
+            upload = page.locator("#upload-dialog")
+            expect(upload).to_be_visible()
+            if evidence:
+                upload.screenshot(path=evidence / f"{device}-upload-close.png")
+            if mobile:
+                press(upload.get_by_role("button", name="关闭", exact=True))
+            else:
+                close = upload.get_by_role("button", name="关闭", exact=True)
+                close.focus()
+                page.keyboard.press("Tab")
+                page.keyboard.press("Shift+Tab")
+                expect(close).to_be_focused()
+                assert close.evaluate("(button) => getComputedStyle(button).outlineWidth") == "2px"
+                page.keyboard.press("Enter")
+            expect(upload).to_be_hidden()
+
+            press(page.locator("#asset-folders").get_by_role("button", name="个人素材"))
+            press(page.get_by_role("button", name=f"预览 {name}"))
+            image = page.locator("#image-preview")
+            page.wait_for_function("document.getElementById('image-preview').naturalWidth > 0")
+            press(page.locator("#media-dialog").get_by_role("button", name="关闭"))
+            expect(image).not_to_have_attribute("src", f"{auth.API}/assets/{asset}/preview")
+
+            press(page.locator("#tab-platforms"))
+            press(page.get_by_role("button", name="登录授权", exact=True).first)
+            authorization = page.locator("#libtv-authorization-dialog")
+            expect(authorization).to_contain_text("隔离授权弹窗验收")
+            if evidence:
+                authorization.screenshot(path=evidence / f"{device}-authorization-close.png")
+            page.keyboard.press("Escape")
+            expect(authorization).to_be_hidden()
+            for key in ("delete-project-dialog", "happywan-edit-dialog"):
+                expect(page.locator(f"#{key} button[data-close]")).to_have_text("取消")
+            expect(page.locator("#logout")).to_have_text("退出")
+            context.close()
+        browser.close()
+    print("PASS 14 SVG close controls at original sizes, desktop keyboard, mobile taps, upload, image and mock authorization")
+
+
 def accept_manual_and_results(origin, store, alice, bob, evidence, calls):
     from playwright.sync_api import expect, sync_playwright
 
@@ -842,6 +930,7 @@ def main():
                 try:
                     accept_api(origin, store, alice, bob, video, blocked, calls)
                     accept_ai_and_projects(origin, store, alice, bob, video, calls)
+                    accept_dialog_icons(origin, store, evidence)
                     accept_manual_and_results(origin, store, alice, bob, evidence, calls)
                     accept_browser(origin, video, evidence)
                     accept_project_icons(origin, evidence)
