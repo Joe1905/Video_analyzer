@@ -1467,13 +1467,29 @@ def accept_generation_batches(origin, store, alice, bob, evidence, calls):
             page.locator("#duration-mode").select_option("auto")
             if evidence:
                 page.locator("#generation").screenshot(path=evidence / f"{device}-batch-editor.png")
+            page.locator("#batch-failure").check()
             press(page.get_by_role("button", name="查看报价与确认单"))
             confirm = page.locator("#confirm-dialog")
             expect(confirm).to_contain_text("2 条文案")
             expect(confirm).to_contain_text("9 秒")
             expect(confirm).to_contain_text("15 秒")
+            expect(confirm).to_contain_text("第一条.txt")
             if evidence:
                 confirm.screenshot(path=evidence / f"{device}-batch-quote.png")
+            confirm.get_by_role("checkbox").check()
+            press(confirm.get_by_role("button", name="确认提交", exact=True))
+            card = page.locator("#jobs .job").first
+            press(card.get_by_role("button", name="回查原任务"))
+            retry = card.get_by_role("button", name="仅重试本份")
+            expect(retry).to_have_count(1)
+            expect(card).to_contain_text("未向平台提交")
+            if evidence:
+                card.screenshot(path=evidence / f"{device}-batch-retry.png")
+            page.once("dialog", lambda prompt: prompt.accept())
+            press(retry)
+            expect(retry).to_have_count(0)
+            expect(card).to_contain_text("第一条.txt")
+            expect(card).to_contain_text("第二条.md")
             context.close()
         browser.close()
     assert calls == before

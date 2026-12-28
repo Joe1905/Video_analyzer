@@ -1316,12 +1316,18 @@ class Workbench:
                 if studio is not None:
                     raise WorkbenchError("批量文案不能同时使用 Vidu Studio 作业单", 422)
                 shots = []
-                for index, row in enumerate(self.duration_rows(body, platform, spec), 1):
+                rows = self.duration_rows(body, platform, spec)
+                names = body.get("entry_names", [""] * len(rows))
+                if not isinstance(names, list) or len(names) != len(rows):
+                    raise WorkbenchError("文案文件名与条目不匹配", 422)
+                for index, (row, name) in enumerate(zip(rows, names), 1):
                     text = row.pop("text")
                     if row["error"]:
                         raise WorkbenchError(f"文案 {index}：{row['error']}", 422)
+                    name = clean(name, 160, "文案文件名", False)
                     shots.append({"id":auth.digest(f"{project['id']}:batch:{text}:{row['duration']}")[:32],
-                                  "timing":f"文案 {index}", "raw":True, "prompt":text, "visual":"", "dialogue":"",
+                                  "timing":f"文案 {index}" + (f" · {name}" if name else ""),
+                                  "raw":True, "prompt":text, "visual":"", "dialogue":"",
                                   "duration":row["duration"], "duration_note":row["note"]})
                 if len({shot["id"] for shot in shots}) != len(shots):
                     raise WorkbenchError("批次中有相同文案和时长，请移除重复项。多份成片使用份数设置", 422)

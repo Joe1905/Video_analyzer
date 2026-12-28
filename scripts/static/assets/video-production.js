@@ -1368,7 +1368,11 @@
     const mode = $("generation-input").value;
     drawSubmissionPreview();
     const entries = mode === "batch" ? generationDraft().entries.map(entry => entry.text) : [project.source];
-    if (mode === "prompt" || !entries.length || entries.some(text => Array.from(text).length > 16000)) return;
+    if (mode === "prompt" || !entries.length) return;
+    if (entries.some(text => Array.from(text).length > 16000)) {
+      drawSubmissionPreview(entries.map(text => Array.from(text).length > 16000 ? {error:"原稿超出 16000 字符，请调整这条文案"} : {}));
+      return;
+    }
     const params = {...generationParameters(), input_mode:mode, duration_mode:$("duration-mode").value};
     if (mode === "batch") params.entries = entries;
     generationPreviewTimer = setTimeout(async () => {
@@ -2052,6 +2056,7 @@
     if (batch && generationDraft().importing) throw new Error("请等原稿文件读取完成");
     const source = original ? {input_mode:mode, source_hash:current.source_hash, duration_mode:$("duration-mode").value}
       : batch ? {input_mode:mode, entries:generationDraft().entries.map(entry => entry.text),
+        entry_names:generationDraft().entries.map(entry => entry.name || ""),
         duration_mode:$("duration-mode").value, mock_one_failure:$("batch-failure").checked}
       : {shots:selected("scope")};
     return {...generationParameters(), ...source, refs:selected("reference-list"), transient:$("transient").checked};
