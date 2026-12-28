@@ -673,6 +673,13 @@
     happywanEdit = undefined;
     $("happywan-edit-form").reset();
   };
+  $("happywan-edit-text").oninput = () => {
+    const error = $("happywan-edit-dialog").querySelector(".dialog-error");
+    if (error) {
+      error.remove();
+      message();
+    }
+  };
   onForm("happywan-edit-form", async () => {
     const draft = happywanEdit;
     if (!draft || app !== draft.workspace || project?.id !== draft.id) throw new Error("项目或工作区已切换");

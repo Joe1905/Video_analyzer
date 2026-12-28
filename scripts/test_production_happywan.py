@@ -157,7 +157,8 @@ def serve(store):
             parsed = urlsplit(self.path)
             handled = handle(self, parsed, store, lambda _, *args, **kwargs: self.serve_media(*args, **kwargs),
                              lambda: (STATIC / "video_production.html").read_text(encoding="utf-8"),
-                             lambda **kw: [{"id": "alice", "subject": "alice", "name": "测试工作区", "avatarUrl": ""}])
+                             lambda **kw: [{"id":"alice", "subject":"alice", "name":"测试工作区", "avatarUrl":""},
+                                           {"id":"bob", "subject":"bob", "name":"另一测试工作区", "avatarUrl":""}])
             if handled:
                 return
             if parsed.path in {"/assets/video-production.css", "/assets/video-production.js"}:
@@ -677,6 +678,7 @@ def accept_manual_and_results(origin, store, alice, bob, evidence, calls):
             expect(textarea).to_have_value("破坏标题的测试正文")
             textarea.fill(updated)
             if evidence:
+                textarea.evaluate("(input) => { input.scrollTop = 0; }")
                 editor.screenshot(path=evidence / f"{device}-manual-editor.png")
             press(editor.get_by_role("button", name="保存新版本"))
             expect(editor).to_be_hidden()
@@ -729,6 +731,8 @@ def accept_manual_and_results(origin, store, alice, bob, evidence, calls):
             press(page.get_by_role("button", name="预览成片", exact=True).nth(1))
             page.wait_for_function("document.getElementById('player').videoWidth > 0")
             assert player.evaluate("(video) => video.videoWidth > video.videoHeight")
+            if evidence:
+                modal.screenshot(path=evidence / f"{device}-result-landscape.png")
             press(modal.get_by_role("button", name="关闭"))
             press(page.locator("#tab-story"))
             press(page.locator("#history-button"))
@@ -736,6 +740,18 @@ def accept_manual_and_results(origin, store, alice, bob, evidence, calls):
             press(page.locator("#restore"))
             expect(cards.first.locator("pre")).to_contain_text("「A」")
             assert call(path).json()["source"] == "隔离原稿保持"
+            if not mobile:
+                peer = context.new_page()
+                peer.goto(origin + auth.PAGE)
+                press(page.locator("#tab-render"))
+                press(covers.first)
+                expect(modal).to_be_visible()
+                press(peer.locator("#switch-person"))
+                press(peer.get_by_role("button", name="另一测试工作区"))
+                expect(page.locator("#identity")).to_have_text("另一测试工作区")
+                expect(modal).to_be_hidden()
+                assert player.evaluate("(video) => video.paused && !video.hasAttribute('src')")
+                expect(page.locator("#jobs .result-cover")).to_have_count(0)
             context.close()
         browser.close()
     assert calls == before, calls[len(before):]

@@ -243,6 +243,7 @@ dialog .notice { margin: 7px 0; }
 #upload-selection { overflow-wrap: anywhere; }
 #media-dialog { width: min(960px, calc(100% - 20px)); }
 #media-dialog .section-heading { flex-wrap: nowrap; align-items: start; margin-bottom: 10px; }
+#media-dialog [data-close] { flex: none; white-space: nowrap; }
 #media-title, #asset-actions-name { min-width: 0; overflow-wrap: anywhere; }
 #media-dialog video, #media-dialog img { display: block; width: 100%; max-height: 69dvh; object-fit: contain; background: var(--stage); border-radius: 8px; }
 #media-dialog .actions { margin-top: 9px; }
@@ -250,7 +251,7 @@ dialog .notice { margin: 7px 0; }
 #media-dialog[data-result] video { min-height: 120px; max-height: min(70dvh, calc(100dvh - 156px)); }
 #media-dialog [data-close], #happywan-edit-dialog button, .happywan-part .icon-button { min-height: 44px; }
 #happywan-edit-dialog { width: min(820px, calc(100% - 20px)); }
-#happywan-edit-text { max-height: 54dvh; line-height: 1.6; }
+#happywan-edit-text { max-height: 54dvh; font-size: 16px; line-height: 1.6; }
 .happywan-part .icon-button { min-width: 44px; }
 .dialog-actions { justify-content: flex-end; }
 #asset-actions-content { display: grid; gap: 8px; margin-top: 8px; }
