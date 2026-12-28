@@ -643,7 +643,8 @@ def accept_manual_and_results(origin, store, alice, bob, evidence, calls):
             context = browser.new_context(viewport={"width":390 if mobile else 1440, "height":900},
                                           is_mobile=mobile, has_touch=mobile,
                                           permissions=["clipboard-read", "clipboard-write"])
-            context.add_cookies([{"name":auth.LAN_SESSION, "value":alice, "domain":urlsplit(origin).hostname,
+            token = auth.issue_session(store.db, "feishu-lan", "alice", "测试操作员", verified=False)
+            context.add_cookies([{"name":auth.LAN_SESSION, "value":token, "domain":urlsplit(origin).hostname,
                                   "path":auth.API, "httpOnly":True, "sameSite":"Strict"}])
             context.route("**/*", lambda route: route.continue_() if route.request.url.startswith(origin + "/") else route.abort())
             page = context.new_page()
