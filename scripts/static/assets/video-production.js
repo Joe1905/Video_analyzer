@@ -331,6 +331,8 @@
       jobs = list;
       showProject(detail);
       drawJobs();
+    } catch (error) {
+      if (operation === selection) throw error;
     } finally { if (operation === selection) loading = false; }
   }
   async function refreshProjects(workspace) {
@@ -910,7 +912,12 @@
   $("happywan-failed-list").onclick = () => run(async () => {
     if (!project || dirty) throw new Error("请先保存正在编辑的脚本");
     const key = project.id, workspace = app;
-    const saved = await api("/projects/" + key + "/happywan-failures");
+    let saved;
+    try { saved = await api("/projects/" + key + "/happywan-failures"); }
+    catch (error) {
+      if (project?.id !== key || app !== workspace) return;
+      throw error;
+    }
     if (project?.id !== key || app !== workspace) return;
     $("happywan-saved-drafts").replaceChildren(...saved.map(item => {
       const entry = node("div");
@@ -1366,31 +1373,42 @@
     clearTimeout(generationPreviewTimer);
     const sequence = ++generationPreviewSequence;
     const mode = $("generation-input").value;
+    const status = $("generation-duration-status");
+    status.hidden = true;
     drawSubmissionPreview();
     const entries = mode === "batch" ? generationDraft().entries.map(entry => entry.text) : [project.source];
-    if (mode === "prompt" || !entries.length) return;
-    if (entries.some(text => Array.from(text).length > 16000)) {
-      drawSubmissionPreview(entries.map(text => Array.from(text).length > 16000 ? {error:"原稿超出 16000 字符，请调整这条文案"} : {}));
-      return;
-    }
+    const pending = entries.map((text, index) => ({text, index})).filter(entry => entry.text.trim());
+    $("generation-quote").disabled = mode === "batch" ? !entries.length || pending.length !== entries.length
+      : mode === "source" ? !pending.length : !selected("scope").length;
+    if (mode === "prompt" || !pending.length) return;
+    const results = entries.map(text => text.trim() ? {} : {error:"请填写这条文案，或移除该空条目"});
+    const valid = pending.filter(({text, index}) => {
+      if (Array.from(text).length <= 16000) return true;
+      results[index] = {error:"原稿超出 16000 字符，请调整这条文案"};
+      return false;
+    });
+    drawSubmissionPreview(results);
     const params = {...generationParameters(), input_mode:mode, duration_mode:$("duration-mode").value};
-    if (mode === "batch") params.entries = entries;
     generationPreviewTimer = setTimeout(async () => {
       try {
-        const results = await api("/duration-preview", params);
-        if (sequence === generationPreviewSequence) drawSubmissionPreview(results);
+        for (let offset = 0; offset < valid.length && sequence === generationPreviewSequence; offset += 20) {
+          const slice = valid.slice(offset, offset + 20);
+          const found = await api("/duration-preview", mode === "batch" ? {...params, entries:slice.map(item => item.text)} : params);
+          found.forEach((result, index) => { results[slice[index].index] = result; });
+          if (sequence === generationPreviewSequence) drawSubmissionPreview(results);
+        }
       } catch (error) {
-        if (sequence === generationPreviewSequence && error.name !== "AbortError") message(error.message, true);
+        if (sequence !== generationPreviewSequence || error.name === "AbortError") return;
+        status.textContent = "暂无法预估时长。打开确认单时会重新校验。";
+        status.hidden = false;
       }
     }, 170);
   }
   function drawBatchDraft() {
     const {entries, importing, errors = [], status = ""} = generationDraft();
-    const limit = app.generation_limit;
-    $("generation-batch-summary").textContent = entries.length + " 条 · 共 " + (entries.length * Number($("count").value))
-      + " 份 · 每批最多 " + limit + " 份";
-    $("generation-batch-import").disabled = Boolean(importing) || entries.length >= limit;
-    $("generation-batch-add").disabled = entries.length >= limit;
+    $("generation-batch-summary").textContent = entries.length ? entries.length + " 条 · 共 " + (entries.length * Number($("count").value))
+      + " 份 · 确认后逐份排队" : "还没有文案。可导入文件、粘贴多条或添加一条。";
+    $("generation-batch-import").disabled = Boolean(importing);
     $("generation-batch-import-status").textContent = status;
     $("generation-batch-import-errors").hidden = !errors.length;
     $("generation-batch-import-errors").replaceChildren(...errors.map(error => node("li", error)));
@@ -1422,9 +1440,6 @@
   }
   function appendBatchDraft(entries) {
     const draft = generationDraft();
-    if (draft.entries.length + entries.length > app.generation_limit) {
-      throw new Error("文案数量超出上限，请先移除部分文案。未加入本次输入");
-    }
     draft.entries.push(...entries);
     drawBatchDraft();
   }
@@ -1457,10 +1472,8 @@
     for (const file of files) {
       if (app !== workspace) return;
       try {
-        if (draft.entries.length >= workspace.generation_limit) throw new Error("本批次已达上限");
         const entry = await api("/source-file?name=" + encodeURIComponent(file.name), file, true);
         if (app !== workspace) return;
-        if (draft.entries.length >= workspace.generation_limit) throw new Error("本批次已达上限");
         draft.entries.push({text:entry.source, name:entry.name, warning:entry.warning});
         ++accepted;
       } catch (error) {
@@ -1624,7 +1637,13 @@
   }
   async function advance(id) {
     const current = project?.id;
-    const value = await api("/jobs/" + id + "/advance", {});
+    const workspace = app;
+    let value;
+    try { value = await api("/jobs/" + id + "/advance", {}); }
+    catch (error) {
+      if (workspace !== app || current !== project?.id) return;
+      throw error;
+    }
     if (current !== project?.id) return;
     jobs = jobs.map(job => job.id === id ? value : job);
     drawJobs();
@@ -2065,7 +2084,12 @@
     const workspace = app;
     const current = project;
     const payload = generationRequest();
-    const value = await api("/plans", payload);
+    let value;
+    try { value = await api("/plans", payload); }
+    catch (error) {
+      if (workspace !== app || current !== project) return;
+      throw error;
+    }
     if (workspace === app && current === project) {
       if (JSON.stringify(payload) !== JSON.stringify(generationRequest())) throw new Error("文案或参数已更改，请重新核价");
       showPlan(value);
@@ -2135,7 +2159,7 @@
     if (!pending.length) return;
     polling = true;
     try { for (const job of pending) await advance(job.id); }
-    catch (error) { if (!switching && error.name !== "AbortError") message(error.message, true); }
+    catch (error) { if (!switching && error.name !== "AbortError") console.warn("生成任务自动回查暂不可用"); }
     finally { polling = false; }
   }, 3600);
   run(start);

@@ -169,9 +169,10 @@
           <fieldset id="generation-scope"><legend>镜头范围</legend><div id="scope" class="choices"></div></fieldset>
           <fieldset><legend>参考素材</legend><p class="muted" id="generation-reference-note"></p><div id="reference-list" class="generation-refs"></div></fieldset>
           <section id="generation-preview" aria-label="实际提交文案"></section>
+          <p id="generation-duration-status" class="muted" role="status" hidden></p>
           <label id="transient-label" class="check"><input type="checkbox" id="transient"> 模拟一次状态回查超时</label>
           <label id="batch-failure-label" class="check" hidden><input type="checkbox" id="batch-failure"> 模拟首份未提交失败</label>
-          <div class="actions"><button type="submit" class="primary">查看报价与确认单</button></div>
+          <div class="actions"><button id="generation-quote" type="submit" class="primary">查看报价与确认单</button></div>
         </form>
       </details>
       <section id="job-panel" class="jobs-panel">

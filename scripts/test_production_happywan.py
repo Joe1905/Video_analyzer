@@ -1366,7 +1366,12 @@ def accept_generation_batches(origin, store, alice, bob, evidence, calls):
     assert "矛盾" in api("/plans", request | {"entries":["总时长：9 秒\n0–10秒，动作"]}, status=422)["error"]
     api("/plans", request | {"entries":[first,first]}, status=422)
     api("/plans", request, token=bob, status=404)
-    api("/plans", request | {"count":3, "entries":[first,second,third]}, status=422)
+    for length, copies in ((7,1), (10,1), (7,3)):
+        longer = [f"总时长：{8 + index / 10:g} 秒\n隔离样本 {length}-{copies}-{index}" for index in range(length)]
+        expanded = api("/plans", request | {"entries":longer, "count":copies})
+        assert expanded["quantity"] == length * copies and len(expanded["spec"]["shots"]) == length
+        committed = api("/jobs", {"plan":expanded["id"], "budget":0, "confirm":True})
+        assert len(committed["items"]) == length * copies
     consent = {"plan":quote["id"], "budget":0, "confirm":True}
     job = api("/jobs", consent)
     assert api("/jobs", consent)["id"] == job["id"]
@@ -1392,15 +1397,19 @@ def accept_generation_batches(origin, store, alice, bob, evidence, calls):
     captions = api(resource + "/subtitles/" + other_id)
     assert "确认时的原稿" in captions["source"]["reason"]
 
-    # Exercise per-entry live quotes and prices without using network or starting a live worker.
+    # Exercise production scheduling and provider inputs using an entirely in-process adapter.
     fake_account = {"id":"fake", "mode":"live", "binding":"isolated-ref", "label":"隔离账号", "platform":"vidu"}
     config = {**store.config(), "live":True}
     observed = []
+    submissions = []
 
     def provider(account, action, spec=None, refs=(), **kwargs):
         if action == "quote":
             observed.append(spec["duration"])
             return {"credits":spec["duration"] * 2}
+        if action == "submit":
+            submissions.append((spec["prompt"], spec["duration"], spec["unit_price"], kwargs["job"]))
+            return {"remote":["isolated-" + kwargs["job"]]}
         assert action == "status"
         return {"state":"connected", "balance":100}
 
@@ -1412,22 +1421,52 @@ def accept_generation_batches(origin, store, alice, bob, evidence, calls):
         with patch.object(store, "provider", side_effect=[{"credits":18}, {"credits":None}, {"state":"connected"}]):
             unpriced = store.plan(user, request)
         assert unpriced["price"] is None and not unpriced["can_submit"] and not unpriced["unknown_charge"]
+        store.worker_slots.acquire()
+        store.worker_slots.acquire()
+        try:
+            live = store.confirm(user, {"plan":quoted["id"], "budget":48, "confirm":True})
+            aged = [{**item, "remote":[], "started":0} for item in live["items"]]
+            with store.db() as conn:
+                conn.execute("UPDATE jobs SET items=? WHERE id=?", (json.dumps(aged), live["id"]))
+            waiting = store.advance(user, live["id"])
+            assert [item["state"] for item in waiting["items"]] == ["confirmed", "confirmed"]
+        finally:
+            store.worker_slots.release()
+            store.worker_slots.release()
+        store.batch_queue.join()
+        assert submissions == [(first,9,18,live["items"][0]["id"]), (second,15,30,live["items"][1]["id"])]
 
     with sync_playwright() as playwright:
         browser = playwright.chromium.launch(headless=True, args=["--no-sandbox"])
         for mobile in (False, True):
             device = "mobile" if mobile else "desktop"
             current = store.create(user, {"title":"批量浏览器验收 " + device, "source":first})
+            empty = store.create(user, {"title":"空项目浏览器验收 " + device})
             context = browser.new_context(viewport={"width":390 if mobile else 1440, "height":940},
                                           is_mobile=mobile, has_touch=mobile)
             context.add_cookies([{"name":auth.LAN_SESSION, "value":alice, "domain":urlsplit(origin).hostname,
                                   "path":auth.API, "httpOnly":True, "sameSite":"Strict"}])
             context.route("**/*", lambda route: route.continue_() if route.request.url.startswith(origin + "/") else route.abort())
             page = context.new_page()
+            duration_requests = []
+            page.on("request", lambda request: duration_requests.append(request.url) if request.url.endswith("/duration-preview") else None)
             press = lambda locator: locator.tap() if mobile else locator.click()
             page.goto(origin + auth.PAGE)
             if mobile:
                 press(page.locator("#project-toggle"))
+            press(page.get_by_role("button", name=empty["title"], exact=True))
+            expect(page.locator("#project-title")).to_have_text(empty["title"])
+            press(page.get_by_role("button", name="已有失败草稿"))
+            expect(page.locator("#happywan-saved-drafts")).to_contain_text("当前脚本版本没有失败草稿")
+            page.locator("#happywan-failed-list-dialog .dialog-close").click()
+            press(page.locator("#tab-render"))
+            expect(page.locator("#jobs")).to_contain_text("当前项目暂无生成任务")
+            expect(page.locator("#generation-batch-summary")).to_contain_text("还没有文案")
+            expect(page.locator("#generation-quote")).to_be_disabled()
+            expect(page.locator("#notice")).to_be_hidden()
+            assert not duration_requests
+            if evidence:
+                page.locator("#render-layout").screenshot(path=evidence / f"{device}-batch-empty.png")
             press(page.get_by_role("button", name=current["title"], exact=True))
             press(page.get_by_role("button", name="用原稿生成"))
             page.locator("#platform").select_option("vidu")
@@ -1467,10 +1506,16 @@ def accept_generation_batches(origin, store, alice, bob, evidence, calls):
             page.locator("#duration-mode").select_option("auto")
             if evidence:
                 page.locator("#generation").screenshot(path=evidence / f"{device}-batch-editor.png")
+            length = 10 if mobile else 7
+            additions = [f"总时长：{index + 8} 秒\n浏览器隔离文案 {index}" for index in range(2, length)]
+            page.locator("#generation-batch-paste").fill("\n===下一条===\n".join(additions))
+            press(page.get_by_role("button", name="加入本批次"))
+            page.locator("#count").select_option("2")
+            expect(page.locator("#generation-batch-summary")).to_contain_text(f"共 {length * 2} 份")
             page.locator("#batch-failure").check()
             press(page.get_by_role("button", name="查看报价与确认单"))
             confirm = page.locator("#confirm-dialog")
-            expect(confirm).to_contain_text("2 条文案")
+            expect(confirm).to_contain_text(f"{length} 条文案")
             expect(confirm).to_contain_text("9 秒")
             expect(confirm).to_contain_text("15 秒")
             expect(confirm).to_contain_text("第一条.txt")

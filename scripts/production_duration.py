@@ -7,7 +7,6 @@ import production_happywan as dialogue
 from production_auth import WorkbenchError
 
 
-MAX_ITEMS = 6
 CLOCK = r"(?:\d{1,3}:){0,2}\d{1,4}(?:[.,]\d{1,3})?"
 TOTAL = re.compile(rf"(?:总\s*时长|全片时长|成片时长|视频时长|overall\s+duration|total\s+(?:duration|runtime)|duraci[oó]n\s+total"
                    r"|^\s*(?:时长|duration|duraci[oó]n)\s*(?=[:：=]))"

@@ -12,6 +12,7 @@ import time
 import uuid
 from contextlib import closing, contextmanager
 from pathlib import Path
+from queue import Queue
 from urllib.parse import parse_qs
 
 from production_auth import API, PAGE, SESSION, STATE, WorkbenchError
@@ -201,6 +202,10 @@ class Workbench:
         self.subtitle_align_lock = threading.Lock()
         self.source_import_slots = threading.BoundedSemaphore(2)
         self.worker_slots = threading.BoundedSemaphore(2)
+        self.batch_queue = Queue()
+        self.batch_queue_lock = threading.Lock()
+        self.batch_pending = set()
+        self.batch_dispatcher = None
         self.libtv_browser = libtv_browser.LoginBrowser()
         self.script_slots = threading.BoundedSemaphore(2)
         self.script_lock = threading.Lock()
@@ -1251,7 +1256,6 @@ class Workbench:
                 "ratios": platforms.RATIOS, "visibility": VISIBILITY, "manage": self.can_manage(user, config),
                 "asset_products": ASSET_PRODUCTS, "default_asset_product": N1_PRODUCT,
                 "default_generation_asset":default_ref, "default_generation_configured":platforms.valid_id(reference),
-                "generation_limit":durations.MAX_ITEMS,
                 "product_name": PRODUCT_NAME, "default_project_title": DEFAULT_PROJECT_TITLE,
                 "live": config.get("live") is True and any(item["mode"] == "live" for item in accounts.values()),
                 "text_live": self.text_allowed(user, config),
@@ -1379,8 +1383,8 @@ class Workbench:
                         raise WorkbenchError("所选时长短于原始提示词时间轴，请提高时长或选择其他模型", 409)
                 shots = [{"id": part["id"], "timing": f"第 {part['number']} 段 · {part['seconds']:g} 秒",
                           "raw": True, "prompt": part["text"], "visual": "", "dialogue": ""} for part in shots]
-        if len(shots) * spec["count"] > durations.MAX_ITEMS:
-            raise WorkbenchError(f"每次最多提交 {durations.MAX_ITEMS} 份成片，请调整文案条数或每条份数", 422 if batch else 400)
+        if not batch and len(shots) * spec["count"] > 6:
+            raise WorkbenchError("单次镜头生成最多提交 6 份，请减少镜头数或份数")
         if any(len(self.prompt(shot)) > 10000 for shot in shots):
             raise WorkbenchError("单镜头生成提示超长")
         mode = account["mode"]
@@ -1397,10 +1401,10 @@ class Workbench:
                 quote_reason = value.get("detail") or "平台未返回可核对的免费报价"
                 if personal and value.get("state") != "personal_connected":
                     raise WorkbenchError("本人 LibTV 登录暂不可用，请刷新授权状态", 409)
+                if spec["schedule_mode"] == "nopeak" and quote is not None and quote != 0:
+                    quote, quote_reason = None, "普通闲时未返回零积分报价，请在官方页面核对额度档"
                 if shot:
                     shot.update(unit_price=quote, quote_note=quote_reason if quote is None else "")
-            if spec["schedule_mode"] == "nopeak" and quote is not None and quote != 0:
-                quote, quote_reason = None, "普通闲时未返回零积分报价，请在官方页面核对额度档"
             if platform != "libtv":
                 state = self.provider(account, "status")
                 balance = platforms.quote_value(state.get("balance"))
@@ -1439,8 +1443,8 @@ class Workbench:
     @staticmethod
     def duration_rows(body, platform, spec):
         entries = body.get("entries")
-        if not isinstance(entries, list) or not 1 <= len(entries) <= durations.MAX_ITEMS:
-            raise WorkbenchError(f"请填写 1 至 {durations.MAX_ITEMS} 条文案", 422)
+        if not isinstance(entries, list) or not entries:
+            raise WorkbenchError("请填写至少一条文案", 422)
         contract = platforms.CONTRACTS[platform]
         supported = contract.get("model_durations", {}).get(spec["model"], contract["durations"])
         limit = vidu_studio.PROMPT_LIMIT if platform == "vidu" and spec["model"] == vidu_studio.MODEL else 10000
@@ -1466,7 +1470,11 @@ class Workbench:
         with self.db() as conn:
             project = self.project(conn, user, body.get("project"))
         if body.get("input_mode") == "source":
+            if not project["source"].strip():
+                return []
             body = {**body, "entries":[project["source"]]}
+        elif body.get("input_mode") == "batch" and body.get("entries") == []:
+            return []
         platform = body.get("platform")
         if not isinstance(platform, str):
             raise WorkbenchError("请选择平台", 422)
@@ -1572,18 +1580,21 @@ class Workbench:
             state = "confirmed" if real else "queued"
             items = [{"id": uid(), "shot": shot["id"], "sample": index + 1, "state": state, "message": "",
                       "remote": [], "started": now} for shot in spec["shots"] for index in range(spec["count"])]
-            if real and not self.worker_slots.acquire(blocking=False):
+            reserved = real and not batch
+            if reserved and not self.worker_slots.acquire(blocking=False):
                 raise WorkbenchError("制作通道正忙，请在本次报价有效期内重新确认", 429)
             try:
                 conn.execute("INSERT INTO jobs VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
                              (key, *self.principal(user), spec["project"], pack(spec), fingerprint, pack(items), now))
                 row = conn.execute("SELECT * FROM jobs WHERE id=?", (key,)).fetchone()
                 conn.commit()
-                if real:
+                if real and batch:
+                    self.enqueue_batch(user, key, spec, account, items)
+                elif reserved:
                     threading.Thread(target=self.run_confirmed, args=(user, key, spec, account, items),
                                      daemon=True, name="production-submit").start()
             except Exception:
-                if real:
+                if reserved:
                     self.worker_slots.release()
                 raise
         return self.job_view(row)
@@ -1594,6 +1605,32 @@ class Workbench:
         shared["refs"] = [[ref["id"], ref["blob"], ref["kind"]] for ref in spec["refs"]]
         return {auth.digest(pack({**shared, "duration":shot.get("duration", spec["duration"]), "prompt":shot["prompt"]}))
                 for shot in spec["shots"]}
+
+    def enqueue_batch(self, user, key, spec, account, items):
+        with self.batch_queue_lock:
+            if self.batch_dispatcher is None:
+                self.batch_dispatcher = threading.Thread(target=self.dispatch_batches, daemon=True,
+                                                          name="production-batch")
+                self.batch_dispatcher.start()
+            self.batch_pending.update(item["id"] for item in items)
+            self.batch_queue.put((user, key, spec, account, items))
+
+    def dispatch_batches(self):
+        while True:
+            user, key, spec, account, items = self.batch_queue.get()
+            try:
+                for item in items:
+                    self.worker_slots.acquire()
+                    try:
+                        self.run_confirmed(user, key, spec, account, [item])
+                    except (WorkbenchError, sqlite3.Error):
+                        # A durable, unclaimed item can be retried after interruption.
+                        pass
+                    finally:
+                        with self.batch_queue_lock:
+                            self.batch_pending.discard(item["id"])
+            finally:
+                self.batch_queue.task_done()
 
     def run_confirmed(self, user, key, spec, account, confirmed):
         try:
@@ -1646,22 +1683,14 @@ class Workbench:
             if real and (config.get("live") is not True or spec["refs"] != self.refs(
                     conn, user, [ref["id"] for ref in spec["refs"]], spec["platform"], config, spec["model"])):
                 raise WorkbenchError("素材或真实生成权限已变更", 409)
-            if real and not self.worker_slots.acquire(blocking=False):
-                raise WorkbenchError("制作通道繁忙，未发起重试", 429)
-            try:
-                item.update(state="confirmed" if real else "queued", retry_safe=False, attempt=current + 1,
-                            message="已确认仅重试本项", started=time.time())
-                conn.execute("UPDATE jobs SET items=? WHERE id=?", (pack(items), key))
-                updated = self.job_view(self.job(conn, user, key))
-                conn.commit()
-                if real:
-                    threading.Thread(target=self.run_confirmed, args=(user, key, spec, account, [item]),
-                                     daemon=True, name="production-retry").start()
-                return updated
-            except Exception:
-                if real:
-                    self.worker_slots.release()
-                raise
+            item.update(state="confirmed" if real else "queued", retry_safe=False, attempt=current + 1,
+                        message="已确认仅重试本项", started=time.time())
+            conn.execute("UPDATE jobs SET items=? WHERE id=?", (pack(items), key))
+            updated = self.job_view(self.job(conn, user, key))
+            conn.commit()
+            if real:
+                self.enqueue_batch(user, key, spec, account, [item])
+            return updated
 
     def jobs(self, user, project):
         with self.db() as conn:
@@ -1694,8 +1723,11 @@ class Workbench:
             else:
                 account = self.account(user, spec["account"], config, spec["binding"])
                 now = time.time()
+                with self.batch_queue_lock:
+                    waiting = self.batch_pending.intersection(item["id"] for item in items)
                 for item in items:
-                    if item["state"] == "queued" or (item["state"] == "confirmed" and now - item["started"] > 480):
+                    if item["state"] == "queued" or (item["state"] == "confirmed" and item["id"] not in waiting
+                                                     and now - item["started"] > 480):
                         item.update(state="failed", retry_safe=spec.get("input_mode") == "batch",
                                     message="提交未开始，请核对原任务记录后决定后续操作")
                     if item["state"] in {"submitting", "checking"} and now - item.get("started", now) > 100:
@@ -1707,7 +1739,7 @@ class Workbench:
                     item for item in items if item["state"] in {"running", "query_error", "unknown"}
                     and (item["remote"] or item["state"] == "unknown")]
                 if candidates and not busy and self.worker_slots.acquire(blocking=False):
-                    item = candidates[0]
+                    item = min(candidates, key=lambda candidate: candidate["started"])
                     claim = uid()
                     item.update(state="checking", started=now, claim=claim)
                     conn.execute("UPDATE jobs SET items=? WHERE id=?", (pack(items), key))
@@ -1942,9 +1974,11 @@ def request_length(handler):
         raise WorkbenchError("请求长度无效") from exc
 
 
-def request_json(handler, length):
-    if not 1 <= length <= 384 * 1024 or handler.headers.get_content_type() != "application/json":
-        raise WorkbenchError("请求内容过大或格式无效", 415)
+def request_json(handler, length, limit=384 * 1024):
+    if length > limit:
+        raise WorkbenchError(f"本次请求超过 {limit // 1024} KB，请缩减总文本体积后再试，未截断文案", 413)
+    if length < 1 or handler.headers.get_content_type() != "application/json":
+        raise WorkbenchError("请求格式无效", 415)
     value = json.loads(handler.rfile.read(length))
     if not isinstance(value, dict):
         raise WorkbenchError("请求必须是 JSON 对象")
@@ -2096,7 +2130,8 @@ def handle(handler, parsed, workbench, serve_file, render, directory):
                     raise WorkbenchError("上传类型无效", 415)
                 result = workbench.upload(user, handler, params, length, asset[1] if asset else None)
             else:
-                body = request_json(handler, length)
+                limit = 8 * 1024 * 1024 if path in {"/plans", "/duration-preview"} else 384 * 1024
+                body = request_json(handler, length, limit)
                 if path == "/logout":
                     auth.clear_session(workbench.db, handler)
                     respond(handler, 200, {"ok": True}, cookies=(auth.cookie(SESSION, "", 0), auth.lan_cookie("", 0)))
