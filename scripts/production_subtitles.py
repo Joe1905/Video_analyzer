@@ -22,6 +22,22 @@ LOCAL_MODEL = Path("/workspace/data/model_cache/huggingface/hub/models--Systran-
 LANGUAGES = {"英语":"en", "西语":"es", "中文":"zh", "普通话":"zh", "法语":"fr"}
 
 
+def from_manuscript(text):
+    # Only use explicitly timed speech. Prose and scene directions are not subtitles.
+    lines = re.finditer(r"(?m)^[ \t]*(\d{1,3}(?:\.\d{1,3})?)[ \t]*[–—-][ \t]*(\d{1,3}(?:\.\d{1,3})?)"
+                        r"[ \t]*秒[ \t]+([^\n（）「」]{1,60})（(英语|西语|中文|普通话|法语)(?:原声|画外音|译音|播报)?）"
+                        r"[ \t]*[：:]?[ \t]*「([^「」\n]+)」[ \t]*$", text)
+    cues = []
+    for line in lines:
+        start, end = (int(Decimal(value) * 1000) for value in line.group(1, 2))
+        if not start < end or (cues and start < cues[-1]["end"]) or len(cues) >= MAX_CUES:
+            return []
+        cues.append({"start":start, "end":end, "language":line[4], "text":line[5],
+                     "speaker":"machine" if line[3].strip() == "米黄色机器" else "person",
+                     "speaker_checked":False, "timing":"script"})
+    return cues
+
+
 def style(value):
     if value is None:
         return LEGACY_STYLE.copy()

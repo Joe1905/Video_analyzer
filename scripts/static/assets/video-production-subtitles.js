@@ -399,7 +399,8 @@
         session.saved = snapshot();
         writeStyle();
         $("source").textContent = result.source?.cues.length
-          ? "提交来源：脚本版本 " + result.source.revision + " · 第 " + result.source.segment + " 段"
+          ? result.source.source_version ? "提交来源：原稿版本 " + result.source.source_version
+            : "提交来源：脚本版本 " + result.source.revision + " · 第 " + result.source.segment + " 段"
           : result.source?.reason || "";
         $("visible").checked = true;
         draw();

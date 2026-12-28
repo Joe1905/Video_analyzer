@@ -69,7 +69,7 @@
         <div id="editor" hidden>
           <div class="section-heading view-heading">
             <div><p id="revision-label" class="breadcrumb"></p><h2 id="project-title"></h2></div>
-            <div class="actions"><button id="edit-source" type="button">查看或编辑原稿</button><button id="history-button"><span data-icon="history"></span>版本记录</button></div>
+            <div class="actions"><button id="edit-source" type="button">查看或编辑原稿</button><button id="generate-source" type="button" hidden>用原稿生成</button><button id="history-button"><span data-icon="history"></span>版本记录</button></div>
           </div>
           <section id="happywan-results" aria-label="HappyWan 分段提示词" hidden></section>
           <section class="inspector happywan-editor" aria-labelledby="happywan-heading">
@@ -136,8 +136,9 @@
       <details id="generation" class="generation-panel" open>
         <summary>生成片段</summary>
         <div class="section-heading"><p class="muted">选择已保存的镜头后核对账号、数量与预算。</p><span id="live-state" class="status-pill"></span></div>
-        <p id="generation-source-note" class="muted" hidden></p>
+        <p id="generation-source-note" class="muted"></p>
         <form id="generation-form">
+          <label>生成内容<select id="generation-input"><option value="prompt">分段提示词／分镜</option><option value="source">原稿全文</option></select></label>
           <div class="field-grid">
             <label>平台<select id="platform"></select></label><label>账号<select id="account"></select></label>
             <label>模型<select id="model"></select></label><label>比例<select id="ratio"></select></label>
@@ -147,7 +148,7 @@
           <div class="generation-account"><p id="generation-account-summary"></p><button id="view-platform-status" type="button" class="compact-button">查看接入状态</button></div>
           <p class="muted" id="platform-note"></p>
           <div class="actions"><button type="button" id="account-status">检查账号授权</button><span id="account-note" role="status"></span></div>
-          <fieldset><legend>镜头范围</legend><div id="scope" class="choices"></div></fieldset>
+          <fieldset id="generation-scope"><legend>镜头范围</legend><div id="scope" class="choices"></div></fieldset>
           <fieldset><legend>参考素材</legend><div id="reference-list" class="choices"></div></fieldset>
           <label id="transient-label" class="check"><input type="checkbox" id="transient"> 模拟一次状态回查超时</label>
           <div class="actions"><button type="submit" class="primary">查看报价与确认单</button></div>
@@ -217,7 +218,12 @@
     <div class="section-heading"><h2>新建脚本项目</h2><button type="button" class="dialog-close" data-close aria-label="关闭" title="关闭"><span data-icon="close"></span></button></div>
     <label>项目名称<input id="title" required maxlength="100"></label>
     <label>项目简述<textarea id="new-brief" maxlength="2000"></textarea></label>
-    <label>原稿（可选）<textarea id="new-source" maxlength="16000"></textarea></label>
+    <div class="actions">
+      <input type="file" id="new-source-file" accept=".txt,.md,.docx,.pdf" hidden>
+      <button type="button" id="new-source-import"><span data-icon="upload"></span>选择原稿文件</button>
+      <span id="new-source-status" class="muted" role="status">TXT、MD、DOCX、文字版 PDF</span>
+    </div>
+    <label>原稿（可粘贴或编辑导入正文）<textarea id="new-source"></textarea></label>
     <button type="submit" class="primary">建立草稿</button>
   </form>
 </dialog>
@@ -248,8 +254,12 @@
 <dialog id="source-dialog">
   <form id="source-form">
     <div class="section-heading"><h2>项目原稿</h2><button type="button" class="dialog-close" data-close aria-label="关闭" title="关闭"><span data-icon="close"></span></button></div>
-    <p class="muted">保存后可以在脚本区复用原稿。</p>
-    <label>原稿正文<textarea id="source-text" rows="12" maxlength="16000"></textarea></label>
+    <div class="actions">
+      <input type="file" id="source-text-file" accept=".txt,.md,.docx,.pdf" hidden>
+      <button type="button" id="source-text-import"><span data-icon="upload"></span>选择原稿文件</button>
+      <span id="source-text-status" class="muted" role="status">TXT、MD、DOCX、文字版 PDF</span>
+    </div>
+    <label>原稿正文<textarea id="source-text" rows="12"></textarea></label>
     <button class="primary" type="submit">保存原稿</button>
   </form>
 </dialog>
@@ -318,7 +328,7 @@
 <dialog id="confirm-dialog">
   <form id="confirm-form">
     <div class="section-heading"><h2>确认生成</h2><button type="button" class="dialog-close" data-close aria-label="关闭" title="关闭"><span data-icon="close"></span></button></div>
-    <div id="plan-summary"></div><details><summary>查看将使用的镜头提示词</summary><pre id="plan-prompts"></pre></details>
+    <div id="plan-summary"></div><details id="plan-content"><summary id="plan-content-title">查看将使用的镜头提示词</summary><pre id="plan-prompts"></pre></details>
     <button type="button" id="plan-copy-prompts" hidden>复制本次提示词</button>
     <a id="plan-official" class="button" target="_blank" rel="noopener noreferrer" hidden>在官方平台核价并确认</a>
     <label id="budget-field">本次积分预算<input type="number" id="budget" min="0" max="1000000" step="any" required></label>

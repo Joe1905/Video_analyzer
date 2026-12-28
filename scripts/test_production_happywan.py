@@ -1,11 +1,13 @@
 """Zero-spend checks for the actual production routes and workbench template."""
 
 import copy
+import io
 import json
 import mimetypes
 import os
 import subprocess
 import threading
+import zipfile
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from tempfile import TemporaryDirectory
@@ -1131,6 +1133,161 @@ def accept_manual_and_results(origin, store, alice, bob, evidence, calls):
     print("PASS desktop/mobile local edits, versioned script subtitles, sync, SRT/VTT round trips, privacy and inline playback")
 
 
+def accept_source_files_and_direct(origin, store, alice, bob, evidence, calls):
+    from playwright.sync_api import expect, sync_playwright
+
+    before = list(calls)
+    user = {"tenant":"feishu-lan", "subject":"alice"}
+    original = "  Escena inicial.\n0-1秒 Ana（西语原声）「¿Dónde está?»\n1-2秒 米黄色机器（英语播报）「Where is it?」\n原稿。  \n"
+    long_titles = ["Isolation project " + "ExtraordinarilyLongTitle" * 3, "很长很长的中文视频项目" * 5]
+    old = store.create(user, {"title":long_titles[0], "source":original})
+    store.create(user, {"title":long_titles[1]})
+
+    def request(path, body=None, token=alice, status=200, filename=None):
+        headers = {"Origin":origin, "X-Workbench-Context":auth.digest(token)}
+        args = {"json":body}
+        if filename:
+            headers["Content-Type"] = "application/octet-stream"
+            from urllib.parse import quote
+            path += "?name=" + quote(filename)
+            args = {"data":body}
+        response = requests.request("GET" if body is None else "POST", origin + auth.API + path,
+                                    cookies={auth.LAN_SESSION:token}, headers=headers, **args)
+        assert response.status_code == status, (path, response.status_code, response.text)
+        return response.json()
+
+    file_api = "/source-file"
+    assert request(file_api, original.encode(), filename="原稿.txt")["source"] == original
+    assert request(file_api, original.encode("utf-16"), filename="原稿.md")["source"] == original
+    request(file_api, b"opaque", filename="fake.docx", status=422)
+    request(file_api, b"a" * 16001, filename="long.txt", status=422)
+    request(file_api, b"hidden", filename="draft.txt", token="0" * 40, status=401)
+    buffer = io.BytesIO()
+    with zipfile.ZipFile(buffer, "w") as archive:
+        archive.writestr("word/document.xml", """<w:document xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main">
+            <w:body><w:p><w:r><w:t>中文</w:t><w:br/><w:t>English</w:t></w:r></w:p>
+            <w:p><w:r><w:t>¿Español?</w:t></w:r></w:p></w:body></w:document>""")
+    docx = buffer.getvalue()
+    assert request(file_api, docx, filename="隔离原稿.docx")["source"] == "中文\nEnglish\n¿Español?"
+
+    session = {"project":old["id"], "revision":old["head"], "source_hash":old["source_hash"], "input_mode":"source",
+               "ratio":"9:16", "duration":5, "size":"720p", "count":1, "refs":[]}
+    provider_plans = {}
+    for key in ("libtv", "jimeng", "vidu"):
+        model = platforms.CONTRACTS[key]["models"][0]
+        plan = request("/plans", session | {"account":"mock-" + key, "model":model})
+        assert plan["spec"]["shots"][0]["prompt"] == original and plan["quantity"] == 1
+        provider_plans[key] = plan
+        spec = plan["spec"] | {"prompt":store.prompt(plan["spec"]["shots"][0])}
+        if key == "libtv":
+            with patch.object(platforms, "query_host") as bridge:
+                account = {"platform":key, "profile":"1", "transport":"cli", "personal_owner":"isolated"}
+                platforms.call(store.root, None, account, "submit", spec=spec)
+                assert bridge.call_args.args[1]["spec"]["prompt"] == original
+        else:
+            assert "--prompt=" + original in platforms.cli_args(key, "submit", spec)
+    request("/plans", session | {"account":"mock-jimeng", "model":"Seedance_2.5"}, token=bob, status=404)
+    plan = provider_plans["jimeng"]
+    job = request("/jobs", {"plan":plan["id"], "budget":0, "confirm":True})
+    assert request("/jobs", {"plan":plan["id"], "budget":0, "confirm":True})["id"] == job["id"]
+    with store.db() as conn:
+        items = [{**item, "state":"succeeded"} for item in job["items"]]
+        conn.execute("UPDATE jobs SET items=? WHERE id=?", (pack(items), job["id"]))
+    detail = request("/projects/" + old["id"] + "/source", {"base":old["head"], "source_hash":old["source_hash"], "source":"Edited later"})
+    assert detail["source"] == "Edited later"
+    stale = provider_plans["vidu"]
+    request("/jobs", {"plan":stale["id"], "budget":0, "confirm":True}, status=409)
+    captions = request(f"/jobs/{job['id']}/subtitles/{items[0]['id']}")
+    assert [cue["speaker"] for cue in captions["source"]["cues"]] == ["person", "machine"]
+    assert captions["source"]["source_version"] == old["source_hash"][:10]
+    oversize = store.create(user, {"title":"Length limit isolated", "source":"x" * 10001})
+    error = request("/plans", session | {"account":"mock-jimeng", "model":"Seedance_2.5", "project":oversize["id"],
+                                         "source_hash":oversize["source_hash"]}, status=422)
+    assert "10000" in error["error"] and "10001" in error["error"]
+
+    with sync_playwright() as playwright:
+        browser = playwright.chromium.launch(headless=True, args=["--no-sandbox"])
+        document = browser.new_page()
+        document.set_content("<p>Extractable PDF manuscript</p><p>Spanish: Hola.</p>")
+        pdf = document.pdf()
+        document.close()
+        assert "Extractable PDF manuscript" in request(file_api, pdf, filename="原稿.pdf")["source"]
+        from PIL import Image
+        scanned = io.BytesIO()
+        Image.new("RGB", (40, 40), "#666").save(scanned, format="PDF")
+        empty = request(file_api, scanned.getvalue(), filename="扫描件.pdf", status=422)
+        assert "扫描件" in empty["error"]
+        for mobile in (False, True):
+            device = "mobile" if mobile else "desktop"
+            context = browser.new_context(viewport={"width":390 if mobile else 1280, "height":844},
+                                          is_mobile=mobile, has_touch=mobile)
+            context.route("**/*", lambda route: route.continue_() if route.request.url.startswith(origin + "/") else route.abort())
+            page = context.new_page()
+            press = lambda locator: locator.tap() if mobile else locator.click()
+            page.goto(origin + auth.PAGE)
+            press(page.get_by_role("button", name="测试工作区", exact=True))
+            if mobile:
+                press(page.locator("#project-toggle"))
+            geometry = """() => {
+                const pane = document.querySelector(".sidebar").getBoundingClientRect();
+                const main = document.querySelector(".studio-main").getBoundingClientRect();
+                const buttons = [...document.querySelectorAll(".project-button")].map(button => button.getBoundingClientRect());
+                if (buttons.some(rect => rect.right > pane.right || rect.left < pane.left)) throw new Error("Project overflow");
+                return [main.x, main.width, ...buttons.map(rect => rect.width)];
+            }"""
+            first = page.get_by_role("button", name=long_titles[0], exact=True)
+            expect(first).to_be_visible()
+            dimensions = page.evaluate(geometry)
+            assert len(set(dimensions[2:])) == 1
+            press(first)
+            expect(first).to_have_attribute("aria-current", "true")
+            assert page.evaluate(geometry) == dimensions
+            expect(first).to_have_attribute("title", long_titles[0])
+            assert first.locator("span").evaluate("(label) => label.scrollWidth > label.clientWidth")
+            second = page.get_by_role("button", name=long_titles[1], exact=True)
+            press(second)
+            expect(second).to_have_attribute("aria-current", "true")
+            assert page.evaluate(geometry) == dimensions
+            if evidence:
+                page.locator(".sidebar").screenshot(path=evidence / f"{device}-project-tabs.png")
+            press(page.locator("#new-project"))
+            creator = page.locator("#create-dialog")
+            assert page.evaluate(geometry) == dimensions
+            page.locator("#new-source").fill("之前粘贴的原稿")
+            page.once("dialog", lambda prompt: prompt.dismiss())
+            page.locator("#new-source-file").set_input_files({"name":"稿件.docx", "mimeType":"application/octet-stream", "buffer":docx})
+            expect(page.locator("#new-source-status")).to_have_text("已保留当前正文。")
+            expect(page.locator("#new-source")).to_have_value("之前粘贴的原稿")
+            page.once("dialog", lambda prompt: prompt.accept())
+            page.locator("#new-source-file").set_input_files({"name":"稿件.docx", "mimeType":"application/octet-stream", "buffer":docx})
+            expect(page.locator("#new-source")).to_have_value("中文\nEnglish\n¿Español?")
+            expect(page.locator("#new-source-status")).to_contain_text("稿件.docx")
+            if evidence:
+                creator.screenshot(path=evidence / f"{device}-manuscript-import.png")
+            press(creator.get_by_role("button", name="关闭"))
+            assert page.evaluate(geometry) == dimensions
+            press(page.locator("#new-project"))
+            page.locator("#title").fill("浏览器导入原稿 " + device)
+            press(creator.get_by_role("button", name="建立草稿"))
+            press(page.get_by_role("button", name="用原稿生成"))
+            expect(page.locator("#generation-input")).to_have_value("source")
+            press(page.get_by_role("button", name="查看报价与确认单"))
+            confirm = page.locator("#confirm-dialog")
+            expect(confirm).to_be_visible()
+            assert confirm.locator("#plan-prompts").text_content() == "中文\nEnglish\n¿Español?"
+            if evidence:
+                confirm.screenshot(path=evidence / f"{device}-manuscript-confirm.png")
+            press(confirm.get_by_role("button", name="关闭"))
+            press(page.locator("#switch-person"))
+            press(page.get_by_role("button", name="另一测试工作区"))
+            expect(page.locator("#identity")).to_have_text("另一测试工作区")
+            expect(page.locator("#projects")).not_to_contain_text("浏览器导入原稿")
+            context.close()
+        browser.close()
+    assert calls == before
+    print("PASS TXT/MD/DOCX/PDF import, scanned rejection, exact raw prompt and immutable snapshot on all three adapters, desktop/mobile stable project tabs")
+
+
 def main():
     validate_contract()
     accept_analysis_adapter()
@@ -1215,6 +1372,7 @@ def main():
                     accept_ai_and_projects(origin, store, alice, bob, video, calls)
                     accept_dialog_icons(origin, store, evidence)
                     accept_manual_and_results(origin, store, alice, bob, evidence, calls)
+                    accept_source_files_and_direct(origin, store, alice, bob, evidence, calls)
                     accept_browser(origin, video, evidence)
                     accept_project_icons(origin, evidence)
                 finally:

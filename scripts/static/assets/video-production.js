@@ -234,6 +234,7 @@
     $("happywan-form").reset();
     $("happywan-revision-form").reset();
     happywanTarget = undefined;
+    $("create-form").reset();
     $("source-form").reset();
     $("rewrite-form").reset();
     $("vidu-studio-form").reset();
@@ -290,7 +291,6 @@
         if (!canLeave()) return;
         await loadProject(item.id);
         if (project?.id !== item.id) return;
-        setProjectList(false);
         showView("story", true);
       });
       action.append(icon("folder"), node("span", item.title));
@@ -387,8 +387,9 @@
     }
   });
   function showProject(detail) {
+    const changedProject = project?.id !== detail.id;
     if (project?.id !== detail.id || project?.head !== detail.head || project?.source_hash !== detail.source_hash) invalidateStudio();
-    if (project?.id !== detail.id) {
+    if (changedProject) {
       closePreview();
       if ($("happywan-edit-dialog").open) $("happywan-edit-dialog").close();
       activeShot = "";
@@ -427,16 +428,37 @@
     const changed = splitHash && splitHash !== detail.source_hash;
     const prompts = detail.versions[0].happywan;
     $("legacy-editor").hidden = !shots.length;
-    $("generation-form").hidden = !shots.length && !prompts?.parts.length;
-    $("generation-source-note").hidden = Boolean(shots.length && !changed);
-    $("generation-source-note").textContent = prompts ? "所选分段会按保存的原始提示词制作，可在确认单预览全文。"
-      : shots.length ? "原稿有更新，请核对旧版分镜，或重新构建 HappyWan 提示词。" : "请先到脚本区构建提示词。";
     drawHappywanResults(prompts, changed);
     drawProjects();
     drawShots();
     drawScope();
+    generationInput(changedProject ? "prompt" : $("generation-input").value);
     drawAssets();
   }
+  function generationInput(preferred = $("generation-input").value) {
+    if (!project) return;
+    const selector = $("generation-input");
+    const hasSource = Boolean(project.source.trim());
+    const hasPrompt = Boolean(shots.length || project.versions[0].happywan?.parts.length);
+    selector.options[0].disabled = !hasPrompt;
+    selector.options[1].disabled = !hasSource;
+    if (hasSource && (preferred === "source" || !hasPrompt)) selector.value = "source";
+    else selector.value = "prompt";
+    const original = selector.value === "source";
+    $("generate-source").hidden = !hasSource;
+    $("generation-form").hidden = !hasPrompt && !hasSource;
+    $("generation-scope").hidden = original;
+    $("generation-source-note").textContent = original ? "原稿全文将原样用于每份成片，可在确认单核对。"
+      : hasPrompt ? "将使用已保存的分段提示词或分镜，可在确认单核对全文。"
+      : "请先保存原稿，或在脚本区构建提示词。";
+    drawRefs();
+  }
+  $("generation-input").onchange = () => generationInput();
+  $("generate-source").onclick = () => {
+    generationInput("source");
+    $("generation").open = true;
+    showView("render", true);
+  };
   function drawShots() {
     $("shot-count").textContent = String(shots.length);
     $("shots").replaceChildren(...shots.map((shot, index) => {
@@ -629,6 +651,7 @@
       header.append(node("h3", "第 " + (index + 1) + " 段 · " + part.seconds + " 秒"), actions);
       if (!part.unavailable) {
         actions.append(button("用于生成", () => {
+          generationInput("prompt");
           $("platform").value = "vidu";
           platformChanged();
           $("model").value = "happywan";
@@ -1257,7 +1280,7 @@
   function drawRefs() {
     const contract = app?.platforms[$("platform").value];
     if (!contract) return;
-    const parts = project?.versions[0].happywan?.parts;
+    const parts = $("generation-input").value === "source" ? null : project?.versions[0].happywan?.parts;
     const first = parts?.find(part => selected("scope").includes(part.id));
     const ordered = first?.uploads.map(ref => ref.id) || [];
     const keep = new Set(parts ? ordered : project?.assets || []);
@@ -1279,8 +1302,15 @@
         (spec.mode === "mock" ? "模拟" : "真实") + " · " + job.items.filter(item => item.state === "succeeded").length +
         "/" + job.items.length + " 完成"),
         button("回查原任务", () => advance(job.id)));
-      card.append(head, node("p", "脚本版本 " + spec.revision + " · " + spec.model + " · " +
+      const original = spec.input_mode === "source";
+      card.append(head, node("p", (original ? "原稿版本 " + spec.source_hash.slice(0, 10) : "脚本版本 " + spec.revision) + " · " + spec.model + " · " +
         spec.duration + " 秒 · " + (spec.unknown_charge ? "费用未知，未设上限" : "预算 " + spec.budget + " 积分"), "muted"));
+      if (original) {
+        const source = node("details");
+        source.className = "job-source";
+        source.append(node("summary", "查看提交时的原稿"), node("pre", spec.shots[0].prompt));
+        card.append(source);
+      }
       job.items.forEach(item => {
         const row = node("div", undefined, "item");
         const shot = spec.shots.find(candidate => candidate.id === item.shot);
@@ -1422,6 +1452,7 @@
   function openSource() {
     if (dirty) throw new Error("请先保存已编辑的旧版分镜");
     $("source-text").value = project.source;
+    $("source-text-status").textContent = "TXT、MD、DOCX、文字版 PDF";
     openDialog("source-dialog");
   }
   $("edit-source").onclick = () => run(openSource, $("edit-source"));
@@ -1468,9 +1499,57 @@
     await loadPeople("switch-people");
     openDialog("people-dialog");
   }, $("switch-person"));
+  for (const field of ["new-source", "source-text"]) {
+    const text = $(field);
+    const file = $(field + "-file");
+    const pick = $(field + "-import");
+    const status = $(field + "-status");
+    const dialog = text.closest("dialog");
+    const save = dialog.querySelector('[type="submit"]');
+    let sequence = 0;
+    const instructions = "TXT、MD、DOCX、文字版 PDF";
+    pick.onclick = () => file.click();
+    dialog.addEventListener("close", () => {
+      ++sequence;
+      file.value = "";
+      pick.disabled = false;
+      save.disabled = false;
+      status.textContent = instructions;
+    });
+    file.onchange = async () => {
+      const selected = file.files[0];
+      file.value = "";
+      if (!selected) return;
+      const stamp = ++sequence;
+      const workspace = app;
+      const projectId = project?.id;
+      pick.disabled = true;
+      save.disabled = true;
+      status.textContent = "正在读取原稿文件…";
+      try {
+        const result = await api("/source-file?name=" + encodeURIComponent(selected.name), selected, true);
+        if (stamp !== sequence || !dialog.open || workspace !== app || project?.id !== projectId) return;
+        if (text.value && !window.confirm("用文件正文替换当前编辑框的内容？保存前不会改动项目。")) {
+          status.textContent = "已保留当前正文。";
+          return;
+        }
+        text.value = result.source;
+        status.textContent = result.name + " · " + Array.from(result.source).length + " 字符，可编辑"
+          + (result.warning ? " · " + result.warning : "");
+      } catch (error) {
+        if (stamp === sequence && dialog.open && workspace === app && error.name !== "AbortError") {
+          status.textContent = "未替换正文：" + error.message;
+        }
+      } finally {
+        if (stamp === sequence) pick.disabled = save.disabled = false;
+      }
+    };
+  }
   onForm("create-form", async () => {
+    const workspace = app;
     const detail = await api("/projects", {title:$("title").value, brief:$("new-brief").value, source:$("new-source").value});
-    app.projects.unshift(detail);
+    if (workspace !== app) return;
+    workspace.projects.unshift(detail);
     await loadProject(detail.id);
     $("create-form").reset();
     $("create-dialog").close();
@@ -1708,27 +1787,35 @@
     if (project?.id === settings.project && studioDraft?.settings === settings) showPlan(value);
   }, $("studio-quote"));
   onForm("generation-form", async () => {
-    if (dirty) throw new Error("请先保存脚本");
-    const value = await api("/plans", {project:project.id, revision:project.head, account:$("account").value,
+    const original = $("generation-input").value === "source";
+    if (dirty && !original) throw new Error("请先保存脚本");
+    const workspace = app;
+    const current = project;
+    const value = await api("/plans", {project:current.id, revision:current.head, account:$("account").value,
       model:$("model").value, ratio:$("ratio").value, size:$("size").value,
       duration:Number($("duration").value), count:Number($("count").value),
-      shots:selected("scope"), refs:selected("reference-list"), transient:$("transient").checked});
-    showPlan(value);
+      ...(original ? {input_mode:"source", source_hash:current.source_hash} : {shots:selected("scope")}),
+      refs:selected("reference-list"), transient:$("transient").checked});
+    if (workspace === app && current === project) showPlan(value);
   });
   function showPlan(value) {
     plan = value;
     const spec = plan.spec;
+    const original = spec.input_mode === "source";
     const price = plan.price === null ? "报价未知" : "预计 " + plan.price + " 积分";
     $("plan-summary").replaceChildren(node("p", app.platforms[spec.platform].label + " · " + spec.account_label +
       " · " + (spec.mode === "mock" ? "受控模拟" : "真实平台") + " · " + price),
     node("p", spec.model + " · " + spec.ratio + " · " + spec.size + " · " + spec.duration + " 秒" +
       (spec.schedule_mode === "nopeak" ? " · 普通闲时" : "")),
-    node("p", spec.title + " · 脚本版本 " + spec.revision + " · " + spec.shots.length + " 个镜头 · 共 " + plan.quantity + " 份"),
+    node("p", spec.title + (original ? " · 原稿版本 " + spec.source_hash.slice(0, 10) + " · 原稿全文"
+      : " · 脚本版本 " + spec.revision + " · " + spec.shots.length + " 个镜头") + " · 共 " + plan.quantity + " 份"),
     node("p", "参考素材：" + (spec.refs.map(ref => ref.name).join("、") || "无")),
     node("p", plan.balance == null ? "" : "该账号可查询余额 " + plan.balance + " 积分", "muted"),
     node("p", plan.reason || "", "muted"));
     $("plan-prompts").textContent = spec.shots.map(shot => shot.raw ? shot.prompt
       : [shot.timing, shot.prompt, shot.visual, shot.dialogue].join("\n")).join("\n\n");
+    $("plan-content-title").textContent = original ? "查看本次将提交的完整原稿" : "查看将使用的镜头提示词";
+    $("plan-content").open = original;
     $("budget").value = plan.price === null ? "" : String(plan.price);
     $("budget-field").hidden = Boolean(plan.unknown_charge);
     $("budget").disabled = Boolean(plan.unknown_charge);

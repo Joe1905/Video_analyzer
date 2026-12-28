@@ -14,6 +14,7 @@
 }
 
 * { box-sizing: border-box; }
+html { scrollbar-gutter: stable; }
 [hidden] { display: none !important; }
 body { margin: 0; background: var(--canvas); color: var(--ink); font: 14px/1.55 "Aptos", "PingFang SC", "Microsoft YaHei", sans-serif; }
 h1, h2, h3, p { margin: 0; }
@@ -71,16 +72,16 @@ main { max-width: 1760px; margin: 0 auto; }
 .sidebar-head { display: flex; align-items: center; gap: 7px; padding: 0 3px 10px; }
 .sidebar-head h2 { flex: 1; font-size: 14px; font-weight: 750; }
 #project-toggle { display: none; }
-.project-list { display: grid; gap: 4px; }
+.project-list { display: grid; grid-template-columns: minmax(0, 1fr); min-width: 0; gap: 4px; }
 .project-list > p { padding: 8px 5px; }
-.project-panel { display: grid; gap: 6px; }
+.project-panel { display: grid; grid-template-columns: minmax(0, 1fr); min-width: 0; gap: 6px; }
 .project-panel input { width: 100%; min-width: 0; }
 .project-commands { display: flex; gap: 6px; flex-wrap: nowrap; }
 .project-commands .icon-button { width: 44px; min-width: 44px; min-height: 44px; }
 .project-commands .icon { width: 18px; height: 18px; }
 #happywan-ai-changes p { overflow-wrap: anywhere; }
-.project-button { justify-content: start; text-align: left; width: 100%; background: transparent; border-color: transparent; }
-.project-button span { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.project-button { justify-content: start; text-align: left; width: 100%; min-width: 0; max-width: 100%; background: transparent; border-color: transparent; }
+.project-button span { flex: 1; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .project-button[aria-current="true"] { background: #fffdf7; border-color: #e1d4c6; color: #7e3728; font-weight: 690; }
 .platform-at-a-glance { margin-top: 12px; display: grid; gap: 2px; border-top: 1px solid var(--rule); padding-top: 7px; }
 .platform-at-a-glance:empty { display: none; }
@@ -212,6 +213,7 @@ fieldset { border: 1px solid var(--rule); border-radius: 7px; padding: 5px 8px 8
 .result-cover-fallback { grid-area: 1 / 1; padding: 8px 4px 43px; font-size: 11px; }
 .result-cover:not([data-loaded="true"]) .asset-play { inset: auto auto 6px 50%; translate: -50% 0; }
 .job > p { margin-bottom: 5px; }
+.job-source pre { max-height: 260px; overflow: auto; white-space: pre-wrap; overflow-wrap: anywhere; }
 .generation-account { display: flex; align-items: center; justify-content: space-between; gap: 5px; flex-wrap: wrap; font-size: 12px; padding: 5px 7px; border-radius: 6px; background: var(--surface); }
 
 .platform-summary { display: grid; grid-template-columns: repeat(3,minmax(0,1fr)); gap: 10px; margin-top: 8px; }
@@ -335,7 +337,7 @@ button.dialog-close .icon { width: 20px; height: 20px; }
   #project-toggle { display: inline-flex; }
   #project-toggle[aria-expanded="true"] .icon { transform: rotate(180deg); }
   .sidebar:not(.is-open) .project-panel { display: none; }
-  .sidebar.is-open .project-list { grid-template-columns: repeat(auto-fit, minmax(128px, 1fr)); padding-top: 6px; }
+  .sidebar.is-open .project-list { grid-template-columns: repeat(auto-fit, minmax(min(100%, 128px), 1fr)); padding-top: 6px; }
   .platform-at-a-glance { grid-template-columns: repeat(3,minmax(0,1fr)); margin-top: 4px; padding-top: 3px; }
   .platform-at-a-glance button { flex-wrap: wrap; gap: 1px 4px; min-height: 27px; padding: 2px 4px; }
   .editor-layout, .render-layout { grid-template-columns: minmax(0,1fr); }

@@ -17,6 +17,7 @@ from urllib.parse import parse_qs
 from production_auth import API, PAGE, SESSION, STATE, WorkbenchError
 import production_auth as auth
 import production_happywan as happywan
+import production_source_file as source_file
 import production_subtitles as subtitles
 import production_vidu_studio as vidu_studio
 import production_libtv_browser as libtv_browser
@@ -197,6 +198,7 @@ class Workbench:
         self.asset_lock = threading.RLock()
         self.thumbnail_lock = threading.Lock()
         self.subtitle_align_lock = threading.Lock()
+        self.source_import_slots = threading.BoundedSemaphore(2)
         self.worker_slots = threading.BoundedSemaphore(2)
         self.libtv_browser = libtv_browser.LoginBrowser()
         self.script_slots = threading.BoundedSemaphore(2)
@@ -381,7 +383,7 @@ class Workbench:
     def create(self, user, body):
         title = clean(body.get("title", DEFAULT_PROJECT_TITLE), 100, "项目名称")
         brief = clean(body.get("brief", ""), 2000, "简述", False)
-        source = clean(body.get("source", ""), 16000, "原稿", False)
+        source = source_file.source_text(body.get("source", ""))
         key = uid()
         with self.db() as conn:
             conn.execute("INSERT INTO projects VALUES (?, ?, ?, ?, ?, ?, 1, ?)",
@@ -855,7 +857,7 @@ class Workbench:
             if body.get("source_hash") != current_hash or body.get("base") != project["head"]:
                 raise WorkbenchError("原稿或分镜已在其他页面更新，请刷新后重试", 409)
             if action == "source":
-                value = clean(body.get("source"), 16000, "原稿", False)
+                value = source_file.source_text(body.get("source"))
                 conn.execute("UPDATE projects SET source=?, updated=? WHERE id=?", (value, time.time(), key))
             else:
                 shots = source_shots(project["source"], f"{key}:{project['head']}:{current_hash}")
@@ -1286,6 +1288,7 @@ class Workbench:
         platform = account["platform"]
         spec = platforms.parameters(platform, body)
         studio = body.get("studio")
+        original = body.get("input_mode") == "source"
         with self.db() as conn:
             project = self.project(conn, user, body.get("project"))
             if body.get("revision") != project["head"]:
@@ -1294,7 +1297,19 @@ class Workbench:
             refs = self.refs(conn, user, body.get("refs", []), platform, config, spec["model"])
             if platform == "vidu" and spec["model"] == vidu_studio.MODEL and not refs:
                 raise WorkbenchError("请为 Vidu Q4 作业绑定至少一张已入库图片", 409)
-            if studio is not None:
+            if original:
+                if studio is not None or body.get("source_hash") != source_hash:
+                    raise WorkbenchError("原稿或制作方式已变更，请重新加载后确认", 409)
+                text = project["source"]
+                limit = vidu_studio.PROMPT_LIMIT if platform == "vidu" and spec["model"] == vidu_studio.MODEL else 10000
+                if not text.strip():
+                    raise WorkbenchError("请先在项目中保存原稿", 422)
+                if len(text) > limit:
+                    raise WorkbenchError(f"{platforms.CONTRACTS[platform]['label']} 所选模型的原稿上限为 {limit} 字符，当前为 {len(text)}。请调整原稿或更换支持该长度的模型", 422)
+                shots = [{"id":auth.digest(f"{project['id']}:source:{source_hash}")[:32], "timing":"原稿全文",
+                          "raw":True, "prompt":text, "visual":"", "dialogue":""}]
+                spec["input_mode"] = "source"
+            elif studio is not None:
                 if (platform != "vidu" or spec["model"] != vidu_studio.MODEL or not isinstance(studio, dict)
                         or studio.get("source_hash") != source_hash):
                     raise WorkbenchError("请重新核对 Vidu Q4 作业单和项目版本", 409)
@@ -1312,7 +1327,7 @@ class Workbench:
                         or len(set(selected)) != len(selected) or set(selected) - {shot["id"] for shot in choices}):
                     raise WorkbenchError("请选择至少一个有效片段")
                 shots = [shot for shot in choices if shot["id"] in selected]
-            if studio is None and isinstance(script, dict):
+            if not original and studio is None and isinstance(script, dict):
                 uploads = {ref["id"]: ref["blob"] for ref in script["manifest"]}
                 for part in shots:
                     required = [item["id"] for item in part["uploads"]]
@@ -1401,7 +1416,9 @@ class Workbench:
             if not unknown_charge and budget is None:
                 raise WorkbenchError("请核对积分预算或明确同意费用未知")
             project = self.project(conn, user, spec["project"])
-            if project["head"] != spec["revision"] or spec.get("source_hash") != auth.digest(project["source"]):
+            original = spec.get("input_mode") == "source"
+            if (not original and project["head"] != spec["revision"]
+                    or spec.get("source_hash") != auth.digest(project["source"])):
                 raise WorkbenchError("脚本版本已更改，请重新报价", 409)
             if spec["refs"] != self.refs(conn, user, [ref["id"] for ref in spec["refs"]], spec["platform"], config, spec["model"]):
                 raise WorkbenchError("参考素材已变更，请重新报价", 409)
@@ -1414,6 +1431,9 @@ class Workbench:
             fingerprint_data = {field: spec[field] for field in (
                 "project", "revision", "shots", "refs", "platform", "binding", "mode",
                 "model", "ratio", "size", "duration", "count", "transient")}
+            if original:
+                fingerprint_data["revision"] = spec["source_hash"]
+                fingerprint_data["input_mode"] = "source"
             if spec.get("schedule_mode", "normal") != "normal":
                 fingerprint_data["schedule_mode"] = spec["schedule_mode"]
             if personal:
@@ -1628,6 +1648,11 @@ class Workbench:
         shot = next((shot for shot in spec["shots"] if shot["id"] == item["shot"]), None)
         revision = spec.get("revision")
         unavailable = {"reason":"这份成片没有可匹配的脚本对白时间轴，可导入字幕或手动添加。"}
+        if spec.get("input_mode") == "source" and shot and spec.get("source_hash") == auth.digest(shot["prompt"]):
+            cues = subtitles.from_manuscript(shot["prompt"])
+            if not cues:
+                return {"reason":"本片使用确认时的原稿。原稿没有可核对的逐句时码、语种和发声人，请导入字幕或手动添加。"}
+            return {"revision":revision, "source_version":spec["source_hash"][:10], "cues":cues}
         if not shot or not shot.get("raw") or type(revision) is not int:
             return unavailable
         saved = conn.execute("SELECT script FROM revisions WHERE project=? AND number=?",
@@ -1879,7 +1904,18 @@ def handle(handler, parsed, workbench, serve_file, render, directory):
                 raise WorkbenchError("找不到该内容", 404)
         elif method == "POST":
             length = request_length(handler)
-            if path == "/assets" or asset and asset[2] == "replace":
+            if path == "/source-file":
+                if handler.headers.get_content_type() != "application/octet-stream":
+                    raise WorkbenchError("原稿上传类型无效", 415)
+                if not 1 <= length <= source_file.MAX_FILE:
+                    raise WorkbenchError("原稿文件不能为空，单个文件最大 8 MB", 413)
+                if not workbench.source_import_slots.acquire(blocking=False):
+                    raise WorkbenchError("正在读取其他原稿文件，请稍后重试", 429)
+                try:
+                    result = source_file.parse_upload(params.get("name"), handler.rfile.read(length))
+                finally:
+                    workbench.source_import_slots.release()
+            elif path == "/assets" or asset and asset[2] == "replace":
                 if handler.headers.get_content_type() != "application/octet-stream":
                     raise WorkbenchError("上传类型无效", 415)
                 result = workbench.upload(user, handler, params, length, asset[1] if asset else None)
