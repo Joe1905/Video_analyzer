@@ -11,6 +11,7 @@ import zipfile
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from tempfile import TemporaryDirectory
+from types import SimpleNamespace
 from unittest.mock import patch
 from urllib.parse import urlsplit
 
@@ -1665,12 +1666,12 @@ def main():
                     accept_api(origin, store, alice, bob, video, blocked, calls)
                     accept_ai_and_projects(origin, store, alice, bob, video, calls)
                     accept_dialog_icons(origin, store, evidence)
-                    with patch.object(subtitles, "subprocess", wraps=subprocess) as subtitle_process:
-                        def duration_probe(command, **kwargs):
-                            assert command[0] == "ffprobe" and "format=duration" in command, "subtitle audio processing is disabled"
-                            return subprocess.run(command, **kwargs)
+                    def duration_probe(command, **kwargs):
+                        assert command[0] == "ffprobe" and "format=duration" in command, "subtitle audio processing is disabled"
+                        return subprocess.run(command, **kwargs)
 
-                        subtitle_process.run.side_effect = duration_probe
+                    process_guard = SimpleNamespace(**(vars(subprocess) | {"run":duration_probe}))
+                    with patch.object(subtitles, "subprocess", process_guard):
                         accept_manual_and_results(origin, store, alice, bob, evidence, calls)
                         accept_source_files_and_direct(origin, store, alice, bob, evidence, calls)
                         accept_generation_batches(origin, store, alice, bob, evidence, calls)
