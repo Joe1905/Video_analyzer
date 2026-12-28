@@ -326,7 +326,10 @@
     function maybeExtract() {
       if (!state?.ready || !duration || $("editor").hidden || state.autoHandled) return;
       state.autoHandled = true;
-      if (!state.revision && !state.cues.length && state.source?.cues.length) extract(true);
+      if (!state.revision && !state.cues.length && state.source?.cues.length) {
+        extract(true);
+        if (state.cues.length) alignAudio(true);
+      }
     }
 
     async function load(session) {
@@ -434,29 +437,33 @@
     $("visible").onchange = applyTrack;
     $("retry").onclick = () => load(state);
     $("extract").onclick = () => extract();
-    $("align").onclick = async () => {
+    async function alignAudio(automatic = false) {
       const session = state;
       const original = snapshot();
-      if (session.cues.length && !window.confirm("对齐会重新以提交时的台词为底稿。保留当前字幕请先保存或导出。继续对齐？")) return;
+      const revision = session.revision;
+      if (!automatic && session.cues.length &&
+          !window.confirm("对齐会重新以提交时的台词为底稿。保留当前字幕请先保存或导出。继续对齐？")) return;
       session.aligning = true;
       updateButtons();
-      showMessage("正在本地识别音轨并逐句匹配，可能需要片刻。");
+      showMessage(automatic ? "暂按脚本预估，可边听边改。正在后台匹配本地音轨。" : "正在本地识别音轨并逐句匹配，可能需要片刻。");
       try {
         const result = await api(session.path.replace("/subtitles/", "/subtitle-align/"), {});
         if (state !== session) return;
-        if (snapshot() !== original || session.invalid) return showMessage("字幕在对齐期间已修改，保留你的修改。");
+        if (snapshot() !== original || session.invalid || session.revision !== revision) return;
         if (!result.matched) return showMessage("音轨没有可靠的逐句匹配，当前字幕未替换。请按成片听校。");
         const cues = fitted(result.cues);
         replace(cues);
         showMessage("按音轨匹配 " + cues.filter(cue => cue.timing === "audio").length
           + " 条；其余时码仍为脚本预估，请逐句听校。");
       } catch (error) {
-        if (state === session && error.name !== "AbortError") showMessage(error.message, true);
+        if (state === session && snapshot() === original && session.revision === revision && !session.invalid &&
+            error.name !== "AbortError") showMessage(error.message, !automatic);
       } finally {
         session.aligning = false;
         if (state === session) updateButtons();
       }
-    };
+    }
+    $("align").onclick = () => alignAudio();
     $("import").onclick = () => $("file").click();
     $("file").onchange = async () => {
       const session = state;
