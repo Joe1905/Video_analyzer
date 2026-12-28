@@ -1559,7 +1559,7 @@ def accept_generation_batches(origin, store, alice, bob, evidence, calls):
             expect(confirm).to_contain_text(f"{length} 条文案")
             expect(confirm).to_contain_text("9 秒")
             expect(confirm).to_contain_text("15 秒")
-            expect(confirm).to_contain_text("第一条.txt")
+            expect(confirm).to_contain_text(current["title"])
             if evidence:
                 confirm.screenshot(path=evidence / f"{device}-batch-quote.png")
             confirm.get_by_role("checkbox").check()
@@ -1574,7 +1574,7 @@ def accept_generation_batches(origin, store, alice, bob, evidence, calls):
             page.once("dialog", lambda prompt: prompt.accept())
             press(retry)
             expect(retry).to_have_count(0)
-            expect(card).to_contain_text("第一条.txt")
+            expect(card).to_contain_text(current["title"])
             expect(card).to_contain_text("第二条.md")
             context.close()
         browser.close()
@@ -1839,6 +1839,7 @@ def accept_burned_subtitles(origin, store, evidence):
 
     api(status, code=404, token=bob)
     api(media + "?download=1", code=404, token=bob)
+    api(base + "subtitle-align/" + clip, {}, code=404)
     with sync_playwright() as playwright:
         browser = playwright.chromium.launch(headless=True, args=["--no-sandbox"])
         for mobile in (False, True):
@@ -1850,7 +1851,10 @@ def accept_burned_subtitles(origin, store, evidence):
             context.route("**/*", lambda route: route.continue_() if route.request.url.startswith(origin + "/") else route.abort())
             page = context.new_page()
             requested_downloads = []
+            recognition = []
             page.on("request", lambda request: requested_downloads.append(request.url) if "download=1" in request.url else None)
+            page.on("request", lambda request: recognition.append(request.url)
+                    if any(term in request.url.lower() for term in ("subtitle-align", "transcribe", "whisper")) else None)
             page.goto(origin + auth.PAGE + "#project=" + project["id"])
             press = lambda locator: locator.tap() if mobile else locator.click()
             cover = page.locator(".result-cover")
@@ -1865,6 +1869,7 @@ def accept_burned_subtitles(origin, store, evidence):
             if mobile:
                 press(editor.get_by_role("button", name="从脚本提取"))
             first = editor.get_by_role("textbox", name="第 1 条字幕正文")
+            expect(editor.locator("#subtitle-source")).to_contain_text("以提交脚本为底稿")
             first.fill("ORIGINAL CAPTION\nSECOND LINE")
             save = editor.get_by_role("button", name="保存字幕")
             with page.expect_response(lambda response: response.url.endswith(captions) and response.request.method == "POST") as saved:
@@ -1925,6 +1930,7 @@ def accept_burned_subtitles(origin, store, evidence):
             with page.expect_download() as received:
                 press(modal.get_by_role("link", name="下载成片"))
             assert received.value.path().read_bytes() == frozen == source.read_bytes()
+            assert not recognition, recognition
             context.close()
         browser.close()
 

@@ -172,6 +172,12 @@
       const count = state?.cues.length || 0;
       const ready = state?.ready && duration > 0;
       $("state").textContent = !state?.ready ? "" : dirty() ? "尚未保存" : state.revision ? "已保存" : "";
+      const source = $("source");
+      source.textContent = state?.ready && (count
+        ? state.extracted ? "以提交脚本为底稿，可手工改字和校时。"
+          : state.cues.some(cue => ["audio", "imported"].includes(cue.timing)) ? "历史保存时码已保留。" : ""
+        : state.source?.reason || "") || "";
+      source.hidden = !source.textContent;
       $("display").hidden = !count;
       $("extract").disabled = !ready || !state.source?.cues?.length;
       $("add").disabled = !ready || count >= maxCues;
@@ -342,6 +348,7 @@
       if (!automatic && (state.cues.length || dirty()) && !window.confirm("用脚本台词替换当前字幕草稿？保存后才会更新已保存轨道。")) return;
       const cues = fitted(source.cues);
       if (!cues.length) return showMessage("脚本台词均落在成片时长之外，可手动添加。", true);
+      state.extracted = true;
       replace(cues);
       const adjusted = cues.length < source.cues.length || source.cues.some(cue => cue.end > duration);
       showMessage(adjusted ? "末尾已按成片时长裁齐，片外台词未加入。" : "");
@@ -365,8 +372,6 @@
         session.saved = snapshot();
         writeStyle();
         const source = result.source;
-        $("source").hidden = !source?.reason || Boolean(source?.cues?.length || session.cues.length);
-        $("source").textContent = source?.reason || "";
         $("extract").title = source?.source_version ? "提交时的文案 " + source.source_version
           : source?.cues?.length ? "脚本版本 " + source.revision + " · 第 " + source.segment + " 段" : "";
         $("visible").checked = true;

@@ -211,10 +211,11 @@
     if (modal) closePreview();
     let opened = true;
     const match = /^#(project|script|collection)=([a-f0-9]{32})$/.exec(requested);
-    if (match?.[1] === "collection" && app.collections.some(item => item.id === match[2])) {
+    const known = match && (match[1] === "collection" ? app.collections : app.projects).some(item => item.id === match[2]);
+    if (match?.[1] === "collection" && known) {
       if (activeCollection?.id === match[2]) showView("render", true, false);
       else await loadCollection(match[2], false);
-    } else if (match && match[1] !== "collection" && app.projects.some(item => item.id === match[2])) {
+    } else if (known) {
       opened = await openProjectView(match[2], match[1] === "script" ? "story" : "render", false);
     } else if (requested === "#libtv-accounts" || requested === "#platform-accounts") {
       if (requested === "#libtv-accounts") platformFocus = "libtv";
@@ -229,9 +230,9 @@
         showView("render", true, false);
       }
     } else showView("library", true, false);
-    if (!opened && location.hash === requested && navigationHash === requested) {
-      navigationHash = previous;
-      history.replaceState(null, "", location.pathname + location.search + previous);
+    if ((!opened || match && !known) && location.hash === requested && navigationHash === requested) {
+      navigationHash = opened ? viewHash(view) : previous;
+      history.replaceState(null, "", location.pathname + location.search + navigationHash);
     }
   }
   navigationLinks.forEach(control => {
@@ -244,6 +245,11 @@
   });
   for (const event of ["popstate", "hashchange"]) addEventListener(event, () => {
     if (app && location.hash !== navigationHash) run(() => restoreNavigation());
+  });
+  addEventListener("beforeunload", event => {
+    if (switching || !(dirty || storyDirty || productionChanged())) return;
+    event.preventDefault();
+    event.returnValue = "";
   });
   $("story-project").onchange = () => run(async () => {
     if (!await openProjectView($("story-project").value, "story")) drawStoryProjects();
@@ -353,7 +359,7 @@
   }
   async function selectPerson(id) {
     if (switching || !canLeave() || !canLeaveProduction()) return;
-    const destination = workspaceLocation();
+    const destination = app ? workspaceLocation() : location.pathname + location.search + location.hash;
     clearWorkspace();
     try {
       const response = await fetch(base + "/select", {method:"POST", headers:{"Content-Type":"application/json"},
@@ -1052,8 +1058,13 @@
     const workspace = app;
     const next = await api("/assets");
     if (switching || app !== workspace) return;
+    const cleanDraft = project && !activeCollection && !productionChanged() ? generationDraft() : null;
     assets = next;
     drawAssets();
+    if (cleanDraft?.saved) {
+      cleanDraft.saved = JSON.stringify(productionSnapshot());
+      updateProductionState();
+    }
   }
   function assetFolders() {
     return [...Object.entries(app.asset_products), ["", "个人素材"]];
@@ -1466,9 +1477,11 @@
     $("production-state").textContent = JSON.stringify(productionSnapshot()) === generationDraft().saved
       ? generationDraft().revision ? "已保存" : "尚未保存" : "有未保存修改";
   }
+  function productionChanged() {
+    return project && generationDraft().saved && JSON.stringify(productionSnapshot()) !== generationDraft().saved;
+  }
   function canLeaveProduction() {
-    return !project || !generationDraft().saved || JSON.stringify(productionSnapshot()) === generationDraft().saved
-      || window.confirm("制作清单有未保存修改，确定离开？");
+    return !productionChanged() || window.confirm("制作清单有未保存修改，确定离开？");
   }
   function initializeProduction() {
     const draft = generationDraft();
@@ -1993,8 +2006,8 @@
     if (session !== resultPreview || (output.revision ?? 0) < (session.output?.revision ?? 0)) return;
     session.output = output;
     const status = $("subtitle-output-state");
-    status.textContent = output.state === "processing" ? "正在压制字幕，完成后可下载。"
-      : output.state === "ready" ? "硬字幕成片已就绪" : output.error || "";
+    status.textContent = output.state === "processing" ? "正在将已保存字幕压入成片。"
+      : output.state === "ready" ? "硬字幕成片已就绪，原声已保留。" : output.error || "";
     status.hidden = !status.textContent;
     $("subtitle-output-retry").hidden = output.state !== "failed";
     syncResultVideo(session);
@@ -2190,6 +2203,7 @@
     if (!canLeave() || !canLeaveProduction()) return;
     await api("/logout", {});
     history.replaceState(null, "", workspaceLocation());
+    clearWorkspace();
     location.reload();
   }, $("logout"));
   $("switch-person").onclick = () => run(async () => {
@@ -2250,7 +2264,7 @@
     await loadProject(detail.id);
     $("create-form").reset();
     $("create-dialog").close();
-    if (createDestination === "render") useProjectGeneration(false);
+    if (createDestination === "render") useProjectGeneration();
     showView(createDestination, true);
   });
   function rewriteModeChanged() {
