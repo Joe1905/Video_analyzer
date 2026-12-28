@@ -144,14 +144,25 @@ def fixture_asset(store, owner, name, kind, visibility="private"):
 def serve(store):
     class LocalHandler(BaseHTTPRequestHandler):
         def serve_media(self, file, mime, name, size, *, download, cache_control):
-            self.send_response(200)
+            request_range = self.headers.get("Range", "")
+            start, end = 0, size - 1
+            if request_range.startswith("bytes="):
+                first, last = request_range.removeprefix("bytes=").split("-", 1)
+                start = int(first) if first else max(0, size - int(last))
+                end = min(int(last), end) if first and last else end
+            self.send_response(206 if request_range else 200)
             self.send_header("Content-Type", mime)
-            self.send_header("Content-Length", str(size))
+            self.send_header("Content-Length", str(end - start + 1))
+            self.send_header("Accept-Ranges", "bytes")
+            if request_range:
+                self.send_header("Content-Range", f"bytes {start}-{end}/{size}")
             self.send_header("Cache-Control", cache_control)
             if download:
                 self.send_header("Content-Disposition", "attachment")
             self.end_headers()
-            self.wfile.write(file.read_bytes())
+            with file.open("rb") as data:
+                data.seek(start)
+                self.wfile.write(data.read(end - start + 1))
 
         def do_GET(self):
             parsed = urlsplit(self.path)
@@ -704,8 +715,15 @@ def review_subtitles(page, press, cover, device, evidence):
     press(removable.get_by_role("button", name="删除第"))
     expect(editor.get_by_role("textbox")).to_have_count(2)
     player.evaluate("(video) => { video.pause(); video.currentTime = .5; }")
-    page.wait_for_function("""() => Array.from(document.getElementById("player").textTracks[0].activeCues)
-                           .some(cue => cue.getCueAsHTML().textContent.includes("Hello & <mundo>"))""")
+    try:
+        page.wait_for_function("""() => Array.from(document.getElementById("player").textTracks[0].activeCues)
+                               .some(cue => cue.getCueAsHTML().textContent.includes("Hello & <mundo>"))""", timeout=5000)
+    except AssertionError:
+        raise
+    except Exception as error:
+        raise AssertionError(player.evaluate("""video => ({time:video.currentTime, seeking:video.seeking, ready:video.readyState,
+            mode:video.textTracks[0].mode, cues:Array.from(video.textTracks[0].cues).map(c => [c.startTime,c.endTime,c.text,c.getCueAsHTML().textContent]),
+            active:Array.from(video.textTracks[0].activeCues).map(c => c.text)})""")) from error
     display = page.get_by_role("checkbox", name="显示字幕")
     display.uncheck()
     assert player.evaluate("(video) => video.textTracks[0].mode") == "disabled"
