@@ -394,18 +394,20 @@
         <button type="button" id="subtitle-fullscreen" hidden>全屏</button>
         <label class="check" id="subtitle-display" hidden><input type="checkbox" id="subtitle-visible">显示字幕</label>
       </div>
+      <p id="subtitle-output-state" class="muted" role="status" hidden></p>
+      <button type="button" id="subtitle-output-retry" hidden>重试压制</button>
     </div>
     <section id="subtitle-editor" aria-label="字幕编辑" hidden>
-      <div class="section-heading"><h3>外挂字幕</h3><span id="subtitle-state" class="muted"></span></div>
+      <div class="section-heading"><h3>字幕</h3><button type="button" id="subtitle-save" class="primary">保存字幕</button></div>
       <div class="actions">
-        <input id="subtitle-file" type="file" accept=".srt,.vtt,text/vtt,application/x-subrip" hidden>
-        <button type="button" id="subtitle-import">导入 SRT/VTT</button>
         <button type="button" id="subtitle-extract">从脚本提取</button>
         <button type="button" id="subtitle-add">添加字幕</button>
+        <span id="subtitle-state" class="muted" role="status"></span>
       </div>
-      <p id="subtitle-source" class="muted"></p>
+      <p id="subtitle-source" class="muted" hidden></p>
       <p id="subtitle-message" class="notice" role="status" hidden></p>
       <button type="button" id="subtitle-retry" hidden>重新读取</button>
+      <ol id="subtitle-cues" aria-label="字幕列表"></ol>
       <details id="subtitle-style">
         <summary>字幕样式与位置</summary>
         <p id="subtitle-style-note" class="muted"></p>
@@ -418,9 +420,9 @@
           <button type="button" id="subtitle-default-style">恢复默认</button>
           <button type="button" id="subtitle-portrait-style">应用新版竖屏规范</button>
         </div>
-        <p class="muted">ASS 保留样式，SRT 和 VTT 导出字幕与时间。</p>
       </details>
-      <div id="subtitle-timing">
+      <details id="subtitle-timing">
+        <summary>校时与整轨偏移</summary>
         <div class="subtitle-scale" aria-hidden="true"><span>0 秒</span><span id="subtitle-duration"></span></div>
         <div id="subtitle-timeline" title="点击跳转"><div id="subtitle-markers"></div><span id="subtitle-playhead"></span></div>
         <fieldset id="subtitle-selected" hidden>
@@ -444,15 +446,14 @@
           <button type="button" id="subtitle-earlier">整轨提前</button>
           <button type="button" id="subtitle-later">整轨延后</button>
         </div>
-      </div>
-      <div class="actions" id="subtitle-layout-options" hidden><button type="button" id="subtitle-split">将排版拆分写入列表</button></div>
-      <p id="subtitle-layout-note" class="muted" role="status" hidden></p>
-      <ol id="subtitle-cues" aria-label="字幕列表"></ol>
+        <div class="actions" id="subtitle-layout-options" hidden><button type="button" id="subtitle-split">将排版拆分写入列表</button></div>
+        <p id="subtitle-layout-note" class="muted" role="status" hidden></p>
+      </details>
       <div class="actions subtitle-save-actions">
         <button type="button" id="subtitle-srt">导出 SRT</button>
         <button type="button" id="subtitle-vtt">导出 VTT</button>
         <button type="button" id="subtitle-ass">导出 ASS</button>
-        <button type="button" id="subtitle-save" class="primary">保存字幕</button>
+        <button type="button" id="subtitle-clear">清空字幕</button>
       </div>
     </section>
   </div>

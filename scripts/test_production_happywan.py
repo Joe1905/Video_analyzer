@@ -803,7 +803,7 @@ def review_subtitles(page, press, cover, device, evidence):
     second = editor.get_by_role("textbox", name="第 2 条字幕正文")
     expect(first).to_have_value("A")
     expect(second).to_have_value("B")
-    expect(page.locator("#subtitle-source")).to_contain_text("脚本版本 2 · 第 1 段")
+    expect(page.locator("#subtitle-extract")).to_have_attribute("title", "脚本版本 2 · 第 1 段")
     expect(editor.locator("li").nth(1)).to_contain_text("历史保存时码")
     press(editor.get_by_role("button", name="跳转第 1 条字幕"))
     assert player.evaluate("(video) => video.currentTime < .05")
@@ -878,11 +878,7 @@ def review_subtitles(page, press, cover, device, evidence):
     if evidence:
         editor.locator("#subtitle-cues").screenshot(path=evidence / f"{device}-subtitles-editor.png")
 
-    file_input = page.locator("#subtitle-file")
-    file_input.set_input_files({"name":"bad.srt", "mimeType":"application/octet-stream",
-                                "buffer":b"1\n00:00:00,000 --> 00:01:00,000\noutside"})
-    expect(page.locator("#subtitle-message")).to_contain_text("导入失败，已保留当前字幕")
-    expect(first).to_have_value(title)
+    expect(page.locator("#subtitle-import, #subtitle-file")).to_have_count(0)
     press(editor.get_by_role("button", name="保存字幕"))
     expect(page.locator("#subtitle-state")).to_contain_text("已保存")
     with page.expect_download() as ready:
@@ -895,11 +891,6 @@ def review_subtitles(page, press, cover, device, evidence):
             press(editor.get_by_role("button", name="导出 " + extension))
         exported = ready.value.path().read_bytes()
         assert "¡Gracias! 🌍" in exported.decode("utf-8") and b"00:00:00" in exported
-        page.once("dialog", lambda confirmation: confirmation.accept())
-        file_input.set_input_files({"name":"roundtrip." + extension.lower(), "mimeType":"application/octet-stream",
-                                    "buffer":exported})
-        expect(page.locator("#subtitle-message")).to_contain_text("已导入 2 条字幕")
-        expect(first).to_have_value(title)
     first.fill("未保存的修改")
     page.once("dialog", lambda confirmation: confirmation.dismiss())
     press(modal.get_by_role("button", name="关闭"))
@@ -921,7 +912,7 @@ def review_subtitles(page, press, cover, device, evidence):
     page.once("dialog", lambda confirmation: confirmation.accept())
     press(editor.get_by_role("button", name="从脚本提取"))
     expect(first).to_have_value("A")
-    expect(page.locator("#subtitle-message")).to_contain_text("时间为脚本预估")
+    expect(editor.locator("li").first).to_contain_text("脚本预估")
     if evidence:
         editor.screenshot(path=evidence / f"{device}-script-only-subtitles.png")
     page.once("dialog", lambda confirmation: confirmation.accept())
@@ -1173,7 +1164,7 @@ def accept_manual_and_results(origin, store, alice, bob, evidence, calls):
             expect(page.locator("#subtitle-source")).to_contain_text("手动添加")
             expect(page.locator("#subtitle-extract")).to_be_disabled()
             expect(page.locator("#subtitle-add")).to_be_enabled()
-            expect(page.locator("#subtitle-import")).to_be_enabled()
+            expect(page.locator("#subtitle-import")).to_have_count(0)
             expect(page.locator("#subtitle-align")).to_have_count(0)
             if evidence:
                 page.locator("#subtitle-editor").screenshot(path=evidence / f"{device}-script-only-no-timecodes.png")
@@ -1800,6 +1791,175 @@ def accept_collections(origin, store, evidence, calls):
     print("PASS desktop/mobile sidebar, project production, exact script originals, duplicate imports, historical routes and defaults")
 
 
+def accept_burned_subtitles(origin, store, evidence):
+    from playwright.sync_api import expect, sync_playwright
+
+    user = {"tenant":"feishu-lan", "subject":"burn-owner"}
+    alice = auth.issue_session(store.db, *store.principal(user), "压制验收", verified=False)
+    bob = auth.issue_session(store.db, "feishu-lan", "burn-peer", "压制隔离同事", verified=False)
+    raw = "0.4–1.5秒 Ana（西语原声）「Texto original」\n1.5–2.1秒 米黄色机器（英语译音）「Machine translation」"
+    project = store.create(user, {"title":"本地硬字幕验收", "source":raw})
+    job, clip, shot = uid(), uid(), uid()
+    folder = store.root.parent / platforms.SOCKET_FILE.parent / "workbench-results" / clip
+    folder.mkdir(parents=True)
+    source = folder / "result.mp4"
+    subprocess.run(["ffmpeg", "-v", "error", "-f", "lavfi", "-i", "color=0x17232e:size=360x640:rate=24",
+                    "-f", "lavfi", "-i", "sine=frequency=620:sample_rate=48000", "-t", "4", "-c:v", "libx264",
+                    "-c:a", "aac", "-pix_fmt", "yuv420p", "-movflags", "+faststart", str(source)], check=True)
+    frozen = source.read_bytes()
+    spec = {"project":project["id"], "title":project["title"], "platform":"vidu", "account_label":"隔离",
+            "mode":"live", "model":"happywan", "input_mode":"source", "source_hash":auth.digest(raw), "revision":1,
+            "duration":4, "size":"480p", "budget":0, "shots":[{"id":shot, "raw":True, "prompt":raw, "timing":"原稿全文"}],
+            "refs":[]}
+    with store.db() as conn:
+        conn.execute("INSERT INTO jobs VALUES (?, ?, ?, ?, ?, ?, ?, 1)",
+                     (job, *store.principal(user), project["id"], pack(spec), uid(),
+                      pack([{"id":clip, "shot":shot, "sample":1, "state":"succeeded", "remote":[]}])))
+    base = f"/jobs/{job}/"
+    captions, status, media = (base + action + "/" + clip for action in ("subtitles", "subtitle-output", "media"))
+
+    def api(path, body=None, code=200, token=alice):
+        response = requests.request("GET" if body is None else "POST", origin + auth.API + path, json=body,
+                                    cookies={auth.LAN_SESSION:token},
+                                    headers={"Origin":origin, "X-Workbench-Context":auth.digest(token)})
+        assert response.status_code == code, (path, response.status_code, response.text[:160])
+        return response
+
+    def frame(video, position):
+        return subprocess.check_output(["ffmpeg", "-v", "error", "-ss", position, "-i", str(video),
+                                        "-frames:v", "1", "-f", "rawvideo", "-pix_fmt", "rgb24", "pipe:1"])
+
+    def brightness(image):
+        return sum(min(image[index:index + 3]) > 150 for index in range(0, len(image), 3))
+
+    def audio_packets(video):
+        command = ["ffprobe", "-v", "error", "-select_streams", "a:0", "-show_packets", "-show_data_hash", "sha256",
+                   "-show_entries", "packet=data_hash", "-of", "json", str(video)]
+        return [item["data_hash"] for item in json.loads(subprocess.check_output(command))["packets"]]
+
+    api(status, code=404, token=bob)
+    api(media + "?download=1", code=404, token=bob)
+    with sync_playwright() as playwright:
+        browser = playwright.chromium.launch(headless=True, args=["--no-sandbox"])
+        for mobile in (False, True):
+            device = "mobile" if mobile else "desktop"
+            context = browser.new_context(viewport={"width":390 if mobile else 1280, "height":880},
+                                          is_mobile=mobile, has_touch=mobile)
+            context.add_cookies([{"name":auth.LAN_SESSION, "value":alice, "domain":urlsplit(origin).hostname,
+                                  "path":auth.API, "httpOnly":True, "sameSite":"Strict"}])
+            context.route("**/*", lambda route: route.continue_() if route.request.url.startswith(origin + "/") else route.abort())
+            page = context.new_page()
+            requested_downloads = []
+            page.on("request", lambda request: requested_downloads.append(request.url) if "download=1" in request.url else None)
+            page.goto(origin + auth.PAGE + "#project=" + project["id"])
+            press = lambda locator: locator.tap() if mobile else locator.click()
+            cover = page.locator(".result-cover")
+            press(cover)
+            modal = page.locator("#media-dialog")
+            player = page.locator("#player")
+            toggle = modal.get_by_role("button", name="字幕", exact=True)
+            press(toggle)
+            editor = modal.locator("#subtitle-editor")
+            expect(editor.locator("#subtitle-timing")).not_to_have_attribute("open")
+            expect(editor.locator("#subtitle-import")).to_have_count(0)
+            if mobile:
+                press(editor.get_by_role("button", name="从脚本提取"))
+            first = editor.get_by_role("textbox", name="第 1 条字幕正文")
+            first.fill("ORIGINAL CAPTION\nSECOND LINE")
+            save = editor.get_by_role("button", name="保存字幕")
+            with page.expect_response(lambda response: response.url.endswith(captions) and response.request.method == "POST") as saved:
+                press(save)
+            version = saved.value.json()["revision"]
+            assert saved.value.json()["output"]["state"] in {"processing", "ready"}
+            expect(player).to_have_attribute("src", auth.API + media + "?subtitled=" + str(version), timeout=15000)
+            assert not requested_downloads
+            hardened = store.root / ("qa-" + device + ".mp4")
+            hardened.write_bytes(api(media + "?subtitled=" + str(version)).content)
+            original_ink = frame(hardened, "0.8")
+            assert brightness(original_ink) > 150
+            assert brightness(frame(hardened, "2.8")) == 0
+            assert audio_packets(hardened) == audio_packets(source) and audio_packets(source)
+            video_info = subprocess.check_output(["ffprobe", "-v", "error", "-select_streams", "v:0", "-show_entries",
+                                                 "stream=width,height,duration", "-of", "json", str(hardened)])
+            assert json.loads(video_info)["streams"][0] == {"width":360, "height":640, "duration":"4.000000"}
+            player.evaluate("(video) => {video.pause(); video.currentTime = .8;}")
+            page.wait_for_function("!document.getElementById('player').seeking")
+            expect(page.locator("#subtitle-paint")).to_be_hidden()
+            if evidence:
+                modal.screenshot(path=evidence / f"{device}-subtitle-burned.png")
+            press(modal.get_by_role("button", name="关闭"))
+            press(cover)
+            expect(player).to_have_attribute("src", auth.API + media + "?subtitled=" + str(version))
+            modal.get_by_role("checkbox", name="显示字幕").uncheck()
+            expect(player).to_have_attribute("src", auth.API + media)
+            with page.expect_download() as received:
+                press(modal.get_by_role("link", name="下载成片"))
+            assert received.value.path().read_bytes() == hardened.read_bytes()
+            press(toggle)
+            expect(first).to_have_value("ORIGINAL CAPTION\nSECOND LINE")
+            first.fill("EDITED")
+            modal.get_by_role("checkbox", name="显示字幕").check()
+            press(save)
+            expect(player).to_have_attribute("src", auth.API + media + "?subtitled=" + str(version + 1), timeout=15000)
+            api(media + "?subtitled=" + str(version), code=409)
+            press(modal.get_by_role("button", name="关闭"))
+            with page.expect_download() as received:
+                press(page.locator("#jobs").get_by_role("link", name="下载", exact=True))
+            updated = received.value.path()
+            assert frame(updated, "0.8") != original_ink and audio_packets(updated) == audio_packets(source)
+            press(cover)
+            press(toggle)
+            expect(first).to_have_value("EDITED")
+            page.once("dialog", lambda confirmation: confirmation.accept())
+            press(editor.get_by_role("button", name="清空字幕"))
+            press(save)
+            expect(player).to_have_attribute("src", auth.API + media)
+            with page.expect_download() as received:
+                press(modal.get_by_role("link", name="下载成片"))
+            assert received.value.path().read_bytes() == frozen == source.read_bytes()
+            context.close()
+        browser.close()
+
+    original_cues = subtitles.from_manuscript(raw)
+    stored = api(captions).json()
+    with patch.object(subtitles, "burn_video", side_effect=WorkbenchError("隔离压制失败", 422)):
+        api(captions, {"revision":stored["revision"], "cues":original_cues, "style":subtitles.PORTRAIT_STYLE})
+        store.subtitle_queue.join()
+        assert api(status).json()["state"] == "failed"
+        api(media + "?download=1", code=422)
+    assert api(status, {"retry":True}).json()["state"] == "processing"
+    store.subtitle_queue.join()
+    assert api(status).json()["state"] == "ready"
+    old_revision = api(captions).json()["revision"]
+    queued, release = threading.Event(), threading.Event()
+    burn = subtitles.burn_video
+
+    def defer_old(source_path, temp, cues, style):
+        if cues[0]["text"] == "QUEUED OLD":
+            queued.set()
+            assert release.wait(10)
+        return burn(source_path, temp, cues, style)
+
+    with patch.object(subtitles, "burn_video", side_effect=defer_old):
+        try:
+            first = [{"start":400, "end":1400, "text":"QUEUED OLD"}]
+            second = [{"start":1400, "end":2100, "text":"LATEST OVERLAY"}]
+            first_revision = api(captions, {"revision":old_revision, "cues":first}).json()["revision"]
+            assert queued.wait(10)
+            second_revision = api(captions, {"revision":first_revision, "cues":second}).json()["revision"]
+            api(media + "?download=1", code=409)
+        finally:
+            release.set()
+        store.subtitle_queue.join()
+    assert api(status).json() == {"state":"ready", "revision":second_revision}
+    api(media + "?subtitled=" + str(first_revision), code=409)
+    latest = store.root / "qa-latest.mp4"
+    latest.write_bytes(api(media + "?download=1").content)
+    assert brightness(frame(latest, "0.8")) == 0 and brightness(frame(latest, "1.8")) > 100
+    assert source.read_bytes() == frozen
+    print("PASS hard subtitles on save, actual desktop/mobile MP4 downloads, frames, copied audio, revisions, clear and retry")
+
+
 def main():
     validate_contract()
     accept_analysis_adapter()
@@ -1884,7 +2044,9 @@ def main():
                     accept_ai_and_projects(origin, store, alice, bob, video, calls)
                     accept_dialog_icons(origin, store, evidence)
                     def duration_probe(command, **kwargs):
-                        assert command[0] == "ffprobe" and "format=duration" in command, "subtitle audio processing is disabled"
+                        allowed = (command[0] == "ffprobe" and ("format=duration" in command or "-show_streams" in command)
+                                   or command[0] == "ffmpeg" and "ass=track.ass" in command and "copy" in command)
+                        assert allowed, "only video metadata and subtitle burn-in are allowed"
                         return subprocess.run(command, **kwargs)
 
                     process_guard = SimpleNamespace(**(vars(subprocess) | {"run":duration_probe}))
@@ -1893,6 +2055,7 @@ def main():
                         accept_source_files_and_direct(origin, store, alice, bob, evidence, calls)
                         accept_generation_batches(origin, store, alice, bob, evidence, calls)
                     accept_collections(origin, store, evidence, calls)
+                    accept_burned_subtitles(origin, store, evidence)
                     accept_browser(origin, video, evidence)
                     accept_project_icons(origin, evidence)
                 finally:

@@ -1,5 +1,6 @@
 """Extract submitted script cues and validate saved subtitle tracks."""
 
+import json
 import re
 import subprocess
 from decimal import Decimal, InvalidOperation
@@ -140,3 +141,80 @@ def validate(cues, duration):
     if size > MAX_TEXT_BYTES:
         raise WorkbenchError("字幕文字总量超过 160 KB", 422)
     return sorted(result, key=lambda cue: cue["start"])
+
+
+def ass_time(ms):
+    ticks = (ms + 5) // 10
+    return f"{ticks // 360000}:{ticks // 6000 % 60:02}:{ticks // 100 % 60:02}.{ticks % 100:02}"
+
+
+def ass_track(cues, styling, width, height):
+    portrait = styling["layout"] == "portrait"
+    if portrait:
+        play_x, play_y = 720, round(720 * height / width)
+        x, y = styling["x"], round(styling["y"] * play_y / 1280)
+        font, bold, stroke, outline, shadow, align = "Arial", -1, "0F0F0F", 2.5, 0.6, 5
+    else:
+        scale = min(width / 1080, height / 1920)
+        play_x, play_y = round(width / scale), round(height / scale)
+        x, y = round(styling["x"] * play_x / 1080), round(styling["y"] * play_y / 1920)
+        font, bold, stroke, outline, shadow, align = "Arial Unicode MS", 0, "000000", 4, 0, 2
+    lines = ["[Script Info]", "ScriptType: v4.00+", f"PlayResX: {play_x}", f"PlayResY: {play_y}",
+             "WrapStyle: 2", "ScaledBorderAndShadow: yes", "", "[V4+ Styles]",
+             "Format: Name, Fontname, Fontsize, PrimaryColour, SecondaryColour, OutlineColour, BackColour, "
+             "Bold, Italic, Underline, StrikeOut, ScaleX, ScaleY, Spacing, Angle, BorderStyle, "
+             "Outline, Shadow, Alignment, MarginL, MarginR, MarginV, Encoding"]
+    for name, field in (("Human", "color"), ("Machine", "machine_color")):
+        color = styling[field]
+        bgr = color[5:7] + color[3:5] + color[1:3]
+        lines.append(f"Style: {name},{font},{styling['size']},&H00{bgr},&H00FFFFFF,&H00{stroke},&H00{stroke},"
+                     f"{bold},0,0,0,100,100,0,0,1,{outline},{shadow},{align},0,0,0,1")
+    lines.extend(("", "[Events]", "Format: Layer, Start, End, Style, Name, MarginL, MarginR, MarginV, Effect, Text"))
+    for cue in cues:
+        speaker = "Machine" if cue["speaker"] == "machine" else "Human"
+        start, end = ass_time(cue["start"]), ass_time(cue["end"])
+        if start == end:
+            end = ass_time(cue["end"] + 10)
+        position = rf"{{\an{align}\pos({x},{y})}}"
+        text = cue["text"].replace("\\", "\\\u2060").replace("{", r"\{").replace("}", r"\}")
+        if portrait:
+            lines.append(f"Dialogue: 0,{start},{end},{speaker},,0,0,0,,{position}" + text.replace("\n", r"\N"))
+        else:
+            rows = text.split("\n")
+            for index, row in enumerate(rows):
+                bottom = round(y - (len(rows) - index - 1) * styling["size"] * 1.12)
+                lines.append(f"Dialogue: 0,{start},{end},{speaker},,0,0,0,," + rf"{{\an2\pos({x},{bottom})}}" + row)
+    return "\n".join(lines) + "\n"
+
+
+def burn_video(source, folder, cues, styling):
+    try:
+        probe = subprocess.run(
+            ["ffprobe", "-v", "error", "-protocol_whitelist", "file", "-show_format", "-show_streams",
+             "-of", "json", str(source)], capture_output=True, timeout=8, check=True, text=True,
+        )
+        info = json.loads(probe.stdout)
+        stream = next(item for item in info["streams"] if item.get("codec_type") == "video")
+        width, height = stream["width"], stream["height"]
+        if width <= 0 or height <= 0:
+            raise ValueError("Missing frame dimensions")
+        rotation = next((side["rotation"] for side in stream.get("side_data_list", []) if "rotation" in side),
+                        stream.get("tags", {}).get("rotate", 0))
+        if abs(int(rotation)) % 180 == 90:
+            width, height = height, width
+        duration = Decimal(info["format"]["duration"])
+        cues = validate(cues, int(duration * 1000))
+        (folder / "track.ass").write_text(ass_track(cues, styling, width, height), encoding="utf-8")
+        pixel_format = "yuv420p" if width % 2 == 0 and height % 2 == 0 else "yuv444p"
+        subprocess.run(
+            ["ffmpeg", "-nostdin", "-v", "error", "-protocol_whitelist", "file", "-i", str(source),
+             "-map", "0:v:0", "-map", "0:a?", "-vf", "ass=track.ass", "-c:v", "libx264", "-threads", "2",
+             "-preset", "veryfast", "-crf", "17", "-pix_fmt", pixel_format, "-c:a", "copy",
+             "-movflags", "+faststart", "render.mp4"],
+            cwd=folder, capture_output=True, check=True, timeout=min(360, max(90, float(duration) * 5)),
+        )
+    except subprocess.TimeoutExpired as exc:
+        raise WorkbenchError("字幕压制超时，可以重试。", 504) from exc
+    except (OSError, subprocess.SubprocessError, ValueError, KeyError, TypeError, StopIteration, InvalidOperation) as exc:
+        raise WorkbenchError("本地字幕压制失败，请重试。原片和已保存字幕均已保留。", 422) from exc
+    return folder / "render.mp4"

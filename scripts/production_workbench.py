@@ -202,6 +202,10 @@ class Workbench:
         self.initialize_lock = threading.Lock()
         self.asset_lock = threading.RLock()
         self.thumbnail_lock = threading.Lock()
+        self.subtitle_lock = threading.Lock()
+        self.subtitle_queue = Queue()
+        self.subtitle_pending = {}
+        self.subtitle_worker = None
         self.source_import_slots = threading.BoundedSemaphore(2)
         self.worker_slots = threading.BoundedSemaphore(2)
         self.batch_queue = Queue()
@@ -2046,7 +2050,7 @@ class Workbench:
         spec = json.loads(job["spec"])
         shot = next((shot for shot in spec.get("shots", []) if shot["id"] == item["shot"]), None)
         revision = spec.get("revision")
-        unavailable = {"reason":"这份成片没有可核对的提交脚本或逐句时码，请导入字幕或手动添加。"}
+        unavailable = {"reason":"没有可核对的提交脚本或逐句时码，可手动添加字幕。"}
         if not shot:
             return unavailable
         mode = spec.get("input_mode")
@@ -2070,7 +2074,7 @@ class Workbench:
                              "speaker":"machine" if row["voice"]["kind"] == "device" else "person", "speaker_checked":False}
                             for row in timeline if row["voice"]]
                     if not cues:
-                        return {"reason":"这份成片对应的脚本段没有发声台词，可导入字幕或手动添加。"}
+                        return {"reason":"提交的脚本段没有发声台词，可手动添加字幕。"}
                     return {"revision":revision, "segment":part["number"], "cues":cues}
         cues = subtitles.from_manuscript(prompt)
         if cues:
@@ -2078,7 +2082,7 @@ class Workbench:
                     "snapshot_kind": "manuscript" if mode in {"source", "batch"} else "prompt",
                     "entry":shot["timing"] if mode == "batch" else None}
         if mode in {"source", "batch"}:
-            return {"reason":"本片使用确认时的原稿，但缺少可核对的逐句时码、语种或发声人，请导入字幕或手动添加。"}
+            return {"reason":"本片使用确认时的原稿，但缺少可核对的逐句时码、语种或发声人，可手动添加字幕。"}
         return unavailable
 
     def job_subtitles(self, user, key, item_id, body=None):
@@ -2102,7 +2106,80 @@ class Workbench:
             conn.execute("""INSERT INTO job_subtitles VALUES (?, ?, ?, ?, ?) ON CONFLICT(job, item)
                             DO UPDATE SET revision=excluded.revision, cues=excluded.cues, style=excluded.style""",
                          (key, item_id, revision + 1, pack(cues), pack(style)))
-        return {"revision":revision + 1}
+        output, _ = self.subtitle_output(user, key, item_id)
+        return {"revision":revision + 1, "output":output}
+
+    def subtitle_snapshot(self, user, key, item_id):
+        media = self.job_media(user, key, item_id)
+        with self.db() as conn:
+            self.completed_job(conn, user, key, item_id)
+            row = conn.execute("SELECT revision, cues, style FROM job_subtitles WHERE job=? AND item=?",
+                               (key, item_id)).fetchone()
+        cues = json.loads(row["cues"]) if row else []
+        if not cues:
+            return media, row["revision"] if row else 0, None, [], None
+        style = subtitles.style(json.loads(row["style"]) if row["style"] else None)
+        stat = media[0].stat()
+        fingerprint = auth.digest(pack(["hard-subtitles-v1", key, item_id, row["revision"], row["cues"], row["style"],
+                                        str(media[0]), stat.st_dev, stat.st_ino, stat.st_size, stat.st_mtime_ns]))
+        return media, row["revision"], fingerprint, cues, style
+
+    def subtitle_output(self, user, key, item_id, retry=False):
+        media, revision, fingerprint, cues, style = self.subtitle_snapshot(user, key, item_id)
+        if not cues:
+            return {"state":"original", "revision":revision}, media
+        target = self.root / "results" / (fingerprint + ".subtitled.mp4")
+        with self.subtitle_lock:
+            if platforms.result_file(target):
+                return {"state":"ready", "revision":revision}, (target, media[1], media[2])
+            slot = (key, item_id)
+            pending = self.subtitle_pending.get(slot)
+            if pending and pending[0] == fingerprint and not (retry and pending[1]):
+                error = pending[1]
+                return {"state":"failed" if error else "processing", "revision":revision, "error":error}, None
+            if self.subtitle_worker is None:
+                self.subtitle_worker = threading.Thread(target=self.run_subtitle_queue, name="production-subtitles", daemon=True)
+                self.subtitle_worker.start()
+            self.subtitle_pending[slot] = (fingerprint, "")
+            self.subtitle_queue.put((user, key, item_id, media[0], target, fingerprint, cues, style))
+        return {"state":"processing", "revision":revision}, None
+
+    def run_subtitle_queue(self):
+        while True:
+            user, key, item_id, source, target, fingerprint, cues, style = self.subtitle_queue.get()
+            slot = (key, item_id)
+            error = ""
+            try:
+                if self.subtitle_snapshot(user, key, item_id)[2] != fingerprint:
+                    continue
+                with tempfile.TemporaryDirectory(dir=target.parent, prefix="subtitle-") as folder:
+                    result = subtitles.burn_video(source, Path(folder), cues, style)
+                    if not platforms.result_file(result):
+                        raise WorkbenchError("压制没有生成可用的 MP4，请重试。", 422)
+                    if self.subtitle_snapshot(user, key, item_id)[2] == fingerprint:
+                        result.replace(target)
+            except WorkbenchError as exc:
+                error = str(exc)
+            except (OSError, sqlite3.Error, ValueError, KeyError):
+                error = "字幕压制失败，请重试。"
+            finally:
+                with self.subtitle_lock:
+                    if self.subtitle_pending.get(slot, (None, ""))[0] == fingerprint:
+                        if error:
+                            self.subtitle_pending[slot] = (fingerprint, error)
+                        else:
+                            self.subtitle_pending.pop(slot, None)
+                self.subtitle_queue.task_done()
+
+    def job_output_media(self, user, key, item_id, revision=None):
+        status, media = self.subtitle_output(user, key, item_id)
+        if revision is not None and revision != str(status["revision"]):
+            raise WorkbenchError("字幕版本已更新，请刷新成片后再试", 409)
+        if status["state"] == "failed":
+            raise WorkbenchError(status["error"], 422)
+        if not media:
+            raise WorkbenchError("正在压制字幕，请等完成后再下载", 409)
+        return media
 
     def job_media(self, user, key, item_id):
         with self.db() as conn:
@@ -2250,7 +2327,7 @@ def handle(handler, parsed, workbench, serve_file, render, directory):
         asset = re.fullmatch(r"/assets/([a-f0-9]{32})(?:/(thumbnail|preview|original|download|replace|visibility|product|delete))?", path)
         project = re.fullmatch(r"/projects/([a-f0-9]{32})(?:/(save|rewrite|restore|jobs|assets|source|source-preview|source-apply|happywan|happywan-edit|happywan-failures|vidu-studio|edit|delete|production|original))?", path)
         collection = re.fullmatch(r"/collections/([a-f0-9]{32})", path)
-        job = re.fullmatch(r"/jobs/([a-f0-9]{32})(?:/(advance|media|thumbnail|subtitles|retry)(?:/([a-f0-9]{32}))?)?", path)
+        job = re.fullmatch(r"/jobs/([a-f0-9]{32})(?:/(advance|media|thumbnail|subtitles|subtitle-output|retry)(?:/([a-f0-9]{32}))?)?", path)
         observation = re.fullmatch(r"/platform-status/((?:libtv-cli|jimeng|vidu)-[0-9]+)/refresh", path)
         if method in {"GET", "HEAD"}:
             if asset and asset[2] in {"thumbnail", "preview", "original", "download"}:
@@ -2262,8 +2339,12 @@ def handle(handler, parsed, workbench, serve_file, render, directory):
                                cache_control="private, no-store")
                 return True
             if job and job[3] and job[2] in {"media", "thumbnail"}:
-                load = workbench.job_poster if job[2] == "thumbnail" else workbench.job_media
-                file, mime, name = load(user, job[1], job[3])
+                if job[2] == "thumbnail":
+                    file, mime, name = workbench.job_poster(user, job[1], job[3])
+                elif params.get("download") == "1" or "subtitled" in params:
+                    file, mime, name = workbench.job_output_media(user, job[1], job[3], params.get("subtitled"))
+                else:
+                    file, mime, name = workbench.job_media(user, job[1], job[3])
                 serve_file(handler, file, mime, name, file.stat().st_size,
                            download=job[2] == "media" and params.get("download") == "1",
                            cache_control="private, no-store")
@@ -2303,6 +2384,8 @@ def handle(handler, parsed, workbench, serve_file, render, directory):
                 result = workbench.project_details(user, project[1])
             elif job and job[2] == "subtitles" and job[3]:
                 result = workbench.job_subtitles(user, job[1], job[3])
+            elif job and job[2] == "subtitle-output" and job[3]:
+                result, _ = workbench.subtitle_output(user, job[1], job[3])
             elif job and job[2] is None:
                 with workbench.db() as conn:
                     result = workbench.job_view(workbench.job(conn, user, job[1]))
@@ -2379,6 +2462,10 @@ def handle(handler, parsed, workbench, serve_file, render, directory):
                     result = workbench.confirm(user, body)
                 elif job and job[2] == "subtitles" and job[3]:
                     result = workbench.job_subtitles(user, job[1], job[3], body)
+                elif job and job[2] == "subtitle-output" and job[3]:
+                    if body.get("retry") is not True:
+                        raise WorkbenchError("请明确重试字幕压制", 422)
+                    result, _ = workbench.subtitle_output(user, job[1], job[3], retry=True)
                 elif job and job[2] == "advance" and not job[3]:
                     result = workbench.advance(user, job[1])
                 elif job and job[2] == "retry" and job[3]:

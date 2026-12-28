@@ -7,7 +7,7 @@
   const layout = window.productionSubtitleLayout;
   const styleFields = ["x", "y", "size", "color", "machine_color"];
   const styleInput = key => $(key.replace("_", "-"));
-  const timingLabels = {script:"脚本预估", audio:"历史保存时码", manual:"手动校对", imported:"导入时码"};
+  const timingLabels = {script:"脚本预估", audio:"历史保存时码", manual:"手动校对", imported:"历史保存时码"};
   const encoder = new TextEncoder();
   const byStart = cues => [...cues].sort((a, b) => a.start - b.start);
   const seconds = ms => (ms / 1000).toFixed(3).replace(/\.?0+$/, "");
@@ -16,41 +16,6 @@
     return groups.map(value => String(value).padStart(2, "0")).join(":") + separator + String(ms % 1000).padStart(3, "0");
   };
   const escapeVtt = text => text.replace(/[&<>]/g, char => ({"&":"&amp;", "<":"&lt;", ">":"&gt;"})[char]);
-
-  function timecode(value, vtt) {
-    const result = value.match(vtt ? /^(?:(\d{2,}):)?([0-5]\d):([0-5]\d)\.(\d{3})$/ :
-      /^(\d{2,}):([0-5]\d):([0-5]\d)[,.](\d{3})$/);
-    if (!result) throw new Error("时间戳格式无效");
-    return (((Number(result[1] || 0) * 60 + Number(result[2])) * 60 + Number(result[3])) * 1000) + Number(result[4]);
-  }
-
-  function parse(text, extension) {
-    text = text.replace(/^\uFEFF/, "").replace(/\r\n?/g, "\n");
-    const vtt = extension === "vtt";
-    if (vtt) {
-      const header = /^WEBVTT(?:[ \t].*)?\n(?:[^\n]+\n)*?[ \t]*\n/.exec(text);
-      if (!header || header[0].includes("-->")) throw new Error("WebVTT 文件须以 WEBVTT 开头，并在头部后留空行");
-      text = text.slice(header[0].length);
-    }
-    text = text.replace(/^\n+|\n+$/g, "");
-    const entities = {amp:"&", lt:"<", gt:">", nbsp:"\u00a0", lrm:"\u200e", rlm:"\u200f"};
-    const cues = [];
-    for (const block of text.split(/\n(?:[ \t]*\n)+/)) {
-      const lines = block.split("\n");
-      if (vtt && /^(?:NOTE(?:[ \t]|$)|STYLE$|REGION$)/.test(lines[0])) continue;
-      if (!lines[0].includes("-->") && (vtt || /^\d+$/.test(lines[0].trim()))) lines.shift();
-      try {
-        const times = /^\s*(\S+)\s+-->\s+(\S+)(?:[ \t]+.*)?$/.exec(lines.shift() || "");
-        if (!times) throw new Error("缺少开始或结束时间");
-        const content = lines.map(line => line === "\u00a0" ? "" : line).join("\n");
-        cues.push({start:timecode(times[1], vtt), end:timecode(times[2], vtt),
-          text:vtt ? content.replace(/&(amp|lt|gt|nbsp|lrm|rlm);/g, (_, name) => entities[name]) : content, timing:"imported"});
-      } catch (error) {
-        throw new Error("第 " + (cues.length + 1) + " 条字幕：" + error.message);
-      }
-    }
-    return byStart(cues);
-  }
 
   function checkTrack(cues, duration) {
     if (cues.length > maxCues) throw new Error("每份成片最多保存 500 条字幕");
@@ -106,7 +71,7 @@
     ].join("\n");
   }
 
-  window.createProductionSubtitles = (player, api) => {
+  window.createProductionSubtitles = (player, api, presentation, onSaved) => {
     const dialog = player.closest("dialog");
     const frame = document.getElementById("player-frame");
     let state, track, duration = 0, nextFrame, nativeFullscreen = false;
@@ -160,7 +125,7 @@
       for (const cue of preview) {
         if (cue.text.trim()) track.addCue(new VTTCue(cue.start / 1000, cue.end / 1000, escapeVtt(cue.text)));
       }
-      track.mode = preview.length && $("visible").checked ? (nativeFullscreen ? "showing" : "hidden") : "disabled";
+      track.mode = preview.length && $("visible").checked && !state?.burned ? (nativeFullscreen ? "showing" : "hidden") : "disabled";
     }
 
     function paint() {
@@ -168,7 +133,7 @@
       const cues = state?.preview?.filter(cue => cue.start <= now && now < cue.end) || [];
       const paintbox = $("paint");
       const text = $("overlay");
-      paintbox.hidden = nativeFullscreen || !$("visible").checked || !cues.length || !player.videoWidth;
+      paintbox.hidden = nativeFullscreen || !$("visible").checked || state?.burned || !cues.length || !player.videoWidth;
       if (paintbox.hidden) {
         text.textContent = "";
         return;
@@ -206,17 +171,18 @@
     function updateButtons() {
       const count = state?.cues.length || 0;
       const ready = state?.ready && duration > 0;
-      $("state").textContent = !state?.ready ? "正在读取或等待重试" :
-        (dirty() ? "尚未保存" : state.revision ? "已保存" : "无字幕") + " · " + count + " 条";
+      $("state").textContent = !state?.ready ? "" : dirty() ? "尚未保存" : state.revision ? "已保存" : "";
       $("display").hidden = !count;
-      $("import").disabled = !ready || state.importing;
-      $("extract").disabled = !ready || !state.source?.cues?.length || state.importing;
+      $("extract").disabled = !ready || !state.source?.cues?.length;
       $("add").disabled = !ready || count >= maxCues;
-      $("save").disabled = !ready || !dirty() || state.saving || state.importing;
+      $("save").disabled = !ready || !dirty() || state.saving;
       $("earlier").disabled = $("later").disabled = !ready || !count;
+      $("clear").disabled = !ready || !count;
       $("srt").disabled = $("vtt").disabled = $("ass").disabled = !count;
       for (const field of styleFields) styleInput(field).disabled = !ready;
       $("default-style").disabled = $("portrait-style").disabled = !ready;
+      if (state) presentation({visible:$("visible").checked, editing:!$("editor").hidden && (state.editing || dirty()),
+        revision:state.revision});
     }
 
     function updateTimes(typing) {
@@ -254,7 +220,12 @@
         time.type = "button";
         cueLabel(time, cue);
         time.setAttribute("aria-label", "跳转第 " + (index + 1) + " 条字幕");
-        time.onclick = () => { if (select(cue) && duration) player.currentTime = cue.start / 1000; };
+        time.onclick = () => {
+          if (select(cue) && duration) {
+            $("timing").open = true;
+            player.currentTime = cue.start / 1000;
+          }
+        };
         const remove = document.createElement("button");
         remove.type = "button";
         remove.textContent = "删除";
@@ -370,11 +341,10 @@
       if (!source?.cues?.length || !duration) return;
       if (!automatic && (state.cues.length || dirty()) && !window.confirm("用脚本台词替换当前字幕草稿？保存后才会更新已保存轨道。")) return;
       const cues = fitted(source.cues);
-      if (!cues.length) return showMessage("脚本台词均落在成片时长之外，可导入字幕或手动添加。", true);
+      if (!cues.length) return showMessage("脚本台词均落在成片时长之外，可手动添加。", true);
       replace(cues);
       const adjusted = cues.length < source.cues.length || source.cues.some(cue => cue.end > duration);
-      showMessage("已从提交的脚本提取 " + cues.length + " 条台词，时间为脚本预估。"
-        + (adjusted ? "已裁齐片尾，片外台词未加入。" : "") + " 可手动校时。");
+      showMessage(adjusted ? "末尾已按成片时长裁齐，片外台词未加入。" : "");
     }
 
     function maybeExtract() {
@@ -395,12 +365,10 @@
         session.saved = snapshot();
         writeStyle();
         const source = result.source;
-        if (source?.source_version) {
-          const label = source.snapshot_kind === "prompt" ? "历史提示词快照 " : "原稿版本 ";
-          $("source").textContent = "提交来源：" + label + source.source_version + (source.entry ? " · " + source.entry : "");
-        } else if (source?.cues?.length) {
-          $("source").textContent = "提交来源：脚本版本 " + source.revision + " · 第 " + source.segment + " 段";
-        } else $("source").textContent = source?.reason || "";
+        $("source").hidden = !source?.reason || Boolean(source?.cues?.length || session.cues.length);
+        $("source").textContent = source?.reason || "";
+        $("extract").title = source?.source_version ? "提交时的文案 " + source.source_version
+          : source?.cues?.length ? "脚本版本 " + source.revision + " · 第 " + source.segment + " 段" : "";
         $("visible").checked = true;
         draw();
         maybeExtract();
@@ -424,8 +392,8 @@
       $("toggle").setAttribute("aria-expanded", "false");
       $("editor").hidden = true;
       $("style").open = false;
+      $("timing").open = false;
       dialog.removeAttribute("data-subtitle-editor");
-      $("file").value = "";
       $("source").textContent = "";
       showMessage("");
       draw();
@@ -491,42 +459,15 @@
       $("editor").hidden = !show;
       $("toggle").setAttribute("aria-expanded", String(show));
       dialog.toggleAttribute("data-subtitle-editor", show);
+      if (state) state.editing = show;
       if (show) maybeExtract();
+      updateButtons();
     };
-    $("visible").onchange = applyTrack;
+    $("visible").onchange = () => { updateButtons(); applyTrack(); };
     $("retry").onclick = () => load(state);
     $("extract").onclick = () => extract();
-    $("import").onclick = () => $("file").click();
-    $("file").onchange = async () => {
-      const session = state;
-      const file = $("file").files[0];
-      $("file").value = "";
-      if (!file || !session?.ready) return;
-      session.importing = true;
-      updateButtons();
-      try {
-        const extension = file.name.split(".").at(-1).toLowerCase();
-        if (!["srt", "vtt"].includes(extension)) throw new Error("请选择 .srt 或 .vtt 文件");
-        if (file.size > maxBytes * 4) throw new Error("字幕文件过大");
-        const bytes = new Uint8Array(await file.arrayBuffer());
-        if (state !== session) return;
-        const encoding = bytes[0] === 255 && bytes[1] === 254 ? "utf-16le"
-          : bytes[0] === 254 && bytes[1] === 255 ? "utf-16be" : "utf-8";
-        let text;
-        try { text = new TextDecoder(encoding, {fatal:true}).decode(bytes); }
-        catch { throw new Error("无法读取字幕编码，请另存为 UTF-8 后导入"); }
-        const cues = parse(text, extension);
-        if (!cues.length) throw new Error("文件没有可导入的字幕");
-        checkTrack(cues, duration);
-        if ((session.cues.length || dirty()) && !window.confirm("用导入文件替换当前字幕草稿？保存后才会更新已保存轨道。")) return;
-        replace(cues);
-        showMessage("已导入 " + cues.length + " 条字幕。");
-      } catch (error) {
-        if (state === session) showMessage("导入失败，已保留当前字幕。" + error.message, true);
-      } finally {
-        session.importing = false;
-        if (state === session) updateButtons();
-      }
+    $("clear").onclick = () => {
+      if (window.confirm("清空当前字幕草稿？保存后成片会恢复为原片。")) replace([]);
     };
     $("add").onclick = () => {
       if (state.invalid) return $(state.invalid).focus();
@@ -627,7 +568,9 @@
         if (state !== session) return;
         session.revision = result.revision;
         session.saved = signature(cues, style);
-        showMessage("字幕已保存。");
+        session.editing = false;
+        showMessage("");
+        onSaved(result.output);
       } catch (error) {
         if (state === session && error.name !== "AbortError") showMessage(error.message, true);
       } finally {
@@ -678,6 +621,11 @@
     window.addEventListener("beforeunload", event => {
       if (dirty()) { event.preventDefault(); event.returnValue = ""; }
     });
-    return {open, reset, canClose: () => !dirty() || window.confirm("字幕还有未保存的修改，放弃修改并关闭？")};
+    return {open, reset, setBurned(value) {
+      if (state && Boolean(state.burned) !== value) {
+        state.burned = value;
+        applyTrack();
+      }
+    }, canClose: () => !dirty() || window.confirm("字幕还有未保存的修改，放弃修改并关闭？")};
   };
 })();

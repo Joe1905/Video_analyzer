@@ -15,7 +15,7 @@
   let view = "library", activeShot = "", stageChoice = "";
   let batches = [], activeBatch;
   let happywanTarget, happywanEdit, happywanVideo = "", happywanRefs = [];
-  let mediaTrigger;
+  let mediaTrigger, resultPreview;
   let studioRefs = [], studioDraft, studioEpoch = 0;
   let platformDirectory = [], platformFocus = "libtv";
   let libtvAuthorizationSlot;
@@ -101,7 +101,13 @@
     }
     return value;
   }
-  const subtitleEditor = window.createProductionSubtitles($("player"), api);
+  const subtitleEditor = window.createProductionSubtitles($("player"), api, preference => {
+    if (!resultPreview) return;
+    resultPreview.preference = preference;
+    syncResultVideo(resultPreview);
+  }, output => {
+    if (resultPreview && output) applySubtitleOutput(resultPreview, output);
+  });
   async function run(work, control) {
     if (control) control.disabled = true;
     message();
@@ -1910,6 +1916,10 @@
           link.href = uri + "?download=1";
           const title = (spec.mode === "mock" ? "模拟成片" : "平台成片") + " · " + label;
           const captionPath = "/jobs/" + job.id + "/subtitles/" + item.id;
+          link.onclick = event => {
+            event.preventDefault();
+            run(() => downloadResult(link.href, outputPath(captionPath)));
+          };
           const openResult = trigger => preview(title, "video", uri, link.href, trigger, captionPath);
           const cover = button("", () => openResult(cover));
           cover.className = "result-cover";
@@ -1959,8 +1969,71 @@
     if (workspace !== app || current !== renderId()) return;
     setRenderJobs(renderJobs().map(job => job.id === id ? value : job));
   }
+  const outputPath = captions => captions.replace("/subtitles/", "/subtitle-output/");
+  function syncResultVideo(session) {
+    const {output, preference} = session;
+    const rendered = output?.state === "ready" && preference.visible && !preference.editing;
+    const video = $("player");
+    const desired = rendered ? session.src + "?subtitled=" + output.revision : session.src;
+    const mismatched = !preference.editing && output?.revision > preference.revision;
+    subtitleEditor.setBurned(Boolean(rendered || mismatched));
+    if (video.getAttribute("src") === desired) return;
+    const position = video.currentTime;
+    const autoplay = !video.paused;
+    video.addEventListener("loadedmetadata", () => {
+      if (session !== resultPreview || video.getAttribute("src") !== desired) return;
+      video.currentTime = Math.min(position, Math.max(0, video.duration - .002));
+      if (autoplay) video.play().catch(() => {});
+    }, {once:true});
+    video.src = desired;
+  }
+  function applySubtitleOutput(session, output) {
+    if (session !== resultPreview || (output.revision ?? 0) < (session.output?.revision ?? 0)) return;
+    session.output = output;
+    const status = $("subtitle-output-state");
+    status.textContent = output.state === "processing" ? "正在压制字幕，完成后可下载。"
+      : output.state === "ready" ? "硬字幕成片已就绪" : output.error || "";
+    status.hidden = !status.textContent;
+    $("subtitle-output-retry").hidden = output.state !== "failed";
+    $("download").setAttribute("aria-disabled", String(output.state === "processing" || output.state === "failed"));
+    syncResultVideo(session);
+  }
+  async function refreshSubtitleOutput(session, retry = false) {
+    const request = ++session.request;
+    try {
+      const output = await api(session.path, retry ? {retry:true} : undefined);
+      if (request === session.request) applySubtitleOutput(session, output);
+    } catch (error) {
+      if (session !== resultPreview || request !== session.request || error.name === "AbortError") return;
+      $("subtitle-output-state").textContent = error.message;
+      $("subtitle-output-state").hidden = false;
+    }
+  }
+  async function downloadResult(href, path) {
+    const workspace = app;
+    const scope = renderId();
+    const status = await api(path);
+    if (workspace !== app || scope !== renderId()) return;
+    if (status.state === "processing" || status.state === "failed") {
+      if (resultPreview?.path === path) applySubtitleOutput(resultPreview, status);
+      else message(status.error || "字幕正在压制，完成后可下载。进度可在成片弹窗查看。", Boolean(status.error));
+      return;
+    }
+    const download = node("a");
+    download.href = href;
+    download.download = "";
+    document.body.append(download);
+    download.click();
+    download.remove();
+  }
   function preview(title, kind, src, download, trigger, captionPath) {
     const dialog = $("media-dialog");
+    if (captionPath) {
+      resultPreview = {src, path:outputPath(captionPath), preference:{visible:true, editing:false}, request:0};
+      const session = resultPreview;
+      refreshSubtitleOutput(session);
+      session.poll = setInterval(() => refreshSubtitleOutput(session), 1700);
+    }
     dialog.toggleAttribute("data-result", Boolean(trigger));
     mediaTrigger = trigger?.dataset.resultFocus;
     $("media-title").textContent = title;
@@ -1973,12 +2046,20 @@
     $("download").hidden = !download;
     $("download").textContent = trigger ? "下载成片" : "下载原件";
     if (download) $("download").href = download;
+    $("download").onclick = captionPath ? event => {
+      event.preventDefault();
+      if (resultPreview) run(() => downloadResult(download, outputPath(captionPath)));
+    } : null;
     subtitleEditor.open(captionPath);
     openDialog("media-dialog");
     dialog.scrollTop = 0;
     if (trigger) $("player").play().catch(() => { /* The native play control remains available. */ });
   }
   function stopPreview(restoreFocus) {
+    if (resultPreview) clearInterval(resultPreview.poll);
+    resultPreview = undefined;
+    $("subtitle-output-state").hidden = $("subtitle-output-retry").hidden = true;
+    $("download").removeAttribute("aria-disabled");
     subtitleEditor.reset();
     $("player").pause();
     $("player").removeAttribute("src");
@@ -1996,6 +2077,9 @@
     $("media-dialog").close();
     stopPreview(restoreFocus);
   }
+  $("subtitle-output-retry").onclick = () => {
+    if (resultPreview) refreshSubtitleOutput(resultPreview, true);
+  };
   $("media-dialog").oncancel = event => { event.preventDefault(); closePreview(true); };
   $("media-dialog").onclose = () => {
     if (!$("media-dialog").open && ($("player").hasAttribute("src") || $("image-preview").hasAttribute("src"))) stopPreview(false);
