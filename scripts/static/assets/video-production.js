@@ -1293,15 +1293,13 @@
           image.alt = "";
           image.loading = "lazy";
           image.decoding = "async";
-          image.hidden = true;
           const fallback = node("span", "加载封面", "result-cover-fallback");
           fallback.setAttribute("aria-hidden", "true");
           image.onload = () => {
             cover.dataset.loaded = "true";
-            image.hidden = false;
             fallback.hidden = true;
           };
-          image.onerror = () => { fallback.textContent = "封面暂不可用"; };
+          image.onerror = () => { image.hidden = true; fallback.textContent = "封面暂不可用"; };
           image.src = base + "/jobs/" + job.id + "/thumbnail/" + item.id;
           const play = node("span", undefined, "asset-play");
           play.append(icon("play"));

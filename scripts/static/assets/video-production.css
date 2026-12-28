@@ -207,8 +207,9 @@ fieldset { border: 1px solid var(--rule); border-radius: 7px; padding: 5px 8px 8
 .result-summary { display: grid; justify-items: start; gap: 8px; }
 .result-cover { position: relative; display: grid; place-items: center; width: min(160px, 38vw); min-height: 74px; padding: 0; overflow: hidden; background: var(--stage); color: white; }
 .result-cover:hover { background: var(--stage); }
-.result-cover img { display: block; width: 100%; height: auto; max-height: 230px; object-fit: contain; }
-.result-cover-fallback { padding: 8px 4px 43px; font-size: 11px; }
+.result-cover img { display: block; grid-area: 1 / 1; width: 100%; height: auto; max-height: 230px; object-fit: contain; visibility: hidden; }
+.result-cover[data-loaded="true"] img { visibility: visible; }
+.result-cover-fallback { grid-area: 1 / 1; padding: 8px 4px 43px; font-size: 11px; }
 .result-cover:not([data-loaded="true"]) .asset-play { inset: auto auto 6px 50%; translate: -50% 0; }
 .job > p { margin-bottom: 5px; }
 .generation-account { display: flex; align-items: center; justify-content: space-between; gap: 5px; flex-wrap: wrap; font-size: 12px; padding: 5px 7px; border-radius: 6px; background: var(--surface); }

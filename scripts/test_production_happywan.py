@@ -700,6 +700,7 @@ def accept_manual_and_results(origin, store, alice, bob, evidence, calls):
 
             covers = page.locator(".result-cover")
             expect(covers).to_have_count(3)
+            covers.first.scroll_into_view_if_needed()
             expect(covers.first.locator("img")).to_be_visible()
             expect(covers.nth(1).locator("img")).to_be_visible()
             expect(covers.last).to_contain_text("封面暂不可用")
