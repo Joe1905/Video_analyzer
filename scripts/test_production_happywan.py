@@ -1138,7 +1138,7 @@ def accept_source_files_and_direct(origin, store, alice, bob, evidence, calls):
 
     before = list(calls)
     user = {"tenant":"feishu-lan", "subject":"alice"}
-    original = "  Escena inicial.\n0-1秒 Ana（西语原声）「¿Dónde está?»\n1-2秒 米黄色机器（英语播报）「Where is it?」\n原稿。  \n"
+    original = "  Escena inicial.\n0-1秒 Ana（西语原声）「¿Dónde está?」\n1-2秒 米黄色机器（英语播报）「Where is it?」\n原稿。  \n"
     long_titles = ["Isolation project " + "ExtraordinarilyLongTitle" * 3, "很长很长的中文视频项目" * 5]
     old = store.create(user, {"title":long_titles[0], "source":original})
     store.create(user, {"title":long_titles[1]})
