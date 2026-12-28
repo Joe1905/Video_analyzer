@@ -161,7 +161,8 @@ def serve(store):
                                            {"id":"bob", "subject":"bob", "name":"另一测试工作区", "avatarUrl":""}])
             if handled:
                 return
-            if parsed.path in {"/assets/video-production.css", "/assets/video-production.js"}:
+            if parsed.path in {"/assets/video-production.css", "/assets/video-production.js",
+                               "/assets/video-production-subtitles.js"}:
                 file = STATIC / "assets" / Path(parsed.path).name
                 payload = file.read_bytes()
                 self.send_response(200)
@@ -668,6 +669,86 @@ def accept_dialog_icons(origin, store, evidence):
     print("PASS 14 SVG close controls at original sizes, desktop keyboard, mobile taps, upload, image and mock authorization")
 
 
+def review_subtitles(page, press, cover, device, evidence):
+    from playwright.sync_api import expect
+
+    modal = page.locator("#media-dialog")
+    player = page.locator("#player")
+    editor = page.locator("#subtitle-editor")
+    toggle = page.get_by_role("button", name="字幕", exact=True)
+    press(toggle)
+    first = editor.get_by_role("textbox", name="第 1 条字幕正文")
+    second = editor.get_by_role("textbox", name="第 2 条字幕正文")
+    expect(first).to_have_value("A")
+    expect(second).to_have_value("B")
+    expect(page.locator("#subtitle-source")).to_contain_text("脚本版本 2 · 第 1 段")
+    press(editor.get_by_role("button", name="跳转第 1 条字幕"))
+    assert player.evaluate("(video) => video.currentTime < .05")
+    press(editor.get_by_role("button", name="开始延后 0.1 秒"))
+    expect(page.locator("#subtitle-start")).to_have_value("0.1")
+    page.locator("#subtitle-end").fill("0.05")
+    expect(page.locator("#subtitle-message")).to_contain_text("开始时间早于结束时间")
+    page.locator("#subtitle-end").fill("1.2")
+    slider = editor.get_by_role("slider", name="拖动开始时间")
+    slider.press("ArrowRight")
+    expect(page.locator("#subtitle-start")).to_have_value("0.101")
+    press(editor.get_by_role("button", name="整轨延后"))
+    expect(page.locator("#subtitle-start")).to_have_value("0.201")
+    press(editor.get_by_role("button", name="整轨提前"))
+    expect(page.locator("#subtitle-start")).to_have_value("0.101")
+    title = "你好\nHello & <mundo>\n\n¡Gracias! 🌍"
+    first.fill(title)
+    press(editor.get_by_role("button", name="添加字幕"))
+    assert editor.get_by_role("textbox").count() == 3
+    removable = next(row for row in editor.locator("#subtitle-cues li").all() if not row.locator("textarea").input_value())
+    press(removable.get_by_role("button", name="删除第"))
+    expect(editor.get_by_role("textbox")).to_have_count(2)
+    player.evaluate("(video) => { video.pause(); video.currentTime = .5; }")
+    page.wait_for_function("""() => Array.from(document.getElementById("player").textTracks[0].activeCues)
+                           .some(cue => cue.getCueAsHTML().textContent.includes("Hello & <mundo>"))""")
+    display = page.get_by_role("checkbox", name="显示字幕")
+    display.uncheck()
+    assert player.evaluate("(video) => video.textTracks[0].mode") == "disabled"
+    display.check()
+    page.wait_for_function("document.getElementById('player').textTracks[0].mode === 'showing'")
+    if evidence:
+        modal.screenshot(path=evidence / f"{device}-subtitles-editor.png")
+
+    file_input = page.locator("#subtitle-file")
+    file_input.set_input_files({"name":"bad.srt", "mimeType":"application/octet-stream",
+                                "buffer":b"1\n00:00:00,000 --> 00:01:00,000\noutside"})
+    expect(page.locator("#subtitle-message")).to_contain_text("导入失败，已保留当前字幕")
+    expect(first).to_have_value(title)
+    press(editor.get_by_role("button", name="保存字幕"))
+    expect(page.locator("#subtitle-state")).to_contain_text("已保存")
+    for extension in ("SRT", "VTT"):
+        with page.expect_download() as ready:
+            press(editor.get_by_role("button", name="导出 " + extension))
+        exported = ready.value.path().read_bytes()
+        assert "¡Gracias! 🌍" in exported.decode("utf-8") and b"00:00:00" in exported
+        page.once("dialog", lambda confirmation: confirmation.accept())
+        file_input.set_input_files({"name":"roundtrip." + extension.lower(), "mimeType":"application/octet-stream",
+                                    "buffer":exported})
+        expect(page.locator("#subtitle-message")).to_contain_text("已导入 2 条字幕")
+        expect(first).to_have_value(title)
+    first.fill("未保存的修改")
+    page.once("dialog", lambda confirmation: confirmation.dismiss())
+    press(modal.get_by_role("button", name="关闭"))
+    expect(first).to_have_value("未保存的修改")
+    page.once("dialog", lambda confirmation: confirmation.accept())
+    page.keyboard.press("Escape")
+    expect(modal).to_be_hidden()
+    assert player.evaluate("(video) => video.paused && !video.hasAttribute('src')")
+    press(cover)
+    press(toggle)
+    expect(first).to_have_value(title)
+    page.once("dialog", lambda confirmation: confirmation.dismiss())
+    press(editor.get_by_role("button", name="从脚本提取"))
+    expect(first).to_have_value(title)
+    press(toggle)
+    return title
+
+
 def accept_manual_and_results(origin, store, alice, bob, evidence, calls):
     from playwright.sync_api import expect, sync_playwright
 
@@ -683,6 +764,8 @@ def accept_manual_and_results(origin, store, alice, bob, evidence, calls):
     first.update(cut="transition", ending="测试接点")
     second = duplex()
     second["opening"] = first["ending"]
+    second["timeline"][0]["voice"]["text"] = "C"
+    second["timeline"][1]["voice"]["text"] = "D"
     script = {"format":happywan.FORMAT, "settings":settings, "manifest":[],
               "input":{"topic":"隔离验收", "mode":"topic", "use_source":False},
               "parts":happywan.validate([first, second], settings, [])}
@@ -695,7 +778,8 @@ def accept_manual_and_results(origin, store, alice, bob, evidence, calls):
         subprocess.run(["ffmpeg", "-v", "error", "-f", "lavfi", "-i", f"testsrc2=size={dimensions}:rate=12",
                         "-t", "38" if item == portrait else "4", "-c:v", "libx264", "-preset", "ultrafast",
                         "-pix_fmt", "yuv420p", "-movflags", "+faststart", str(folder / "result.mp4")], check=True)
-    shots = [{"id":item["id"], "timing":f"第 {item['number']} 段 · 38 秒"} for item in rendered]
+    shots = [{"id":item["id"], "timing":f"第 {item['number']} 段 · 38 秒", "raw":True, "prompt":item["text"]}
+             for item in rendered]
     spec = {"project":key, "title":project["title"], "platform":"vidu", "account_label":"隔离账号",
             "mode":"live", "revision":2, "model":"happywan", "duration":38, "budget":0, "shots":shots, "refs":[]}
     with store.db() as conn:
@@ -720,6 +804,11 @@ def accept_manual_and_results(origin, store, alice, bob, evidence, calls):
         assert call(thumb + portrait).content == frame.content
     call(thumb + portrait, status=404, token=bob)
     call(thumb + broken, status=404)
+    captions = f"/jobs/{job}/subtitles/"
+    assert [cue["text"] for cue in call(captions + broken).json()["source"]["cues"]] == ["C", "D"]
+    call(captions + portrait, status=404, token=bob)
+    call(captions + portrait, {"revision":0, "cues":[]}, 404, bob)
+    call(captions + portrait, {"revision":0, "cues":[{"start":0, "end":39000, "text":"超出片尾"}]}, 422)
     payload = {"base":2, "source_hash":source_hash, "segment":1, "text":rendered[0]["text"].replace("「A」", "「Hola」")}
     call(path + "/happywan-edit", payload, 404, bob)
     call(path + "/happywan-edit", payload | {"source_hash":"other"}, 409)
@@ -812,6 +901,11 @@ def accept_manual_and_results(origin, store, alice, bob, evidence, calls):
                 "href", f"{request_url}/jobs/{job}/media/{portrait}?download=1")
             if evidence:
                 modal.screenshot(path=evidence / f"{device}-result-player.png")
+            caption_text = review_subtitles(page, press, covers.first, device, evidence)
+            result = call(captions + portrait).json()
+            assert result["cues"][0] == {"start":101, "end":1200, "text":caption_text}
+            assert not call(captions + landscape).json()["cues"]
+            call(captions + portrait, {"revision":0, "cues":[]}, 409)
             if mobile:
                 press(modal.get_by_role("button", name="关闭"))
             else:
@@ -821,6 +915,7 @@ def accept_manual_and_results(origin, store, alice, bob, evidence, calls):
             press(page.get_by_role("button", name="预览成片", exact=True).nth(1))
             page.wait_for_function("document.getElementById('player').videoWidth > 0")
             assert player.evaluate("(video) => video.videoWidth > video.videoHeight")
+            assert player.evaluate("(video) => video.textTracks[0].mode") == "disabled"
             if evidence:
                 modal.screenshot(path=evidence / f"{device}-result-landscape.png")
             press(modal.get_by_role("button", name="关闭"))
@@ -843,9 +938,11 @@ def accept_manual_and_results(origin, store, alice, bob, evidence, calls):
                 assert player.evaluate("(video) => video.paused && !video.hasAttribute('src')")
                 expect(page.locator("#jobs .result-cover")).to_have_count(0)
             context.close()
+            with store.db() as conn:
+                conn.execute("DELETE FROM job_subtitles WHERE job=? AND item=?", (job, portrait))
         browser.close()
     assert calls == before, calls[len(before):]
-    print("PASS desktop/mobile manual edit without model calls, history, plan, private legacy result thumbnails and inline playback")
+    print("PASS desktop/mobile local edits, versioned script subtitles, sync, SRT/VTT round trips, privacy and inline playback")
 
 
 def main():

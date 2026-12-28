@@ -93,6 +93,7 @@
     }
     return value;
   }
+  const subtitleEditor = window.createProductionSubtitles($("player"), api);
   async function run(work, control) {
     if (control) control.disabled = true;
     message();
@@ -1292,7 +1293,8 @@
           const link = node("a", "下载", "button");
           link.href = uri + "?download=1";
           const title = (spec.mode === "mock" ? "模拟成片" : "平台成片") + " · " + label;
-          const openResult = trigger => preview(title, "video", uri, link.href, trigger);
+          const captionPath = "/jobs/" + job.id + "/subtitles/" + item.id;
+          const openResult = trigger => preview(title, "video", uri, link.href, trigger, captionPath);
           const cover = button("", () => openResult(cover));
           cover.className = "result-cover";
           cover.dataset.resultFocus = item.id + "-cover";
@@ -1336,7 +1338,7 @@
     jobs = jobs.map(job => job.id === id ? value : job);
     drawJobs();
   }
-  function preview(title, kind, src, download, trigger) {
+  function preview(title, kind, src, download, trigger, captionPath) {
     const dialog = $("media-dialog");
     dialog.toggleAttribute("data-result", Boolean(trigger));
     mediaTrigger = trigger?.dataset.resultFocus;
@@ -1348,10 +1350,13 @@
     $("download").hidden = !download;
     $("download").textContent = trigger ? "下载成片" : "下载原件";
     if (download) $("download").href = download;
+    subtitleEditor.open(captionPath);
     openDialog("media-dialog");
+    dialog.scrollTop = 0;
     if (trigger) $("player").play().catch(() => { /* The native play control remains available. */ });
   }
   function stopPreview(restoreFocus) {
+    subtitleEditor.reset();
     $("player").pause();
     $("player").removeAttribute("src");
     $("player").load();
@@ -1364,6 +1369,7 @@
   }
   function closePreview(restoreFocus = false) {
     if (!$("media-dialog").open) return;
+    if (restoreFocus && !subtitleEditor.canClose()) return;
     $("media-dialog").close();
     stopPreview(restoreFocus);
   }

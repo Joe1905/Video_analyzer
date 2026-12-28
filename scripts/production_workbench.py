@@ -17,6 +17,7 @@ from urllib.parse import parse_qs
 from production_auth import API, PAGE, SESSION, STATE, WorkbenchError
 import production_auth as auth
 import production_happywan as happywan
+import production_subtitles as subtitles
 import production_vidu_studio as vidu_studio
 import production_libtv_browser as libtv_browser
 import observation_proxy
@@ -95,6 +96,8 @@ CREATE TABLE IF NOT EXISTS jobs(id TEXT PRIMARY KEY, tenant TEXT, owner TEXT, pr
                                 fingerprint TEXT, items TEXT, created REAL);
 CREATE UNIQUE INDEX IF NOT EXISTS job_dedup ON jobs(tenant, owner, fingerprint);
 CREATE INDEX IF NOT EXISTS job_project ON jobs(tenant, owner, project, created);
+CREATE TABLE IF NOT EXISTS job_subtitles(job TEXT, item TEXT, revision INTEGER NOT NULL, cues TEXT NOT NULL,
+                                         PRIMARY KEY(job, item));
 """
 
 
@@ -399,6 +402,7 @@ class Workbench:
                 jobs = conn.execute("SELECT items FROM jobs WHERE project=?", (key,))
                 if any(item["state"] in active for job in jobs for item in json.loads(job["items"])):
                     raise WorkbenchError("此项目有在途或未核对的任务，请先回查到终态再删除", 409)
+                conn.execute("DELETE FROM job_subtitles WHERE job IN (SELECT id FROM jobs WHERE project=?)", (key,))
                 for table in ("revisions", "project_assets", "rewrite_attempts", "happywan_failed",
                               "happywan_runs", "happywan_repairs", "jobs"):
                     conn.execute(f"DELETE FROM {table} WHERE project=?", (key,))
@@ -1609,13 +1613,62 @@ class Workbench:
                 state = "unknown"
             result.update(state=state, message=response.get("message", "等待平台返回原任务结果"))
 
-    def job_media(self, user, key, item_id):
-        with self.db() as conn:
-            row = self.job(conn, user, key)
-            spec = json.loads(row["spec"])
-            item = next((item for item in json.loads(row["items"]) if item["id"] == item_id), None)
+    def completed_job(self, conn, user, key, item_id):
+        row = self.job(conn, user, key)
+        item = next((item for item in json.loads(row["items"]) if item["id"] == item_id), None)
         if not item or item["state"] != "succeeded":
             raise WorkbenchError("成片尚不可用", 404)
+        return row, item
+
+    def subtitle_source(self, conn, job, item):
+        spec = json.loads(job["spec"])
+        shot = next((shot for shot in spec["shots"] if shot["id"] == item["shot"]), None)
+        revision = spec.get("revision")
+        unavailable = {"reason":"这份成片没有可匹配的脚本对白时间轴，可导入字幕或手动添加。"}
+        if not shot or not shot.get("raw") or type(revision) is not int:
+            return unavailable
+        saved = conn.execute("SELECT script FROM revisions WHERE project=? AND number=?",
+                             (job["project"], revision)).fetchone()
+        script = json.loads(saved["script"]) if saved else None
+        if not isinstance(script, dict) or script.get("format") != happywan.FORMAT:
+            return unavailable
+        part = next((part for part in self.render_happywan(job["project"], script) if part["id"] == shot["id"]), None)
+        if not part or part["text"] != shot["prompt"]:
+            return unavailable
+        timeline = script["parts"][part["number"] - 1]["timeline"]
+        start = happywan.ticks(timeline[0]["start"])
+        cues = [{"start":(happywan.ticks(row["start"]) - start) * 100,
+                 "end":(happywan.ticks(row["end"]) - start) * 100, "text":row["voice"]["text"]}
+                for row in timeline if row["voice"]]
+        if not cues:
+            return {"reason":"这份成片对应的脚本段没有发声台词，可导入字幕或手动添加。"}
+        return {"revision":revision, "segment":part["number"], "cues":cues}
+
+    def job_subtitles(self, user, key, item_id, body=None):
+        if body is not None:
+            video, _, _ = self.job_media(user, key, item_id)
+            cues = subtitles.validate(body.get("cues"), subtitles.media_duration(video))
+        with self.db() as conn:
+            if body is not None:
+                conn.execute("BEGIN IMMEDIATE")
+            job, item = self.completed_job(conn, user, key, item_id)
+            row = conn.execute("SELECT revision, cues FROM job_subtitles WHERE job=? AND item=?",
+                               (key, item_id)).fetchone()
+            revision = row["revision"] if row else 0
+            if body is None:
+                return {"revision":revision, "cues":json.loads(row["cues"]) if row else [],
+                        "source":self.subtitle_source(conn, job, item)}
+            if type(body.get("revision")) is not int or body["revision"] != revision:
+                raise WorkbenchError("字幕已在其他页面保存。请先导出当前修改，再关闭并重开成片核对新版本", 409)
+            conn.execute("""INSERT INTO job_subtitles VALUES (?, ?, ?, ?) ON CONFLICT(job, item)
+                            DO UPDATE SET revision=excluded.revision, cues=excluded.cues""",
+                         (key, item_id, revision + 1, pack(cues)))
+        return {"revision":revision + 1}
+
+    def job_media(self, user, key, item_id):
+        with self.db() as conn:
+            row, _ = self.completed_job(conn, user, key, item_id)
+            spec = json.loads(row["spec"])
         if spec["mode"] == "mock":
             path = self.fixture(self.config())
         elif spec["platform"] == "libtv" and spec.get("transport") != "cli":
@@ -1755,7 +1808,7 @@ def handle(handler, parsed, workbench, serve_file, render, directory):
                 raise WorkbenchError("工作区已切换，请重新载入页面", 409)
         asset = re.fullmatch(r"/assets/([a-f0-9]{32})(?:/(thumbnail|preview|original|download|replace|visibility|product|delete))?", path)
         project = re.fullmatch(r"/projects/([a-f0-9]{32})(?:/(save|rewrite|restore|jobs|assets|source|source-preview|source-apply|happywan|happywan-edit|happywan-failures|vidu-studio|edit|delete))?", path)
-        job = re.fullmatch(r"/jobs/([a-f0-9]{32})(?:/(advance|media|thumbnail)(?:/([a-f0-9]{32}))?)?", path)
+        job = re.fullmatch(r"/jobs/([a-f0-9]{32})(?:/(advance|media|thumbnail|subtitles)(?:/([a-f0-9]{32}))?)?", path)
         observation = re.fullmatch(r"/platform-status/((?:libtv-cli|jimeng|vidu)-[0-9]+)/refresh", path)
         if method in {"GET", "HEAD"}:
             if asset and asset[2] in {"thumbnail", "preview", "original", "download"}:
@@ -1796,6 +1849,8 @@ def handle(handler, parsed, workbench, serve_file, render, directory):
                 result = workbench.happywan_failures(user, project[1])
             elif project and project[2] is None:
                 result = workbench.project_details(user, project[1])
+            elif job and job[2] == "subtitles" and job[3]:
+                result = workbench.job_subtitles(user, job[1], job[3])
             elif job and job[2] is None:
                 with workbench.db() as conn:
                     result = workbench.job_view(workbench.job(conn, user, job[1]))
@@ -1851,6 +1906,8 @@ def handle(handler, parsed, workbench, serve_file, render, directory):
                     result = workbench.plan(user, body)
                 elif path == "/jobs":
                     result = workbench.confirm(user, body)
+                elif job and job[2] == "subtitles" and job[3]:
+                    result = workbench.job_subtitles(user, job[1], job[3], body)
                 elif job and job[2] == "advance" and not job[3]:
                     result = workbench.advance(user, job[1])
                 else:

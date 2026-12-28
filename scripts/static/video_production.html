@@ -5,6 +5,7 @@
 <meta name="viewport" content="width=device-width, initial-scale=1">
 <title>视频制作 · NeuroBuddie</title>
 <link rel="stylesheet" href="/assets/video-production.css?v=__UI_ASSET_VERSION__">
+<script defer src="/assets/video-production-subtitles.js?v=__UI_ASSET_VERSION__"></script>
 <script defer src="/assets/video-production.js?v=__UI_ASSET_VERSION__"></script>
 </head>
 <body>
@@ -326,9 +327,59 @@
 </dialog>
 <dialog id="media-dialog" aria-labelledby="media-title">
   <div class="section-heading"><h2 id="media-title">预览</h2><button type="button" class="dialog-close" data-close aria-label="关闭" title="关闭"><span data-icon="close"></span></button></div>
-  <video id="player" controls playsinline preload="metadata" hidden></video><img id="image-preview" alt="" hidden>
-  <p id="media-error" class="notice" role="status" hidden>预览加载失败，请关闭弹窗后重试。</p>
-  <div class="actions"><a id="download" class="button" hidden>下载原件</a></div>
+  <div class="media-workspace">
+    <div class="media-view">
+      <video id="player" controls playsinline preload="metadata" hidden></video><img id="image-preview" alt="" hidden>
+      <p id="media-error" class="notice" role="status" hidden>预览加载失败，请关闭弹窗后重试。</p>
+      <div class="actions">
+        <a id="download" class="button" hidden>下载原件</a>
+        <button type="button" id="subtitle-toggle" aria-expanded="false" aria-controls="subtitle-editor" hidden>字幕</button>
+        <label class="check" id="subtitle-display" hidden><input type="checkbox" id="subtitle-visible">显示字幕</label>
+      </div>
+    </div>
+    <section id="subtitle-editor" aria-label="字幕编辑" hidden>
+      <div class="section-heading"><h3>外挂字幕</h3><span id="subtitle-state" class="muted"></span></div>
+      <div class="actions">
+        <input id="subtitle-file" type="file" accept=".srt,.vtt,text/vtt,application/x-subrip" hidden>
+        <button type="button" id="subtitle-import">导入 SRT/VTT</button>
+        <button type="button" id="subtitle-extract">从脚本提取</button>
+        <button type="button" id="subtitle-add">添加字幕</button>
+      </div>
+      <p id="subtitle-source" class="muted"></p>
+      <p id="subtitle-message" class="notice" role="status" hidden></p>
+      <button type="button" id="subtitle-retry" hidden>重新读取</button>
+      <div id="subtitle-timing">
+        <div class="subtitle-scale" aria-hidden="true"><span>0 秒</span><span id="subtitle-duration"></span></div>
+        <div id="subtitle-timeline" title="点击跳转"><div id="subtitle-markers"></div><span id="subtitle-playhead"></span></div>
+        <fieldset id="subtitle-selected" hidden>
+          <legend id="subtitle-selected-label">字幕区间</legend>
+          <div class="subtitle-time">
+            <label>开始（秒）<input type="number" id="subtitle-start" min="0" step="0.001"></label>
+            <button type="button" data-edge="start" data-step="-100" aria-label="开始提前 0.1 秒">−0.1</button>
+            <button type="button" data-edge="start" data-step="100" aria-label="开始延后 0.1 秒">+0.1</button>
+            <input type="range" id="subtitle-start-range" aria-label="拖动开始时间" min="0" step="1">
+          </div>
+          <div class="subtitle-time">
+            <label>结束（秒）<input type="number" id="subtitle-end" min="0" step="0.001"></label>
+            <button type="button" data-edge="end" data-step="-100" aria-label="结束提前 0.1 秒">−0.1</button>
+            <button type="button" data-edge="end" data-step="100" aria-label="结束延后 0.1 秒">+0.1</button>
+            <input type="range" id="subtitle-end-range" aria-label="拖动结束时间" min="0" step="1">
+          </div>
+        </fieldset>
+        <div class="actions subtitle-shift">
+          <label>整轨偏移（秒）<input type="number" id="subtitle-offset" min="0.001" step="0.001" value="0.1"></label>
+          <button type="button" id="subtitle-earlier">整轨提前</button>
+          <button type="button" id="subtitle-later">整轨延后</button>
+        </div>
+      </div>
+      <ol id="subtitle-cues" aria-label="字幕列表"></ol>
+      <div class="actions subtitle-save-actions">
+        <button type="button" id="subtitle-srt">导出 SRT</button>
+        <button type="button" id="subtitle-vtt">导出 VTT</button>
+        <button type="button" id="subtitle-save" class="primary">保存字幕</button>
+      </div>
+    </section>
+  </div>
 </dialog>
 <dialog id="asset-actions-dialog">
   <div class="section-heading"><h2>素材操作</h2><button type="button" class="dialog-close" data-close aria-label="关闭" title="关闭"><span data-icon="close"></span></button></div>
