@@ -3,7 +3,11 @@
 import json
 import re
 import subprocess
+import unicodedata
 from decimal import Decimal, InvalidOperation
+from functools import lru_cache
+
+from PIL import ImageFont
 
 from production_auth import WorkbenchError
 
@@ -16,7 +20,8 @@ TIMECODE = r"(?:\d{1,2}:){0,2}\d{1,3}(?:[.,]\d{1,3})?"
 INTERVAL = re.compile(rf"^\s*(?:[-*]\s+)?[【\[]?\s*(?P<start>{TIMECODE})\s*(?:秒|s)?\s*"
                       rf"(?:-->|[-–—~～]|至)\s*(?P<end>{TIMECODE})(?P<unit>\s*(?:秒|s\b))?"
                       r"(?=$|[\s】\]：:])\s*[】\]]?\s*[：:]?\s*", re.I)
-VOICE = re.compile(r"[（(](英语|西班牙语|西语|汉语|中文|普通话|法语|英文|西文|English|Español)"
+VOICE = re.compile(r"[（(](?:墨西哥|拉丁美洲|拉美|卡斯蒂利亚|美式|英式|澳式|美国|英国|西班牙)?\s*"
+                   r"(英语|西班牙语|西语|汉语|中文|普通话|法语|英文|西文|English|Español)"
                    r"(?:\s*(?:原声|画外音|译音|播报|跟读))?[）)]\s*[：:]?\s*"
                    r"(?:「([^「」]+)」|“([^“”]+)”|\"([^\"]+)\")", re.I)
 LANGUAGE_NAMES = {"english":"英语", "英文":"英语", "español":"西语", "西班牙语":"西语", "西文":"西语", "汉语":"中文"}
@@ -148,12 +153,122 @@ def ass_time(ms):
     return f"{ticks // 360000}:{ticks // 6000 % 60:02}:{ticks // 100 % 60:02}.{ticks % 100:02}"
 
 
+@lru_cache(maxsize=1)
+def caption_font():
+    probe = subprocess.run(["fc-match", "-f", "%{family}\n%{file}", "Arial:style=Bold"],
+                           capture_output=True, text=True, timeout=5, check=True)
+    family, filename = probe.stdout.splitlines()
+    return family.split(",")[0], filename
+
+
+@lru_cache(maxsize=24)
+def caption_metrics(size):
+    _, filename = caption_font()
+    return ImageFont.truetype(filename, size * 2)
+
+
+def glyph_groups(word):
+    group = ""
+    for char in word:
+        if group and (unicodedata.combining(char) or char in "\ufe0f\u200d" or group.endswith("\u200d")):
+            group += char
+        else:
+            if group:
+                yield group
+            group = char
+    if group:
+        yield group
+
+
+def caption_lines(text, size, limit):
+    font = caption_metrics(size)
+
+    @lru_cache(maxsize=256)
+    def measured(value):
+        left, _, right, _ = font.getbbox(value)
+        return max(font.getlength(value), max(0, right) - min(0, left)) / 2 + 5.6
+
+    def atoms(words):
+        result = []
+        for token in words:
+            previous = result[-1][0] if result else ""
+            together = (previous.istitle() and token.rstrip(",.!?").istitle()
+                        or re.fullmatch(r"\d[\d.,]*", previous) and token.rstrip(",.!?").lower()
+                        in {"cm", "mm", "km", "m", "kg", "g", "ml", "lb", "lbs", "oz", "min", "mph", "s", "%", "°", "segundos"})
+            if together and measured(previous + " " + token) <= limit:
+                result[-1] = (previous + " " + token, result[-1][1])
+            elif measured(token) <= limit:
+                result.append((token, " "))
+            else:
+                chunk, prefix = "", " "
+                for group in glyph_groups(token):
+                    if measured(group) > limit:
+                        raise WorkbenchError("字幕中心或字号超出画面可容纳的宽度，请调整后重试。", 422)
+                    if chunk and measured(chunk + group) > limit:
+                        result.append((chunk, prefix))
+                        chunk, prefix = "", ""
+                    chunk += group
+                if chunk:
+                    result.append((chunk, prefix))
+        return result
+
+    lines = []
+    for paragraph in text.split("\n"):
+        pieces = atoms(paragraph.split())
+        if not pieces:
+            lines.append("")
+        offset = 0
+        while offset < len(pieces):
+            candidates = []
+            value = ""
+            for index in range(offset, len(pieces)):
+                token, prefix = pieces[index]
+                value += (prefix if value else "") + token
+                width = measured(value)
+                if width > limit:
+                    break
+                pause = 2 if re.search(r"[.!?;:…][”’\")]*$", token) else 1 if token.endswith((",", "–", "—")) else 0
+                candidates.append((value, width, index + 1, pause))
+            full = candidates[-1]
+            if full[2] < len(pieces):
+                full = max((candidate for candidate in candidates if candidate[1] >= full[1] * .73),
+                           key=lambda candidate: (candidate[3], candidate[2]))
+            lines.append(full[0])
+            offset = full[2]
+    return lines
+
+
+def format_portrait(cues, styling):
+    limit = min(500, 2 * min(styling["x"], 720 - styling["x"])) - 3
+    output = []
+    for index, cue in enumerate(cues):
+        lines = caption_lines(cue["text"], styling["size"], limit)
+        blocks = ["\n".join(lines[offset:offset + 2]) for offset in range(0, len(lines), 2)]
+        start = max(cue["start"], output[-1]["end"] if output else 0)
+        end = min(cue["end"], cues[index + 1]["start"]) if index + 1 < len(cues) else cue["end"]
+        if end - start < 10 * len(blocks):
+            raise WorkbenchError(f"第 {index + 1} 条字幕的时间不足或与下一句重叠，请校时后保存。", 422)
+        weights = [max(1, len(block.replace("\n", ""))) for block in blocks]
+        total = sum(weights)
+        cursor, used = start, 0
+        for number, (block, weight) in enumerate(zip(blocks, weights), 1):
+            used += weight
+            upper = end - 10 * (len(blocks) - number)
+            boundary = max(cursor + 10, min(upper, start + round((end - start) * used / total)))
+            output.append({**cue, "start":cursor, "end":boundary, "text":block, "words":[],
+                           "estimated":bool(cue.get("estimated") or len(blocks) > 1 or start != cue["start"] or end != cue["end"]),
+                           "split":len(blocks) > 1})
+            cursor = boundary
+    return output
+
+
 def ass_track(cues, styling, width, height):
     portrait = styling["layout"] == "portrait"
     if portrait:
-        play_x, play_y = 720, round(720 * height / width)
+        play_x = 720
+        play_y = 1280 if abs(width / height - 9 / 16) < .006 else round(720 * height / width)
         x, y = styling["x"], round(styling["y"] * play_y / 1280)
-        font, bold, stroke, outline, shadow, align = "Arial", -1, "0F0F0F", 2.5, 0.6, 5
+        font, bold, stroke, outline, shadow, align = caption_font()[0], -1, "0F0F0F", 2.5, 0.6, 5
     else:
         scale = min(width / 1080, height / 1920)
         play_x, play_y = round(width / scale), round(height / scale)
@@ -164,14 +279,15 @@ def ass_track(cues, styling, width, height):
              "Format: Name, Fontname, Fontsize, PrimaryColour, SecondaryColour, OutlineColour, BackColour, "
              "Bold, Italic, Underline, StrikeOut, ScaleX, ScaleY, Spacing, Angle, BorderStyle, "
              "Outline, Shadow, Alignment, MarginL, MarginR, MarginV, Encoding"]
-    for name, field in (("Human", "color"), ("Machine", "machine_color")):
+    human = "Human" if portrait else "Caption"
+    for name, field in ((human, "color"), ("Machine", "machine_color")):
         color = styling[field]
         bgr = color[5:7] + color[3:5] + color[1:3]
         lines.append(f"Style: {name},{font},{styling['size']},&H00{bgr},&H00FFFFFF,&H00{stroke},&H00{stroke},"
                      f"{bold},0,0,0,100,100,0,0,1,{outline},{shadow},{align},0,0,0,1")
     lines.extend(("", "[Events]", "Format: Layer, Start, End, Style, Name, MarginL, MarginR, MarginV, Effect, Text"))
     for cue in cues:
-        speaker = "Machine" if cue["speaker"] == "machine" else "Human"
+        speaker = "Machine" if cue["speaker"] == "machine" else human
         start, end = ass_time(cue["start"]), ass_time(cue["end"])
         if start == end:
             end = ass_time(cue["end"] + 10)
@@ -187,7 +303,7 @@ def ass_track(cues, styling, width, height):
     return "\n".join(lines) + "\n"
 
 
-def burn_video(source, folder, cues, styling):
+def media_layout(source, cues, styling):
     try:
         probe = subprocess.run(
             ["ffprobe", "-v", "error", "-protocol_whitelist", "file", "-show_format", "-show_streams",
@@ -204,14 +320,26 @@ def burn_video(source, folder, cues, styling):
             width, height = height, width
         duration = Decimal(info["format"]["duration"])
         cues = validate(cues, int(duration * 1000))
-        (folder / "track.ass").write_text(ass_track(cues, styling, width, height), encoding="utf-8")
+        if styling["layout"] == "portrait":
+            cues = format_portrait(cues, styling)
+        return {"cues":cues, "ass":ass_track(cues, styling, width, height),
+                "width":width, "height":height, "duration":float(duration)}
+    except (OSError, subprocess.SubprocessError, ValueError, KeyError, TypeError, StopIteration, InvalidOperation) as exc:
+        raise WorkbenchError("无法读取成片或字幕字形，请重试。", 422) from exc
+
+
+def burn_video(source, folder, cues, styling):
+    layout = media_layout(source, cues, styling)
+    try:
+        (folder / "track.ass").write_text(layout["ass"], encoding="utf-8")
+        width, height = layout["width"], layout["height"]
         pixel_format = "yuv420p" if width % 2 == 0 and height % 2 == 0 else "yuv444p"
         subprocess.run(
             ["ffmpeg", "-nostdin", "-v", "error", "-protocol_whitelist", "file", "-i", str(source),
              "-map", "0:v:0", "-map", "0:a?", "-vf", "ass=track.ass", "-c:v", "libx264", "-threads", "2",
              "-preset", "veryfast", "-crf", "17", "-pix_fmt", pixel_format, "-c:a", "copy",
              "-movflags", "+faststart", "render.mp4"],
-            cwd=folder, capture_output=True, check=True, timeout=min(360, max(90, float(duration) * 5)),
+            cwd=folder, capture_output=True, check=True, timeout=min(360, max(90, layout["duration"] * 5)),
         )
     except subprocess.TimeoutExpired as exc:
         raise WorkbenchError("字幕压制超时，可以重试。", 504) from exc

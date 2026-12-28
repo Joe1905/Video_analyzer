@@ -790,6 +790,10 @@ def accept_browser(store, token, second_token, evidence=None):
         teammate.close()
         print("PASS browser shot edit and recovery, inline player, drag-drop, isolated batch drawers and single-file retry")
         page.get_by_role("button", name="浏览器验收 · N1", exact=True).click()
+        page.locator("#tab-story").click()
+        if page.locator("#legacy-editor").get_attribute("open") is None:
+            page.locator("#legacy-editor > summary").click()
+        page.locator("#legacy-shot-transfer").click()
         page.locator("#platform").select_option("libtv")
         page.locator("#account").select_option("mock-libtv")
         plan_route = "**/api/video-production/plans"

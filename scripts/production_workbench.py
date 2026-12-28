@@ -2120,9 +2120,13 @@ class Workbench:
             return media, row["revision"] if row else 0, None, [], None
         style = subtitles.style(json.loads(row["style"]) if row["style"] else None)
         stat = media[0].stat()
-        fingerprint = auth.digest(pack(["hard-subtitles-v1", key, item_id, row["revision"], row["cues"], row["style"],
+        fingerprint = auth.digest(pack(["hard-subtitles-v2-glyph-layout", key, item_id, row["revision"], row["cues"], row["style"],
                                         str(media[0]), stat.st_dev, stat.st_ino, stat.st_size, stat.st_mtime_ns]))
         return media, row["revision"], fingerprint, cues, style
+
+    def subtitle_layout(self, user, key, item_id):
+        media, revision, _, cues, style = self.subtitle_snapshot(user, key, item_id)
+        return {"revision":revision, **(subtitles.media_layout(media[0], cues, style) if cues else {"cues":[], "ass":""})}
 
     def subtitle_output(self, user, key, item_id, retry=False):
         media, revision, fingerprint, cues, style = self.subtitle_snapshot(user, key, item_id)
@@ -2327,7 +2331,7 @@ def handle(handler, parsed, workbench, serve_file, render, directory):
         asset = re.fullmatch(r"/assets/([a-f0-9]{32})(?:/(thumbnail|preview|original|download|replace|visibility|product|delete))?", path)
         project = re.fullmatch(r"/projects/([a-f0-9]{32})(?:/(save|rewrite|restore|jobs|assets|source|source-preview|source-apply|happywan|happywan-edit|happywan-failures|vidu-studio|edit|delete|production|original))?", path)
         collection = re.fullmatch(r"/collections/([a-f0-9]{32})", path)
-        job = re.fullmatch(r"/jobs/([a-f0-9]{32})(?:/(advance|media|thumbnail|subtitles|subtitle-output|retry)(?:/([a-f0-9]{32}))?)?", path)
+        job = re.fullmatch(r"/jobs/([a-f0-9]{32})(?:/(advance|media|thumbnail|subtitles|subtitle-output|subtitle-layout|retry)(?:/([a-f0-9]{32}))?)?", path)
         observation = re.fullmatch(r"/platform-status/((?:libtv-cli|jimeng|vidu)-[0-9]+)/refresh", path)
         if method in {"GET", "HEAD"}:
             if asset and asset[2] in {"thumbnail", "preview", "original", "download"}:
@@ -2386,6 +2390,8 @@ def handle(handler, parsed, workbench, serve_file, render, directory):
                 result = workbench.job_subtitles(user, job[1], job[3])
             elif job and job[2] == "subtitle-output" and job[3]:
                 result, _ = workbench.subtitle_output(user, job[1], job[3])
+            elif job and job[2] == "subtitle-layout" and job[3]:
+                result = workbench.subtitle_layout(user, job[1], job[3])
             elif job and job[2] is None:
                 with workbench.db() as conn:
                     result = workbench.job_view(workbench.job(conn, user, job[1]))

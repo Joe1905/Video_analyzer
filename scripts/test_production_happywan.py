@@ -1974,6 +1974,119 @@ def accept_burned_subtitles(origin, store, evidence):
     print("PASS hard subtitles on save, actual desktop/mobile MP4 downloads, frames, copied audio, revisions, clear and retry")
 
 
+def accept_subtitle_wrapping(origin, store, evidence):
+    from PIL import Image
+    from playwright.sync_api import expect, sync_playwright
+
+    user = {"tenant":"feishu-lan", "subject":"wrap-owner"}
+    token = auth.issue_session(store.db, *store.principal(user), "换行测试", verified=False)
+    raw = (
+        "0–2 秒 镜头靠近。Ana（墨西哥西语原声）「Hola, muy buenas.」\n"
+        "2–5 秒 她向里走。\n"
+        "5–8 秒 Ana（墨西哥西语原声）「¿Puede ayudarme con el menú?」\n"
+        "8–12 秒 米黄色机器（英语画外音）「Could you point to the combo in the center picture, please?」\n"
+        "12–14 秒 Kai（美式英语原声）「Which one do you mean?」\n"
+        "14–16.3 秒 米黄色机器（西语画外音）「¿Cuál de todos quiere?」\n"
+        "16.3–17.8 秒 Ana（墨西哥西语原声）「El del centro.」\n"
+        "17.8–19.4 秒 米黄色机器（英语画外音）「The center one.」\n"
+        "19.4–23 秒 看向屏幕。\n"
+        "23–29 秒 Kai（美式英语原声）「Thank you for waiting.」"
+    )
+    expected = [(0,2000,"西语","person"), (5000,8000,"西语","person"), (8000,12000,"英语","machine"),
+                (12000,14000,"英语","person"), (14000,16300,"西语","machine"), (16300,17800,"西语","person"),
+                (17800,19400,"英语","machine"), (23000,29000,"英语","person")]
+    extracted = subtitles.from_manuscript(raw)
+    assert [(cue["start"],cue["end"],cue["language"],cue["speaker"]) for cue in extracted] == expected
+    project = store.create(user, {"title":"竖屏字幕换行验收", "source":raw})
+    job, item, shot = uid(), uid(), uid()
+    folder = store.root.parent / platforms.SOCKET_FILE.parent / "workbench-results" / item
+    folder.mkdir(parents=True)
+    source = folder / "result.mp4"
+    subprocess.run(["ffmpeg", "-v", "error", "-f", "lavfi", "-i", "color=0x17232e:size=480x854:rate=8",
+                    "-t", "29", "-c:v", "libx264", "-pix_fmt", "yuv420p", str(source)], check=True)
+    spec = {"project":project["id"], "title":project["title"], "platform":"vidu", "account_label":"隔离",
+            "mode":"live", "model":"happywan", "input_mode":"source", "source_hash":auth.digest(raw), "revision":1,
+            "duration":29, "size":"480p", "budget":0, "refs":[],
+            "shots":[{"id":shot, "raw":True, "prompt":raw, "timing":"原稿全文"}]}
+    legacy_cues = [cue for cue in extracted if cue["speaker"] == "machine"]
+    styling = subtitles.PORTRAIT_STYLE
+    with store.db() as conn:
+        conn.execute("INSERT INTO jobs VALUES (?, ?, ?, ?, ?, ?, ?, 1)",
+                     (job, *store.principal(user), project["id"], pack(spec), uid(),
+                      pack([{"id":item, "shot":shot, "sample":1, "state":"succeeded", "remote":[]}])))
+        conn.execute("INSERT INTO job_subtitles VALUES (?, ?, 1, ?, ?)", (job,item,pack(legacy_cues),pack(styling)))
+    folder.joinpath("old.ass").write_text(subtitles.ass_track(legacy_cues, styling, 480, 854), encoding="utf-8")
+    prior = source.stat()
+    old_stamp = auth.digest(pack(["hard-subtitles-v1",job,item,1,pack(legacy_cues),pack(styling),
+                                  str(source),prior.st_dev,prior.st_ino,prior.st_size,prior.st_mtime_ns]))
+    old_file = store.root / "results" / (old_stamp + ".subtitled.mp4")
+    subprocess.run(["ffmpeg", "-v", "error", "-i", str(source), "-vf", "ass=old.ass", "-c:v", "libx264", str(old_file)],
+                   cwd=folder, check=True)
+    _, _, current, _, _ = store.subtitle_snapshot(user, job, item)
+    assert current != old_stamp
+    saved = store.job_subtitles(user, job, item)
+    assert saved["revision"] == 1 and saved["cues"] == legacy_cues and saved["source"]["cues"] == extracted
+    output, _ = store.subtitle_output(user, job, item)
+    assert output["state"] == "processing"
+    store.subtitle_queue.join()
+    output, media = store.subtitle_output(user, job, item)
+    assert output == {"state":"ready", "revision":1} and media[0] != old_file
+    canonical = store.subtitle_layout(user, job, item)
+    machine = [cue for cue in canonical["cues"] if 8000 <= cue["start"] < 12000]
+    assert machine[0]["start"] == 8000 and machine[-1]["end"] == 12000
+    assert all(len(cue["text"].splitlines()) <= 2 for cue in machine)
+    assert " ".join(cue["text"].replace("\n", " ") for cue in machine) == legacy_cues[0]["text"]
+    assert all(a["end"] == b["start"] for a,b in zip(machine,machine[1:]))
+    assert r"\an5\pos(367,913)" in canonical["ass"] and r"\N" in canonical["ass"]
+
+    def bounds(path, label, second):
+        image = subprocess.check_output(["ffmpeg", "-v", "error", "-ss", second, "-i", str(path), "-frames:v",
+                                         "1", "-c:v", "png", "-threads", "1", "-f", "image2pipe", "pipe:1"])
+        if evidence:
+            (evidence / label).write_bytes(image)
+        array = Image.open(io.BytesIO(image)).convert("RGB")
+        pixels = [(index % 480, index // 480) for index,(r,g,b) in enumerate(array.getdata()) if r > 210 and g > 195 and 85 < b < 205]
+        return min(x for x,_ in pixels), max(x for x,_ in pixels)
+
+    before_left, before_right = bounds(old_file, "subtitle-480-before.png", "9")
+    assert before_left <= 3 and before_right >= 476, (before_left,before_right)
+    for index, cue in enumerate(machine, 1):
+        left,right = bounds(media[0], f"subtitle-480-after-{index}.png", str((cue["start"] + cue["end"]) / 2000))
+        assert left >= 78 and right <= 411, (left,right)
+    with sync_playwright() as playwright:
+        browser = playwright.chromium.launch(headless=True, args=["--no-sandbox"])
+        for mobile in (False, True):
+            device = "mobile" if mobile else "desktop"
+            context = browser.new_context(viewport={"width":390 if mobile else 1360, "height":900}, is_mobile=mobile, has_touch=mobile)
+            context.add_cookies([{"name":auth.LAN_SESSION, "value":token, "domain":urlsplit(origin).hostname,
+                                  "path":auth.API, "httpOnly":True, "sameSite":"Strict"}])
+            context.route("**/*", lambda route: route.continue_() if route.request.url.startswith(origin + "/") else route.abort())
+            page = context.new_page()
+            page.goto(origin + auth.PAGE + "#project=" + project["id"])
+            press = lambda locator: locator.tap() if mobile else locator.click()
+            press(page.locator(".result-cover"))
+            player = page.locator("#player")
+            expect(player).to_have_attribute("src", f"{auth.API}/jobs/{job}/media/{item}?subtitled=1")
+            player.evaluate("video => {video.pause(); video.currentTime=9;}")
+            page.wait_for_function("!document.getElementById('player').seeking")
+            if evidence:
+                page.locator("#media-dialog").screenshot(path=evidence / f"{device}-subtitle-wrap.png")
+            press(page.get_by_role("button", name="字幕", exact=True))
+            with page.expect_download() as exported:
+                press(page.get_by_role("button", name="导出 ASS"))
+            assert exported.value.path().read_text(encoding="utf-8") == canonical["ass"]
+            with page.expect_download() as downloaded:
+                press(page.get_by_role("link", name="下载成片"))
+            assert downloaded.value.path().read_bytes() == media[0].read_bytes()
+            page.once("dialog", lambda confirmation: confirmation.accept())
+            press(page.get_by_role("button", name="从脚本提取"))
+            expect(page.locator("#subtitle-cues li")).to_have_count(8)
+            assert store.job_subtitles(user, job, item)["cues"] == legacy_cues
+            context.close()
+        browser.close()
+    print("PASS all eight authored lines including dialect tags, old cache regeneration, glyph-safe 480x854 frames, and ASS/MP4 parity")
+
+
 def main():
     validate_contract()
     accept_analysis_adapter()
@@ -2059,7 +2172,8 @@ def main():
                     accept_dialog_icons(origin, store, evidence)
                     def duration_probe(command, **kwargs):
                         allowed = (command[0] == "ffprobe" and ("format=duration" in command or "-show_streams" in command)
-                                   or command[0] == "ffmpeg" and "ass=track.ass" in command and "copy" in command)
+                                   or command[0] == "ffmpeg" and "ass=track.ass" in command and "copy" in command
+                                   or command[0] == "fc-match")
                         assert allowed, "only video metadata and subtitle burn-in are allowed"
                         return subprocess.run(command, **kwargs)
 
@@ -2070,6 +2184,7 @@ def main():
                         accept_generation_batches(origin, store, alice, bob, evidence, calls)
                     accept_collections(origin, store, evidence, calls)
                     accept_burned_subtitles(origin, store, evidence)
+                    accept_subtitle_wrapping(origin, store, evidence)
                     accept_browser(origin, video, evidence)
                     accept_project_icons(origin, evidence)
                 finally:

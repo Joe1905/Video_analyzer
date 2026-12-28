@@ -84,6 +84,21 @@
     });
     const snapshot = () => signature(state.cues, state.style);
     const dirty = () => state?.ready && (state.saved !== snapshot() || Boolean(state.invalid));
+    const savedLayout = () => !dirty() && state?.canonical?.revision === state?.revision ? state?.canonical : undefined;
+
+    async function loadSavedLayout(session) {
+      if (!session.revision || !session.cues.length) return;
+      const revision = session.revision;
+      try {
+        const value = await api(session.path.replace("/subtitles/", "/subtitle-layout/"));
+        if (state !== session || session.revision !== revision || value.revision !== revision) return;
+        session.canonical = value;
+        applyTrack();
+        return value;
+      } catch (error) {
+        if (state === session && !dirty() && error.name !== "AbortError") showMessage(error.message, true);
+      }
+    }
 
     function showMessage(text, error = false) {
       $("message").textContent = text;
@@ -94,7 +109,7 @@
     function applyTrack() {
       if (state?.ready && duration) {
         try {
-          state.preview = layout.format(state.cues, state.style, duration);
+          state.preview = savedLayout()?.cues || layout.format(state.cues, state.style, duration);
           state.layoutError = "";
         } catch (error) {
           state.preview = [];
@@ -376,6 +391,7 @@
           : source?.cues?.length ? "脚本版本 " + source.revision + " · 第 " + source.segment + " 段" : "";
         $("visible").checked = true;
         draw();
+        loadSavedLayout(session);
         maybeExtract();
       } catch (error) {
         if (state !== session || error.name === "AbortError") return;
@@ -576,6 +592,7 @@
         session.editing = false;
         showMessage("");
         onSaved(result.output);
+        loadSavedLayout(session);
       } catch (error) {
         if (state === session && error.name !== "AbortError") showMessage(error.message, true);
       } finally {
@@ -584,14 +601,18 @@
       }
     };
     for (const extension of ["srt", "vtt", "ass"]) {
-      $(extension).onclick = () => {
+      $(extension).onclick = async () => {
         try {
           if (state.invalid) return $(state.invalid).focus();
+          const session = state;
           checkTrack(byStart(state.cues), duration);
-          const formatted = layout.format(state.cues, state.style, duration);
-          const text = extension !== "ass" ? serialize(formatted, extension === "vtt") : state.style.layout === "portrait"
+          const useSaved = !dirty() && Boolean(session.revision);
+          const canonical = useSaved ? savedLayout() || await loadSavedLayout(session) : null;
+          if (state !== session || useSaved && (dirty() || !canonical || canonical.revision !== session.revision)) return;
+          const formatted = canonical?.cues || layout.format(state.cues, state.style, duration);
+          const text = extension !== "ass" ? serialize(formatted, extension === "vtt") : canonical?.ass || (state.style.layout === "portrait"
             ? layout.ass(formatted, state.style, {width:player.videoWidth, height:player.videoHeight, duration})
-            : assExport(formatted, state.style, player);
+            : assExport(formatted, state.style, player));
           const blob = new Blob([text], {type:extension === "vtt" ? "text/vtt;charset=utf-8" : "text/plain;charset=utf-8"});
           const url = URL.createObjectURL(blob);
           const link = document.createElement("a");
