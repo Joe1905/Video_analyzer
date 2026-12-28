@@ -7,7 +7,7 @@
   const layout = window.productionSubtitleLayout;
   const styleFields = ["x", "y", "size", "color", "machine_color"];
   const styleInput = key => $(key.replace("_", "-"));
-  const timingLabels = {script:"脚本预估", audio:"音频匹配", manual:"手动校对", imported:"导入时码"};
+  const timingLabels = {script:"脚本预估", audio:"历史保存时码", manual:"手动校对", imported:"导入时码"};
   const encoder = new TextEncoder();
   const byStart = cues => [...cues].sort((a, b) => a.start - b.start);
   const seconds = ms => (ms / 1000).toFixed(3).replace(/\.?0+$/, "");
@@ -210,8 +210,7 @@
         (dirty() ? "尚未保存" : state.revision ? "已保存" : "无字幕") + " · " + count + " 条";
       $("display").hidden = !count;
       $("import").disabled = !ready || state.importing;
-      $("extract").disabled = !ready || !state.source?.cues.length || state.importing;
-      $("align").disabled = !ready || !state.source?.cues.length || state.aligning;
+      $("extract").disabled = !ready || !state.source?.cues?.length || state.importing;
       $("add").disabled = !ready || count >= maxCues;
       $("save").disabled = !ready || !dirty() || state.saving || state.importing;
       $("earlier").disabled = $("later").disabled = !ready || !count;
@@ -368,23 +367,20 @@
 
     function extract(automatic = false) {
       const source = state.source;
-      if (!source?.cues.length || !duration) return;
+      if (!source?.cues?.length || !duration) return;
       if (!automatic && (state.cues.length || dirty()) && !window.confirm("用脚本台词替换当前字幕草稿？保存后才会更新已保存轨道。")) return;
       const cues = fitted(source.cues);
       if (!cues.length) return showMessage("脚本台词均落在成片时长之外，可导入字幕或手动添加。", true);
       replace(cues);
       const adjusted = cues.length < source.cues.length || source.cues.some(cue => cue.end > duration);
       showMessage("已从提交的脚本提取 " + cues.length + " 条台词，时间为脚本预估。"
-        + (adjusted ? "已裁齐片尾，片外台词未加入。" : "") + " 请按成片试听核对。");
+        + (adjusted ? "已裁齐片尾，片外台词未加入。" : "") + " 可手动校时。");
     }
 
     function maybeExtract() {
       if (!state?.ready || !duration || $("editor").hidden || state.autoHandled) return;
       state.autoHandled = true;
-      if (!state.revision && !state.cues.length && state.source?.cues.length) {
-        extract(true);
-        if (state.cues.length) alignAudio(true);
-      }
+      if (!state.revision && !state.cues.length && state.source?.cues?.length) extract(true);
     }
 
     async function load(session) {
@@ -398,10 +394,13 @@
           selected:result.cues[0], ready:true});
         session.saved = snapshot();
         writeStyle();
-        $("source").textContent = result.source?.cues.length
-          ? result.source.source_version ? "提交来源：原稿版本 " + result.source.source_version
-            : "提交来源：脚本版本 " + result.source.revision + " · 第 " + result.source.segment + " 段"
-          : result.source?.reason || "";
+        const source = result.source;
+        if (source?.source_version) {
+          const label = source.snapshot_kind === "prompt" ? "历史提示词快照 " : "原稿版本 ";
+          $("source").textContent = "提交来源：" + label + source.source_version + (source.entry ? " · " + source.entry : "");
+        } else if (source?.cues?.length) {
+          $("source").textContent = "提交来源：脚本版本 " + source.revision + " · 第 " + source.segment + " 段";
+        } else $("source").textContent = source?.reason || "";
         $("visible").checked = true;
         draw();
         maybeExtract();
@@ -497,33 +496,6 @@
     $("visible").onchange = applyTrack;
     $("retry").onclick = () => load(state);
     $("extract").onclick = () => extract();
-    async function alignAudio(automatic = false) {
-      const session = state;
-      const original = snapshot();
-      const revision = session.revision;
-      if (!automatic && session.cues.length &&
-          !window.confirm("对齐会重新以提交时的台词为底稿。保留当前字幕请先保存或导出。继续对齐？")) return;
-      session.aligning = true;
-      updateButtons();
-      showMessage(automatic ? "暂按脚本预估，可边听边改。正在后台匹配本地音轨。" : "正在本地识别音轨并逐句匹配，可能需要片刻。");
-      try {
-        const result = await api(session.path.replace("/subtitles/", "/subtitle-align/"), {});
-        if (state !== session) return;
-        if (snapshot() !== original || session.invalid || session.revision !== revision) return;
-        if (!result.matched) return showMessage("音轨没有可靠的逐句匹配，当前字幕未替换。请按成片听校。");
-        const cues = fitted(result.cues);
-        replace(cues);
-        showMessage("按音轨匹配 " + cues.filter(cue => cue.timing === "audio").length
-          + " 条；其余时码仍为脚本预估，请逐句听校。");
-      } catch (error) {
-        if (state === session && snapshot() === original && session.revision === revision && !session.invalid &&
-            error.name !== "AbortError") showMessage(error.message, !automatic);
-      } finally {
-        session.aligning = false;
-        if (state === session) updateButtons();
-      }
-    }
-    $("align").onclick = () => alignAudio();
     $("import").onclick = () => $("file").click();
     $("file").onchange = async () => {
       const session = state;

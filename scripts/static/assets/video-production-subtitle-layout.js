@@ -10,7 +10,6 @@
   // Measure in reference pixels, independent of zoom and of the player's letterboxing.
   const canvas = document.createElement("canvas").getContext("2d");
   const graphemes = new Intl.Segmenter(undefined, {granularity:"grapheme"});
-  const wordCount = text => (text.toLowerCase().normalize("NFKD").replace(/\p{M}/gu, "").match(/[\p{L}\p{N}]+/gu) || []).length;
   const boundary = (token, next) => {
     if (!next || next.hard || /[.!?;:…]["'”’)]?$/.test(token)) return 5;
     if (/[,–—]["'”’)]?$/.test(token)) return 3;
@@ -112,25 +111,18 @@
       const start = Math.max(cue.start, previous);
       const end = Math.max(start + 10 * blocks.length, Math.min(cue.end, ordered[index + 1]?.start ?? duration));
       if (end > duration) throw new Error("片尾时间不足以容纳全部字幕，请提前该句或调整相邻区间");
-      const counts = blocks.map(lines => wordCount(lines.join(" ")));
-      const words = cue.words || [];
-      const measured = start === cue.start && end === cue.end && words.length > 0
-        && words.length === counts.reduce((total, value) => total + value, 0) && counts.every(Boolean);
       const weights = blocks.map(lines => lines.join("").length);
       const weight = weights.reduce((total, value) => total + value, 0);
-      let wordIndex = 0, used = 0, cursor = start;
+      let used = 0, cursor = start;
       blocks.forEach((lines, part) => {
         used += weights[part];
-        wordIndex += counts[part];
         const last = part === blocks.length - 1;
-        const suggested = last ? end : measured ? (words[wordIndex - 1][1] + words[wordIndex][0]) / 2
-          : start + (end - start) * used / weight;
+        const suggested = last ? end : start + (end - start) * used / weight;
         const boundary = Math.max(cursor + 10, Math.min(end - 10 * (blocks.length - part - 1), Math.round(suggested)));
-        const estimated = cue.estimated || (blocks.length > 1 && !measured) || start !== cue.start
+        const estimated = cue.estimated || blocks.length > 1 || start !== cue.start
           || end !== cue.end || boundary !== Math.round(suggested);
         result.push({...cue, start:cursor, end:boundary, text:lines.join("\n"),
-          words:[], timing:estimated && cue.timing === "audio" ? "script" : cue.timing,
-          estimated, split:blocks.length > 1});
+          words:[], estimated, split:blocks.length > 1});
         cursor = boundary;
       });
       previous = end;

@@ -199,7 +199,6 @@ class Workbench:
         self.initialize_lock = threading.Lock()
         self.asset_lock = threading.RLock()
         self.thumbnail_lock = threading.Lock()
-        self.subtitle_align_lock = threading.Lock()
         self.source_import_slots = threading.BoundedSemaphore(2)
         self.worker_slots = threading.BoundedSemaphore(2)
         self.batch_queue = Queue()
@@ -1852,35 +1851,42 @@ class Workbench:
 
     def subtitle_source(self, conn, job, item):
         spec = json.loads(job["spec"])
-        shot = next((shot for shot in spec["shots"] if shot["id"] == item["shot"]), None)
+        shot = next((shot for shot in spec.get("shots", []) if shot["id"] == item["shot"]), None)
         revision = spec.get("revision")
-        unavailable = {"reason":"这份成片没有可匹配的脚本对白时间轴，可导入字幕或手动添加。"}
-        if shot and (spec.get("input_mode") == "batch" or spec.get("input_mode") == "source"
-                     and spec.get("source_hash") == auth.digest(shot["prompt"])):
-            cues = subtitles.from_manuscript(shot["prompt"])
-            if not cues:
-                return {"reason":"本片使用确认时的原稿。原稿没有可核对的逐句时码、语种和发声人，请导入字幕或手动添加。"}
-            return {"revision":revision, "source_version":auth.digest(shot["prompt"])[:10], "cues":cues}
-        if not shot or not shot.get("raw") or type(revision) is not int:
+        unavailable = {"reason":"这份成片没有可核对的提交脚本或逐句时码，请导入字幕或手动添加。"}
+        if not shot:
             return unavailable
-        saved = conn.execute("SELECT script FROM revisions WHERE project=? AND number=?",
-                             (job["project"], revision)).fetchone()
-        script = json.loads(saved["script"]) if saved else None
-        if not isinstance(script, dict) or script.get("format") != happywan.FORMAT:
+        mode = spec.get("input_mode")
+        prompt = self.prompt(shot)
+        version = auth.digest(prompt)
+        if mode == "source" and spec.get("source_hash") != version:
             return unavailable
-        part = next((part for part in self.render_happywan(job["project"], script) if part["id"] == shot["id"]), None)
-        if not part or part["text"] != shot["prompt"]:
-            return unavailable
-        timeline = script["parts"][part["number"] - 1]["timeline"]
-        start = happywan.ticks(timeline[0]["start"])
-        cues = [{"start":(happywan.ticks(row["start"]) - start) * 100,
-                 "end":(happywan.ticks(row["end"]) - start) * 100, "text":row["voice"]["text"],
-                 "language":row["voice"]["language"], "timing":"script",
-                 "speaker":"machine" if row["voice"]["kind"] == "device" else "person", "speaker_checked":False}
-                for row in timeline if row["voice"]]
-        if not cues:
-            return {"reason":"这份成片对应的脚本段没有发声台词，可导入字幕或手动添加。"}
-        return {"revision":revision, "segment":part["number"], "cues":cues}
+        if mode not in {"source", "batch"} and shot.get("raw") and type(revision) is int:
+            saved = conn.execute("SELECT script FROM revisions WHERE project=? AND number=?",
+                                 (job["project"], revision)).fetchone()
+            script = json.loads(saved["script"]) if saved else None
+            if isinstance(script, dict) and script.get("format") == happywan.FORMAT:
+                part = next((part for part in self.render_happywan(job["project"], script)
+                             if part["id"] == shot["id"] and part["text"] == prompt), None)
+                if part:
+                    timeline = script["parts"][part["number"] - 1]["timeline"]
+                    start = happywan.ticks(timeline[0]["start"])
+                    cues = [{"start":(happywan.ticks(row["start"]) - start) * 100,
+                             "end":(happywan.ticks(row["end"]) - start) * 100, "text":row["voice"]["text"],
+                             "language":row["voice"]["language"], "timing":"script",
+                             "speaker":"machine" if row["voice"]["kind"] == "device" else "person", "speaker_checked":False}
+                            for row in timeline if row["voice"]]
+                    if not cues:
+                        return {"reason":"这份成片对应的脚本段没有发声台词，可导入字幕或手动添加。"}
+                    return {"revision":revision, "segment":part["number"], "cues":cues}
+        cues = subtitles.from_manuscript(prompt)
+        if cues:
+            return {"revision":revision, "source_version":version[:10], "cues":cues,
+                    "snapshot_kind": "manuscript" if mode in {"source", "batch"} else "prompt",
+                    "entry":shot["timing"] if mode == "batch" else None}
+        if mode in {"source", "batch"}:
+            return {"reason":"本片使用确认时的原稿，但缺少可核对的逐句时码、语种或发声人，请导入字幕或手动添加。"}
+        return unavailable
 
     def job_subtitles(self, user, key, item_id, body=None):
         if body is not None:
@@ -1904,20 +1910,6 @@ class Workbench:
                             DO UPDATE SET revision=excluded.revision, cues=excluded.cues, style=excluded.style""",
                          (key, item_id, revision + 1, pack(cues), pack(style)))
         return {"revision":revision + 1}
-
-    def align_subtitles(self, user, key, item_id):
-        with self.db() as conn:
-            job, item = self.completed_job(conn, user, key, item_id)
-            source = self.subtitle_source(conn, job, item)
-        if not source.get("cues"):
-            raise WorkbenchError(source["reason"], 422)
-        video, _, _ = self.job_media(user, key, item_id)
-        if not self.subtitle_align_lock.acquire(blocking=False):
-            raise WorkbenchError("已有成片在做本地对齐，请稍后重试", 429)
-        try:
-            return subtitles.align(video, source["cues"])
-        finally:
-            self.subtitle_align_lock.release()
 
     def job_media(self, user, key, item_id):
         with self.db() as conn:
@@ -2064,7 +2056,7 @@ def handle(handler, parsed, workbench, serve_file, render, directory):
                 raise WorkbenchError("工作区已切换，请重新载入页面", 409)
         asset = re.fullmatch(r"/assets/([a-f0-9]{32})(?:/(thumbnail|preview|original|download|replace|visibility|product|delete))?", path)
         project = re.fullmatch(r"/projects/([a-f0-9]{32})(?:/(save|rewrite|restore|jobs|assets|source|source-preview|source-apply|happywan|happywan-edit|happywan-failures|vidu-studio|edit|delete))?", path)
-        job = re.fullmatch(r"/jobs/([a-f0-9]{32})(?:/(advance|media|thumbnail|subtitles|subtitle-align|retry)(?:/([a-f0-9]{32}))?)?", path)
+        job = re.fullmatch(r"/jobs/([a-f0-9]{32})(?:/(advance|media|thumbnail|subtitles|retry)(?:/([a-f0-9]{32}))?)?", path)
         observation = re.fullmatch(r"/platform-status/((?:libtv-cli|jimeng|vidu)-[0-9]+)/refresh", path)
         if method in {"GET", "HEAD"}:
             if asset and asset[2] in {"thumbnail", "preview", "original", "download"}:
@@ -2178,8 +2170,6 @@ def handle(handler, parsed, workbench, serve_file, render, directory):
                     result = workbench.confirm(user, body)
                 elif job and job[2] == "subtitles" and job[3]:
                     result = workbench.job_subtitles(user, job[1], job[3], body)
-                elif job and job[2] == "subtitle-align" and job[3]:
-                    result = workbench.align_subtitles(user, job[1], job[3])
                 elif job and job[2] == "advance" and not job[3]:
                     result = workbench.advance(user, job[1])
                 elif job and job[2] == "retry" and job[3]:

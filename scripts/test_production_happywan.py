@@ -19,6 +19,7 @@ import requests
 import production_auth as auth
 import production_happywan as happywan
 import production_platforms as platforms
+import production_subtitles as subtitles
 from production_workbench import Workbench, WorkbenchError, handle, pack, respond, uid
 
 
@@ -799,6 +800,7 @@ def review_subtitles(page, press, cover, device, evidence):
     expect(first).to_have_value("A")
     expect(second).to_have_value("B")
     expect(page.locator("#subtitle-source")).to_contain_text("脚本版本 2 · 第 1 段")
+    expect(editor.locator("li").nth(1)).to_contain_text("历史保存时码")
     press(editor.get_by_role("button", name="跳转第 1 条字幕"))
     assert player.evaluate("(video) => video.currentTime < .05")
     press(editor.get_by_role("button", name="开始延后 0.1 秒"))
@@ -912,6 +914,17 @@ def review_subtitles(page, press, cover, device, evidence):
     page.once("dialog", lambda confirmation: confirmation.dismiss())
     press(editor.get_by_role("button", name="从脚本提取"))
     expect(first).to_have_value(title)
+    page.once("dialog", lambda confirmation: confirmation.accept())
+    press(editor.get_by_role("button", name="从脚本提取"))
+    expect(first).to_have_value("A")
+    expect(page.locator("#subtitle-message")).to_contain_text("时间为脚本预估")
+    if evidence:
+        editor.screenshot(path=evidence / f"{device}-script-only-subtitles.png")
+    page.once("dialog", lambda confirmation: confirmation.accept())
+    press(modal.get_by_role("button", name="关闭"))
+    press(cover)
+    press(toggle)
+    expect(first).to_have_value(title)
     press(page.locator("#subtitle-style summary"))
     page.once("dialog", lambda confirmation: confirmation.accept())
     press(editor.get_by_role("button", name="应用新版竖屏规范"))
@@ -957,15 +970,16 @@ def accept_manual_and_results(origin, store, alice, bob, evidence, calls):
                         "-pix_fmt", "yuv420p", "-movflags", "+faststart", str(folder / "result.mp4")], check=True)
     shots = [{"id":item["id"], "timing":f"第 {item['number']} 段 · 38 秒", "raw":True, "prompt":item["text"]}
              for item in rendered]
+    untimed = {"id":uid(), "timing":"旧原稿", "raw":True, "prompt":"她介绍产品。Ana（西语原声）「Hola」"}
     spec = {"project":key, "title":project["title"], "platform":"vidu", "account_label":"隔离账号",
-            "mode":"live", "revision":2, "model":"happywan", "duration":38, "budget":0, "shots":shots, "refs":[]}
+            "mode":"live", "revision":2, "model":"happywan", "duration":38, "budget":0, "shots":shots + [untimed], "refs":[]}
     with store.db() as conn:
         conn.execute("INSERT INTO revisions VALUES (?, 2, ?, '旧版测试提示词', 0, ?)", (key, pack(script), source_hash))
         conn.execute("UPDATE projects SET head=2 WHERE id=?", (key,))
         conn.execute("INSERT INTO jobs VALUES (?, 'feishu-lan', 'alice', ?, ?, ?, ?, 0)",
                      (job, key, pack(spec), uid(), pack([
-                         {"id":item, "state":"succeeded", "shot":shots[index // 2]["id"], "sample":index % 2 + 1}
-                         for index, item in enumerate([portrait, landscape, broken])])))
+                         {"id":item, "state":"succeeded", "shot":entry["id"], "sample":1}
+                         for item, entry in zip([portrait, landscape, broken], [shots[0], untimed, shots[1]])])))
 
     def call(path, data=None, status=200, token=alice):
         response = requests.request("GET" if data is None else "POST", request_url + path, json=data,
@@ -982,7 +996,10 @@ def accept_manual_and_results(origin, store, alice, bob, evidence, calls):
     call(thumb + portrait, status=404, token=bob)
     call(thumb + broken, status=404)
     captions = f"/jobs/{job}/subtitles/"
-    assert [cue["text"] for cue in call(captions + broken).json()["source"]["cues"]] == ["C", "D"]
+    with patch.object(store, "job_media", side_effect=AssertionError("caption lookup must not open media")):
+        assert [cue["text"] for cue in call(captions + broken).json()["source"]["cues"]] == ["C", "D"]
+        assert "手动添加" in call(captions + landscape).json()["source"]["reason"]
+        call(f"/jobs/{job}/subtitle-align/{portrait}", {}, status=404)
     call(captions + portrait, status=404, token=bob)
     call(captions + portrait, {"revision":0, "cues":[]}, 404, bob)
     call(captions + portrait, {"revision":0, "cues":[{"start":0, "end":39000, "text":"超出片尾"}]}, 422)
@@ -1003,7 +1020,10 @@ def accept_manual_and_results(origin, store, alice, bob, evidence, calls):
             context.route("**/*", lambda route: route.continue_() if route.request.url.startswith(origin + "/") else route.abort())
             page = context.new_page()
             media_requests = []
+            subtitle_posts = []
             page.on("request", lambda request: media_requests.append(request.url) if "/media/" in request.url else None)
+            page.on("request", lambda request: subtitle_posts.append(request.url)
+                    if request.method == "POST" and "/subtitle" in request.url else None)
             press = lambda locator: locator.tap() if mobile else locator.click()
             page.goto(origin + auth.PAGE)
             if mobile:
@@ -1117,7 +1137,8 @@ def accept_manual_and_results(origin, store, alice, bob, evidence, calls):
             stored = call(captions + portrait).json()
             assert stored["style"]["layout"] == "portrait" and stored["cues"][1]["speaker_checked"]
             with store.db() as conn:
-                historical = [{"start":0, "end":1000, "text":"A"}, {"start":1000, "end":2000, "text":"B"}]
+                historical = [{"start":0, "end":1000, "text":"A"},
+                              {"start":1000, "end":2000, "text":"B", "timing":"audio", "words":[[1300, 1700]]}]
                 conn.execute("INSERT OR REPLACE INTO job_subtitles VALUES (?, ?, 1, ?, ?)",
                              (job, portrait, pack(historical), pack({"x":540, "y":1560, "size":60, "color":"#FFFFFF"})))
             press(covers.first)
@@ -1141,6 +1162,14 @@ def accept_manual_and_results(origin, store, alice, bob, evidence, calls):
             assert player.evaluate("(video) => video.textTracks[0].mode") == "disabled"
             if evidence:
                 modal.screenshot(path=evidence / f"{device}-result-landscape.png")
+            press(page.get_by_role("button", name="字幕", exact=True))
+            expect(page.locator("#subtitle-source")).to_contain_text("手动添加")
+            expect(page.locator("#subtitle-extract")).to_be_disabled()
+            expect(page.locator("#subtitle-add")).to_be_enabled()
+            expect(page.locator("#subtitle-import")).to_be_enabled()
+            expect(page.locator("#subtitle-align")).to_have_count(0)
+            if evidence:
+                page.locator("#subtitle-editor").screenshot(path=evidence / f"{device}-script-only-no-timecodes.png")
             press(modal.get_by_role("button", name="关闭"))
             press(page.locator("#tab-story"))
             press(page.locator("#history-button"))
@@ -1160,12 +1189,13 @@ def accept_manual_and_results(origin, store, alice, bob, evidence, calls):
                 expect(modal).to_be_hidden()
                 assert player.evaluate("(video) => video.paused && !video.hasAttribute('src')")
                 expect(page.locator("#jobs .result-cover")).to_have_count(0)
+            assert subtitle_posts and all(f"/jobs/{job}/subtitles/" in url for url in subtitle_posts)
             context.close()
             with store.db() as conn:
                 conn.execute("DELETE FROM job_subtitles WHERE job=? AND item=?", (job, portrait))
         browser.close()
     assert calls == before, calls[len(before):]
-    print("PASS desktop/mobile local edits, versioned script subtitles, sync, SRT/VTT round trips, privacy and inline playback")
+    print("PASS desktop/mobile script-only subtitles, re-extract, legacy tracks, missing timecodes, exports and zero audio requests")
 
 
 def accept_source_files_and_direct(origin, store, alice, bob, evidence, calls):
@@ -1232,8 +1262,11 @@ def accept_source_files_and_direct(origin, store, alice, bob, evidence, calls):
     assert detail["source"] == "Edited later"
     stale = provider_plans["vidu"]
     request("/jobs", {"plan":stale["id"], "budget":0, "confirm":True}, status=409)
-    captions = request(f"/jobs/{job['id']}/subtitles/{items[0]['id']}")
+    with patch.object(store, "job_media", side_effect=AssertionError("raw subtitle lookup must use the frozen manuscript")):
+        captions = request(f"/jobs/{job['id']}/subtitles/{items[0]['id']}")
     assert [cue["speaker"] for cue in captions["source"]["cues"]] == ["person", "machine"]
+    assert [cue["language"] for cue in captions["source"]["cues"]] == ["西语", "英语"]
+    assert all(cue["timing"] == "script" for cue in captions["source"]["cues"])
     assert captions["source"]["source_version"] == old["source_hash"][:10]
     oversize = store.create(user, {"title":"Length limit isolated", "source":"x" * 10001})
     error = request("/plans", session | {"account":"mock-jimeng", "model":"Seedance_2.5", "project":oversize["id"],
@@ -1342,7 +1375,9 @@ def accept_generation_batches(origin, store, alice, bob, evidence, calls):
         asset = conn.execute("SELECT blob, name FROM assets WHERE id=?", (board,)).fetchone()
     for file in store.asset_paths(asset["blob"], asset["name"]):
         Image.new("RGB", (160, 110), "#7f9578").save(file)
-    first = "总时长：8.4 秒\n镜头第一行。\n镜头第二行。"
+    first = ("总时长：8.4 秒\n镜头第一行。\n镜头第二行。\n"
+             "[00:00.150 --> 00:01,400] 镜头移近。Ana（西班牙语原声）「¿Dónde está?」\n"
+             "1.4–2.84秒 动作。 米黄色机器（英语译音）“Where is it?”")
     second = "0–14.2秒，镜头。\n第二份原文。"
     third = "总时长：9 秒\n隔离第三条。"
 
@@ -1394,8 +1429,14 @@ def accept_generation_batches(origin, store, alice, bob, evidence, calls):
         for _ in range(3):
             done = api(resource + "/advance", {})
     assert [item["state"] for item in done["items"]] == ["succeeded","succeeded"]
-    captions = api(resource + "/subtitles/" + other_id)
-    assert "确认时的原稿" in captions["source"]["reason"]
+    with patch.object(store, "job_media", side_effect=AssertionError("batch subtitle lookup must use the selected manuscript")):
+        captions = api(resource + "/subtitles/" + failed_id)
+        assert [(cue["start"], cue["end"], cue["language"], cue["speaker"]) for cue in captions["source"]["cues"]] == [
+            (150, 1400, "西语", "person"), (1400, 2840, "英语", "machine")]
+        assert [cue["text"] for cue in captions["source"]["cues"]] == ["¿Dónde está?", "Where is it?"]
+        assert captions["source"]["entry"] == "文案 1"
+        assert all(cue["timing"] == "script" for cue in captions["source"]["cues"])
+        assert "确认时的原稿" in api(resource + "/subtitles/" + other_id)["source"]["reason"]
 
     # Exercise production scheduling and provider inputs using an entirely in-process adapter.
     fake_account = {"id":"fake", "mode":"live", "binding":"isolated-ref", "label":"隔离账号", "platform":"vidu"}
@@ -1624,9 +1665,15 @@ def main():
                     accept_api(origin, store, alice, bob, video, blocked, calls)
                     accept_ai_and_projects(origin, store, alice, bob, video, calls)
                     accept_dialog_icons(origin, store, evidence)
-                    accept_manual_and_results(origin, store, alice, bob, evidence, calls)
-                    accept_source_files_and_direct(origin, store, alice, bob, evidence, calls)
-                    accept_generation_batches(origin, store, alice, bob, evidence, calls)
+                    with patch.object(subtitles, "subprocess", wraps=subprocess) as subtitle_process:
+                        def duration_probe(command, **kwargs):
+                            assert command[0] == "ffprobe" and "format=duration" in command, "subtitle audio processing is disabled"
+                            return subprocess.run(command, **kwargs)
+
+                        subtitle_process.run.side_effect = duration_probe
+                        accept_manual_and_results(origin, store, alice, bob, evidence, calls)
+                        accept_source_files_and_direct(origin, store, alice, bob, evidence, calls)
+                        accept_generation_batches(origin, store, alice, bob, evidence, calls)
                     accept_browser(origin, video, evidence)
                     accept_project_icons(origin, evidence)
                 finally:

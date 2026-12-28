@@ -1,14 +1,8 @@
-"""Validate a plain-text subtitle track against its actual local video."""
+"""Extract submitted script cues and validate saved subtitle tracks."""
 
-import json
-import os
 import re
 import subprocess
-import sys
-import tempfile
-import unicodedata
 from decimal import Decimal, InvalidOperation
-from pathlib import Path
 
 from production_auth import WorkbenchError
 
@@ -17,23 +11,45 @@ MAX_CUES = 500
 MAX_TEXT_BYTES = 160_000
 LEGACY_STYLE = {"layout":"legacy", "x":540, "y":1560, "size":60, "color":"#FFFFFF", "machine_color":"#FFFFFF"}
 PORTRAIT_STYLE = {"layout":"portrait", "x":367, "y":913, "size":38, "color":"#FFFFFF", "machine_color":"#FFF1AF"}
-LOCAL_MODEL = Path("/workspace/data/model_cache/huggingface/hub/models--Systran--faster-whisper-small/"
-                   "snapshots/536b0662742c02347bc0e980a01041f333bce120")
-LANGUAGES = {"英语":"en", "西语":"es", "中文":"zh", "普通话":"zh", "法语":"fr"}
+TIMECODE = r"(?:\d{1,2}:){0,2}\d{1,3}(?:[.,]\d{1,3})?"
+INTERVAL = re.compile(rf"^\s*(?:[-*]\s+)?[【\[]?\s*(?P<start>{TIMECODE})\s*(?:秒|s)?\s*"
+                      rf"(?:-->|[-–—~～]|至)\s*(?P<end>{TIMECODE})(?P<unit>\s*(?:秒|s\b))?"
+                      r"(?=$|[\s】\]：:])\s*[】\]]?\s*[：:]?\s*", re.I)
+VOICE = re.compile(r"[（(](英语|西班牙语|西语|汉语|中文|普通话|法语|英文|西文|English|Español)"
+                   r"(?:\s*(?:原声|画外音|译音|播报|跟读))?[）)]\s*[：:]?\s*"
+                   r"(?:「([^「」]+)」|“([^“”]+)”|\"([^\"]+)\")", re.I)
+LANGUAGE_NAMES = {"english":"英语", "英文":"英语", "español":"西语", "西班牙语":"西语", "西文":"西语", "汉语":"中文"}
+DEVICE = re.compile(r"(?:^|[\s：:；;。？！])米黄色机器$")
+
+
+def timestamp(value):
+    seconds = Decimal(0)
+    for component in value.replace(",", ".").split(":"):
+        seconds = seconds * 60 + Decimal(component)
+    return int(seconds * 1000)
 
 
 def from_manuscript(text):
-    # Only use explicitly timed speech. Prose and scene directions are not subtitles.
-    lines = re.finditer(r"(?m)^[ \t]*(\d{1,3}(?:\.\d{1,3})?)[ \t]*[–—-][ \t]*(\d{1,3}(?:\.\d{1,3})?)"
-                        r"[ \t]*秒[ \t]+([^\n（）「」]{1,60})（(英语|西语|中文|普通话|法语)(?:原声|画外音|译音|播报)?）"
-                        r"[ \t]*[：:]?[ \t]*「([^「」\n]+)」[ \t]*$", text)
     cues = []
-    for line in lines:
-        start, end = (int(Decimal(value) * 1000) for value in line.group(1, 2))
-        if not start < end or (cues and start < cues[-1]["end"]) or len(cues) >= MAX_CUES:
+    for line in text.splitlines():
+        interval = INTERVAL.match(line)
+        if not interval or not (interval["unit"] or ":" in interval["start"] or ":" in interval["end"]):
+            continue
+        utterance = line[interval.end():]
+        voices = list(VOICE.finditer(utterance))
+        if not voices:
+            continue
+        voice = voices[0]
+        speaker = utterance[:voice.start()].strip()
+        if not speaker:
+            continue
+        start, end = (timestamp(interval[field]) for field in ("start", "end"))
+        if len(voices) != 1 or start >= end or (cues and start < cues[-1]["end"]) or len(cues) >= MAX_CUES:
             return []
-        cues.append({"start":start, "end":end, "language":line[4], "text":line[5],
-                     "speaker":"machine" if line[3].strip() == "米黄色机器" else "person",
+        language = voice[1]
+        cues.append({"start":start, "end":end, "language":LANGUAGE_NAMES.get(language.casefold(), language),
+                     "text":next(part for part in voice.groups()[1:] if part is not None),
+                     "speaker":"machine" if DEVICE.search(speaker) else "person",
                      "speaker_checked":False, "timing":"script"})
     return cues
 
@@ -124,84 +140,3 @@ def validate(cues, duration):
     if size > MAX_TEXT_BYTES:
         raise WorkbenchError("字幕文字总量超过 160 KB", 422)
     return sorted(result, key=lambda cue: cue["start"])
-
-
-def words(text):
-    value = "".join(char for char in unicodedata.normalize("NFKD", text.casefold())
-                    if not unicodedata.combining(char))
-    return re.findall(r"[^\W_]+", value)
-
-
-def match_audio(cues, recognized, duration):
-    result = []
-    last = 0
-    for cue in cues:
-        wanted = words(cue["text"])
-        tokens = recognized.get(LANGUAGES.get(cue["language"]), [])
-        options = []
-        if len(wanted) >= 2:
-            for index in range(len(tokens) - len(wanted) + 1):
-                span = tokens[index:index + len(wanted)]
-                start, end = span[0][1], span[-1][2]
-                if (last <= start < end <= duration and abs(start - cue["start"]) <= 2500
-                        and abs(end - cue["end"]) <= 3200
-                        and [word[0] for word in span] == wanted and all(word[3] >= .55 for word in span)):
-                    options.append((start, end, [[word[1], min(word[2], end)] for word in span]))
-        if len(options) == 1:
-            start, end, stamps = options[0]
-            result.append({**cue, "start":start, "end":end, "timing":"audio", "words":stamps})
-            last = end
-        else:
-            result.append(cue)
-            last = max(last, cue["end"])
-    # Keep measured cues only where they and the necessary estimates form a sequential timeline.
-    for index in range(len(result) - 2, -1, -1):
-        if result[index]["timing"] == "audio" and result[index]["end"] > result[index + 1]["start"]:
-            result[index] = cues[index]
-    return result
-
-
-def align(video, cues):
-    duration = media_duration(video)
-    if duration > 120_000:
-        raise WorkbenchError("本地对齐支持不超过 120 秒的成片，请使用逐句听校", 422)
-    if not all((LOCAL_MODEL / name).is_file() for name in ("model.bin", "config.json", "tokenizer.json", "vocabulary.txt")):
-        raise WorkbenchError("本地转录模型未就绪，可用脚本预估和逐句听校", 503)
-    try:
-        reply = subprocess.run([sys.executable, __file__, str(video)],
-                               input=json.dumps({"cues":cues, "duration":duration}, ensure_ascii=False).encode("utf-8"),
-                               stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, timeout=110, check=True,
-                               env={**os.environ, "HF_HUB_OFFLINE":"1", "TRANSFORMERS_OFFLINE":"1"})
-        result = json.loads(reply.stdout)
-    except subprocess.TimeoutExpired as exc:
-        raise WorkbenchError("本地音频对齐超时，当前字幕未修改", 504) from exc
-    except (OSError, subprocess.SubprocessError, ValueError) as exc:
-        raise WorkbenchError("成片无可读音轨或本地识别未完成，可继续逐句听校", 422) from exc
-    return {"cues":result, "matched":sum(cue["timing"] == "audio" for cue in result)}
-
-
-def recognize(video, cues, duration):
-    from faster_whisper import WhisperModel
-
-    supported = sorted({LANGUAGES[cue["language"]] for cue in cues if cue["language"] in LANGUAGES})
-    if not supported:
-        return cues
-    recognized = {}
-    with tempfile.TemporaryDirectory() as folder:
-        wav = Path(folder) / "audio.wav"
-        subprocess.run(["ffmpeg", "-nostdin", "-v", "error", "-protocol_whitelist", "file", "-i", video,
-                        "-map", "0:a:0", "-ac", "1", "-ar", "16000", str(wav)],
-                       stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, check=True, timeout=12)
-        model = WhisperModel(str(LOCAL_MODEL), device="cpu", compute_type="int8", cpu_threads=4,
-                             num_workers=1, local_files_only=True)
-        for language in supported:
-            segments, _ = model.transcribe(str(wav), language=language, beam_size=1,
-                                           condition_on_previous_text=False, word_timestamps=True)
-            recognized[language] = [(token, round(word.start * 1000), round(word.end * 1000), word.probability)
-                                    for segment in segments for word in (segment.words or []) for token in words(word.word)]
-    return match_audio(cues, recognized, duration)
-
-
-if __name__ == "__main__":
-    value = json.load(sys.stdin)
-    print(json.dumps(recognize(sys.argv[1], value["cues"], value["duration"]), ensure_ascii=True))
