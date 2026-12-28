@@ -645,6 +645,8 @@ def accept_manual_and_results(origin, store, alice, bob, evidence, calls):
             context.add_cookies([{"name":auth.LAN_SESSION, "value":alice, "url":origin}])
             context.route("**/*", lambda route: route.continue_() if route.request.url.startswith(origin + "/") else route.abort())
             page = context.new_page()
+            media_requests = []
+            page.on("request", lambda request: media_requests.append(request.url) if "/media/" in request.url else None)
             press = lambda locator: locator.tap() if mobile else locator.click()
             page.goto(origin + auth.PAGE)
             if mobile:
@@ -704,7 +706,7 @@ def accept_manual_and_results(origin, store, alice, bob, evidence, calls):
             expect(covers.first.locator("img")).to_be_visible()
             expect(covers.nth(1).locator("img")).to_be_visible()
             expect(covers.last).to_contain_text("封面暂不可用")
-            assert not page.locator("#player").get_attribute("src")
+            assert not media_requests and not page.locator("#player").get_attribute("src")
             if evidence:
                 page.locator("#job-panel").screenshot(path=evidence / f"{device}-result-covers.png")
             modal = page.locator("#media-dialog")
@@ -714,7 +716,8 @@ def accept_manual_and_results(origin, store, alice, bob, evidence, calls):
             page.wait_for_function("document.getElementById('player').videoHeight > 0")
             assert player.evaluate("(video) => video.videoHeight > video.videoWidth && !video.paused && video.playsInline")
             assert page.evaluate("!document.fullscreenElement")
-            expect(modal.get_by_role("link", name="下载成片")).to_have_attribute("href", f"{auth.API}/jobs/{job}/media/{portrait}?download=1")
+            expect(modal.get_by_role("link", name="下载成片")).to_have_attribute(
+                "href", f"{request_url}/jobs/{job}/media/{portrait}?download=1")
             if evidence:
                 modal.screenshot(path=evidence / f"{device}-result-player.png")
             if mobile:

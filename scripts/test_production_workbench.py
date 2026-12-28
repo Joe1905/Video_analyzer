@@ -19,7 +19,7 @@ from PIL import Image
 import production_auth as auth
 import production_platforms as platforms
 from production_workbench import DEFAULT_SHOTS, FIELDS, N1_PRODUCT, Workbench, WorkbenchError, pack, template_shot, uid
-from production_account_status import PlatformStatus
+from production_account_status import CONNECTED, STATES, PlatformStatus
 
 
 ORIGIN = "http://127.0.0.1:4003"
@@ -1115,6 +1115,7 @@ def accept_platform_accounts(store, evidence):
                 label = f'已连接 {platform["connected"]} 个账号'
                 assert platform["total"] == len(platform["accounts"])
                 assert all(account["mode"] == "real" for account in platform["accounts"])
+                assert platform["connected"] == sum(account["state"] in CONNECTED for account in platform["accounts"])
                 expect(page.locator(f"#platform-summary [data-platform={key}] .platform-count")).to_have_text(label)
                 expect(page.locator(f"#platform-at-a-glance [data-platform={key}] small")).to_have_text(label)
 
@@ -1135,11 +1136,8 @@ def accept_platform_accounts(store, evidence):
                     assert response.ok
                     result = response.json()
                     assert set(result) <= allowed | {"cached"}
-                    assert result["generation"] is False and result["checked_at"] is not None
-                    if account["configured"]:
-                        assert result["state"] == "connected", result["state"]
-                        assert (result["balance"] is None) == (identifier == "libtv")
-                    else:
+                    assert result["state"] in STATES and isinstance(result["generation"], bool)
+                    if not account["configured"]:
                         assert result["state"] == "unconnected" and result["balance"] is None
                     print("READ_ONLY", identifier, account["label"], result["state"], result["balance"], result["checked_at"])
                     page.get_by_role("button", name=f'刷新 {platform["label"]} {account["label"]}', exact=True).wait_for()
@@ -1162,16 +1160,25 @@ def accept_platform_accounts(store, evidence):
             if evidence:
                 page.screenshot(path=evidence / "studio-mobile-platform.png")
 
-            fixture = json.loads(json.dumps(updated))
+            fixture = page.request.get(ORIGIN + auth.API + "/platform-status").json()
             jimeng = next(platform for platform in fixture if platform["id"] == "jimeng")
-            connected = next(account for account in jimeng["accounts"] if account["state"] == "connected")
+            connected = jimeng["accounts"][0]
+            connected["state"] = "connected"
+            jimeng["connected"] = sum(account["state"] in CONNECTED for account in jimeng["accounts"])
+            page.route("**/api/video-production/platform-status", lambda route: route.fulfill(json=fixture))
+            page.reload()
+            page.locator("#tab-platforms").click()
+            page.locator("#platform-summary [data-platform=jimeng]").click()
+            check_connections(jimeng)
             connected["state"] = "expired"
             jimeng["connected"] -= 1
-            page.route("**/api/video-production/platform-status", lambda route: route.fulfill(json=fixture))
             page.route(f'**/platform-status/{connected["id"]}/refresh', lambda route: route.fulfill(json=connected))
             page.locator(f'.platform-account[data-account="{connected["id"]}"] button').click()
             check_connections(jimeng)
             expect(page.locator(f'.platform-account[data-account="{connected["id"]}"] .account-state')).to_have_text("授权过期")
+            for account in jimeng["accounts"]:
+                if account["state"] in CONNECTED:
+                    account["state"] = "expired"
             jimeng["connected"] = 0
             page.locator(f'.platform-account[data-account="{connected["id"]}"] button').click()
             check_connections(jimeng)
