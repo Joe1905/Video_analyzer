@@ -731,14 +731,15 @@ def review_portrait_subtitles(page, press, cover, device, evidence):
         const stamps = text.match(/[\p{L}\p{N}]+/gu).map((_, i) => [i * 110, i * 110 + 90]);
         const end = stamps.at(-1)[1];
         const output = layout.format([{start:0, end, words:stamps, text, timing:"audio"}], layout.PORTRAIT, end);
-        return {text, output, measured:output.map(cue => cue.text.split("\n").map(line => layout.measure(line, 38)))};
+        const withoutWords = layout.format([{start:0, end, text, timing:"audio"}], layout.PORTRAIT, end);
+        return {text, output, withoutWords, measured:output.map(cue => cue.text.split("\n").map(line => layout.measure(line, 38)))};
     }""")
     assert len(split["output"]) >= 3
     assert " ".join(cue["text"].replace("\n", " ") for cue in split["output"]) == split["text"]
     assert all(len(widths) <= 2 and max(widths) <= 500 for widths in split["measured"])
-    assert all(a["end"] == b["start"] and a["end"] % 110 == 100
-               for a, b in zip(split["output"], split["output"][1:]))
-    assert all(cue["timing"] == "audio" for cue in split["output"])
+    assert split["output"] == split["withoutWords"]
+    assert all(a["end"] == b["start"] for a, b in zip(split["output"], split["output"][1:]))
+    assert all(cue["timing"] == "audio" and cue["estimated"] for cue in split["output"])
     with page.expect_download() as ready:
         press(editor.get_by_role("button", name="导出 ASS"))
     ass = ready.value.path().read_text(encoding="utf-8")
