@@ -1917,7 +1917,10 @@ def accept_burned_subtitles(origin, store, evidence):
             expect(first).to_have_value("EDITED")
             page.once("dialog", lambda confirmation: confirmation.accept())
             press(editor.get_by_role("button", name="清空字幕"))
-            press(save)
+            with page.expect_response(lambda response: response.url.endswith(captions) and response.request.method == "POST") as cleared:
+                press(save)
+            assert cleared.value.json()["output"]["state"] == "original"
+            expect(editor.locator("#subtitle-state")).to_have_text("已保存")
             expect(player).to_have_attribute("src", auth.API + media)
             with page.expect_download() as received:
                 press(modal.get_by_role("link", name="下载成片"))

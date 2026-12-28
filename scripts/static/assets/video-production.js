@@ -1977,6 +1977,8 @@
     const desired = rendered ? session.src + "?subtitled=" + output.revision : session.src;
     const mismatched = !preference.editing && output?.revision > preference.revision;
     subtitleEditor.setBurned(Boolean(rendered || mismatched));
+    $("download").setAttribute("aria-disabled", String(Boolean(preference.saving)
+      || output?.state === "processing" || output?.state === "failed"));
     if (video.getAttribute("src") === desired) return;
     const position = video.currentTime;
     const autoplay = !video.paused;
@@ -1995,7 +1997,6 @@
       : output.state === "ready" ? "硬字幕成片已就绪" : output.error || "";
     status.hidden = !status.textContent;
     $("subtitle-output-retry").hidden = output.state !== "failed";
-    $("download").setAttribute("aria-disabled", String(output.state === "processing" || output.state === "failed"));
     syncResultVideo(session);
   }
   async function refreshSubtitleOutput(session, retry = false) {
@@ -2010,6 +2011,11 @@
     }
   }
   async function downloadResult(href, path) {
+    if (resultPreview?.path === path && resultPreview.preference.saving) {
+      $("subtitle-output-state").textContent = "正在保存最新字幕，请稍后下载。";
+      $("subtitle-output-state").hidden = false;
+      return;
+    }
     const workspace = app;
     const scope = renderId();
     const status = await api(path);

@@ -182,7 +182,7 @@
       for (const field of styleFields) styleInput(field).disabled = !ready;
       $("default-style").disabled = $("portrait-style").disabled = !ready;
       if (state) presentation({visible:$("visible").checked, editing:!$("editor").hidden && (state.editing || dirty()),
-        revision:state.revision});
+        revision:state.revision, saving:state.saving});
     }
 
     function updateTimes(typing) {
