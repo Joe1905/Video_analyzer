@@ -57,13 +57,13 @@
     return result;
   }
 
-  function wraps(text, size) {
+  function wraps(text, size, limit) {
     const widths = new Map();
     const width = value => {
       if (!widths.has(value)) widths.set(value, measure(value, size));
       return widths.get(value);
     };
-    const fits = value => width(value) <= LIMIT;
+    const fits = value => width(value) <= limit;
     const atoms = tokens(text, fits);
     function linesAt(start) {
       const lines = [];
@@ -90,7 +90,7 @@
       const final = farthest === atoms.length;
       const score = ({line, second}) => {
         const reach = (second.end - offset) / (farthest - offset);
-        const balance = 1 - Math.abs(width(line.line) - width(second.line)) / LIMIT;
+        const balance = 1 - Math.abs(width(line.line) - width(second.line)) / limit;
         return 12 * reach + line.pause * .6 + second.pause * .75 + balance;
       };
       const {line, second} = choices.filter(option => final ? option.second.end === farthest
@@ -101,16 +101,41 @@
     return blocks;
   }
 
+  function balancedBlocks(text, size, limit) {
+    const blocks = wraps(text, size, limit);
+    if (blocks.length < 2 || text.includes("\n")) return blocks;
+    const midpoint = Math.floor(blocks.length / 2);
+    const target = midpoint / blocks.length;
+    const words = [...text.matchAll(/\S+/gu)];
+    const boundaries = words.slice(1).flatMap((word, index) => {
+      const delta = Math.abs(word.index / text.length - target);
+      if (delta > .24) return [];
+      const pause = /[,.!?;:…][”’")]*$/.test(words[index][0]) ? .12
+        : /^(in|on|at|near|with|from|and|but|because|en|con|por|para|y|pero|porque)$/i.test(word[0]) ? .08 : 0;
+      return [{index:word.index, score:delta - pause}];
+    }).sort((a, b) => a.score - b.score);
+    for (const {index} of boundaries.slice(0, 16)) {
+      const left = text.slice(0, index).trimEnd();
+      const right = text.slice(index);
+      if (wraps(left, size, limit).length <= midpoint && wraps(right, size, limit).length <= blocks.length - midpoint) {
+        return [...balancedBlocks(left, size, limit), ...balancedBlocks(right, size, limit)];
+      }
+    }
+    return blocks;
+  }
+
   function format(cues, style, duration) {
     const ordered = [...cues].filter(cue => cue.text.trim()).sort((a, b) => a.start - b.start);
     if (style.layout !== "portrait") return ordered;
     const result = [];
     let previous = 0;
     ordered.forEach((cue, index) => {
-      const blocks = wraps(cue.text, style.size);
+      const limit = Math.min(LIMIT, 2 * Math.min(style.x, 720 - style.x)) - 3;
+      const blocks = balancedBlocks(cue.text, style.size, limit);
       const start = Math.max(cue.start, previous);
-      const end = Math.max(start + 10 * blocks.length, Math.min(cue.end, ordered[index + 1]?.start ?? duration));
-      if (end > duration) throw new Error("片尾时间不足以容纳全部字幕，请提前该句或调整相邻区间");
+      const end = Math.min(cue.end, ordered[index + 1]?.start ?? duration);
+      if (end - start < 10 * blocks.length) throw new Error("第 " + (index + 1) + " 条字幕的时间不足或与下一句重叠，请校时");
+      const minimum = Math.min(900, Math.floor((end - start) / blocks.length));
       const weights = blocks.map(lines => lines.join("").length);
       const weight = weights.reduce((total, value) => total + value, 0);
       let used = 0, cursor = start;
@@ -118,7 +143,7 @@
         used += weights[part];
         const last = part === blocks.length - 1;
         const suggested = last ? end : start + (end - start) * used / weight;
-        const boundary = Math.max(cursor + 10, Math.min(end - 10 * (blocks.length - part - 1), Math.round(suggested)));
+        const boundary = Math.max(cursor + minimum, Math.min(end - minimum * (blocks.length - part - 1), Math.round(suggested)));
         const estimated = cue.estimated || blocks.length > 1 || start !== cue.start
           || end !== cue.end || boundary !== Math.round(suggested);
         result.push({...cue, start:cursor, end:boundary, text:lines.join("\n"),

@@ -2035,6 +2035,7 @@ def accept_subtitle_wrapping(origin, store, evidence):
     machine = [cue for cue in canonical["cues"] if 8000 <= cue["start"] < 12000]
     assert machine[0]["start"] == 8000 and machine[-1]["end"] == 12000
     assert all(len(cue["text"].splitlines()) <= 2 for cue in machine)
+    assert all(cue["end"] - cue["start"] >= 900 and len(cue["text"].split()) >= 3 for cue in machine)
     assert " ".join(cue["text"].replace("\n", " ") for cue in machine) == legacy_cues[0]["text"]
     assert all(a["end"] == b["start"] for a,b in zip(machine,machine[1:]))
     assert r"\an5\pos(367,913)" in canonical["ass"] and r"\N" in canonical["ass"]

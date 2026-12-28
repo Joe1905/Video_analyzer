@@ -238,23 +238,47 @@ def caption_lines(text, size, limit):
     return lines
 
 
+def balanced_blocks(text, size, limit):
+    lines = caption_lines(text, size, limit)
+    total = (len(lines) + 1) // 2
+    if total > 1 and "\n" not in text:
+        # Keep punctuation and continuous phrases together while avoiding a one-word tail.
+        halfway = total // 2
+        target = halfway / total
+        words = list(re.finditer(r"\S+", text))
+        candidates = []
+        for previous, following in zip(words, words[1:]):
+            position = following.start()
+            delta = abs(position / len(text) - target)
+            if delta > .24:
+                continue
+            pause = .12 if re.search(r"[,.!?;:…][”’\")]*$", previous[0]) else .08 if re.fullmatch(
+                r"in|on|at|near|with|from|and|but|because|en|con|por|para|y|pero|porque", following[0], re.I) else 0
+            candidates.append((delta - pause, position))
+        for _, position in sorted(candidates)[:16]:
+            left, right = text[:position].rstrip(), text[position:]
+            if len(caption_lines(left, size, limit)) <= 2 * halfway and len(caption_lines(right, size, limit)) <= 2 * (total - halfway):
+                return balanced_blocks(left, size, limit) + balanced_blocks(right, size, limit)
+    return ["\n".join(lines[offset:offset + 2]) for offset in range(0, len(lines), 2)]
+
+
 def format_portrait(cues, styling):
     limit = min(500, 2 * min(styling["x"], 720 - styling["x"])) - 3
     output = []
     for index, cue in enumerate(cues):
-        lines = caption_lines(cue["text"], styling["size"], limit)
-        blocks = ["\n".join(lines[offset:offset + 2]) for offset in range(0, len(lines), 2)]
+        blocks = balanced_blocks(cue["text"], styling["size"], limit)
         start = max(cue["start"], output[-1]["end"] if output else 0)
         end = min(cue["end"], cues[index + 1]["start"]) if index + 1 < len(cues) else cue["end"]
         if end - start < 10 * len(blocks):
             raise WorkbenchError(f"第 {index + 1} 条字幕的时间不足或与下一句重叠，请校时后保存。", 422)
+        minimum = min(900, (end - start) // len(blocks))
         weights = [max(1, len(block.replace("\n", ""))) for block in blocks]
         total = sum(weights)
         cursor, used = start, 0
         for number, (block, weight) in enumerate(zip(blocks, weights), 1):
             used += weight
-            upper = end - 10 * (len(blocks) - number)
-            boundary = max(cursor + 10, min(upper, start + round((end - start) * used / total)))
+            upper = end - minimum * (len(blocks) - number)
+            boundary = max(cursor + minimum, min(upper, start + round((end - start) * used / total)))
             output.append({**cue, "start":cursor, "end":boundary, "text":block, "words":[],
                            "estimated":bool(cue.get("estimated") or len(blocks) > 1 or start != cue["start"] or end != cue["end"]),
                            "split":len(blocks) > 1})
