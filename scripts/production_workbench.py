@@ -441,15 +441,15 @@ class Workbench:
                 item["origin"] = clean(entry["origin"], 100, "文案来源", False)
             override = entry.get("duration_override")
             if override is not None:
-                if type(override) is not int or override <= 0:
-                    raise WorkbenchError("单条时长须选填正整数秒", 422)
+                if not platforms.valid_duration_input(override):
+                    raise WorkbenchError(f"单条时长须为 1–{platforms.MAX_DURATION_INPUT} 的整数秒", 422)
                 item["duration_override"] = override
             documents.append(item)
         if settings is not None:
             account_id = clean(settings.get("account"), 64, "平台账号", False)
             account = self.account(user, account_id, config) if account_id else None
             platform = account["platform"] if account else clean(settings.get("platform"), 32, "制作平台")
-            values = platforms.parameters(platform, settings)
+            values = platforms.parameters(platform, settings, draft_duration=True)
             if settings.get("duration_mode") not in {"auto", "manual"}:
                 raise WorkbenchError("请选择制作时长策略", 422)
             refs = self.refs(conn, user, settings.get("refs"), platform, config, values["model"])
@@ -1418,6 +1418,7 @@ class Workbench:
                     if candidate["kind"] == "image" and candidate["product_id"] == N1_PRODUCT:
                         default_ref = reference
         return {"name": user["name"], "projects": self.projects(user), "platforms": platforms.CONTRACTS,
+                "max_duration_input":platforms.MAX_DURATION_INPUT,
                 "collections":self.collections(user), "generation_defaults":self.generation_defaults(user, config, accounts),
                 "ratios": platforms.RATIOS, "visibility": VISIBILITY, "manage": self.can_manage(user, config),
                 "asset_products": ASSET_PRODUCTS, "default_asset_product": N1_PRODUCT,
@@ -1553,10 +1554,10 @@ class Workbench:
         if not self.selectable_account(account, config):
             raise WorkbenchError("请选择一个已授权且可制作的账号", 409)
         platform = account["platform"]
-        spec = platforms.parameters(platform, body)
         studio = body.get("studio")
         original = body.get("input_mode") == "source"
         batch = body.get("input_mode") == "batch"
+        spec = platforms.parameters(platform, body, draft_duration=batch or original and "duration_mode" in body)
         with self.db() as conn:
             project = self.project(conn, user, body.get("project"))
             if collection is None and conn.execute("SELECT 1 FROM production_collections WHERE project=?", (project["id"],)).fetchone():
@@ -1703,10 +1704,10 @@ class Workbench:
             raise WorkbenchError("请填写至少一条文案", 422)
         overrides = body.get("entry_durations", [None] * len(entries))
         if not isinstance(overrides, list) or len(overrides) != len(entries) or any(
-                value is not None and (type(value) is not int or value <= 0) for value in overrides):
-            raise WorkbenchError("单条时长与文案没有对应，或数据格式错误", 422)
+                value is not None and not platforms.valid_duration_input(value) for value in overrides):
+            raise WorkbenchError(f"单条时长须与文案一一对应，并填写 1–{platforms.MAX_DURATION_INPUT} 的整数秒", 422)
         contract = platforms.CONTRACTS[platform]
-        supported = contract.get("model_durations", {}).get(spec["model"], contract["durations"])
+        supported = platforms.model_durations(contract, spec["model"])
         limit = vidu_studio.PROMPT_LIMIT if platform == "vidu" and spec["model"] == vidu_studio.MODEL else 10000
         rows = []
         for text, override in zip(entries, overrides):
@@ -1718,10 +1719,12 @@ class Workbench:
                 estimate = durations.estimate(text)
                 mode = body.get("duration_mode", "manual")
                 edited = mode == "auto" and override is not None
-                if edited and override not in supported:
-                    raise WorkbenchError(f"本条指定的 {override} 秒不受当前模型支持，请重新选择或改回自动", 422)
-                chosen = durations.choose(estimate, supported, override if edited else spec["duration"],
-                                          "manual" if edited else mode)
+                manual = override if edited else spec["duration"]
+                applies_manual = edited or mode == "manual" or estimate["kind"] == "unknown"
+                if applies_manual and manual not in supported:
+                    label = "本条指定" if edited else "统一手动" if mode == "manual" else "统一兜底"
+                    raise WorkbenchError(f"{label}的 {manual} 秒不受当前模型支持，支持 {platforms.duration_label(supported)}", 422)
+                chosen = durations.choose(estimate, supported, manual, "manual" if edited else mode)
                 observation = estimate["note"]
                 if estimate["seconds"] is not None:
                     observation += f" {estimate['seconds']:g} 秒"
@@ -1746,7 +1749,7 @@ class Workbench:
         platform = body.get("platform")
         if not isinstance(platform, str):
             raise WorkbenchError("请选择平台", 422)
-        spec = platforms.parameters(platform, body)
+        spec = platforms.parameters(platform, body, draft_duration=True)
         return [{key: value for key, value in row.items() if key != "text"}
                 for row in self.duration_rows(body, platform, spec)]
 

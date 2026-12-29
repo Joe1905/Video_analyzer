@@ -21,11 +21,13 @@ class PlatformError(Exception):
 CONTRACTS = {
     "libtv": {"label": "LibTV", "models": ["Seedance 2.5", "Seedance 2.5 Flash"], "durations": list(range(4, 31)), "sizes": ["480p", "720p"],
               "refs": ["image"], "limit": 3, "note": "本人可使用已授权的个人空间，选择至少一张可用参考图。"},
-    "jimeng": {"label": "即梦", "models": ["Seedance_2.6_flash", "Seedance_2.5"], "durations": [5, 10, 15], "sizes": ["720p", "1080p"],
+    # Jimeng CLI 1.0.23 model describe reports 4–30 seconds in steps of one for both models.
+    "jimeng": {"label": "即梦", "models": ["Seedance_2.6_flash", "Seedance_2.5"], "durations": list(range(4, 31)), "sizes": ["720p", "1080p"],
                "refs": ["image", "video"], "limit": 3, "note": "短剧 CLI。首次生成后用原 thread_id 和 run_id 续查。"},
     "vidu": {"label": "Vidu", "models": ["viduq2-drama-std", "viduq3.1-drama-std", "happywan", "3.4"],
-             "durations": [5, 10, 15], "sizes": ["480p", "720p", "1080p"], "refs": ["image"], "limit": 3,
-             "model_durations": {"happywan": list(range(2, 46)), "3.4": list(range(1, 17))},
+             "sizes": ["480p", "720p", "1080p"], "refs": ["image"], "limit": 3,
+             "model_durations": {"viduq2-drama-std": list(range(2, 31)), "viduq3.1-drama-std": list(range(4, 31)),
+                                 "happywan": list(range(2, 46)), "3.4": list(range(1, 17))},
              "model_ref_limits": {"3.4": 9},
              "note": "宿主机 CLI。Vidu 使用正常积分档，预览输出采用 H.264。"},
 }
@@ -36,6 +38,7 @@ VIDU_PROFILE_HOMES = {"1": ".", "2": ".local/state/video-analyzer-vidu-4003/home
 KEY = re.compile(r"[a-f0-9]{32}\Z")
 REMOTE = re.compile(r"[A-Za-z0-9][A-Za-z0-9_.:-]{0,159}\Z")
 MAX_BYTES = 128 * 1024 * 1024
+MAX_DURATION_INPUT = 60
 
 
 def valid_id(value):
@@ -48,16 +51,35 @@ def remote_id(value):
     return value if isinstance(value, str) and REMOTE.fullmatch(value) else ""
 
 
-def parameters(platform, spec):
+def model_durations(contract, model):
+    return contract.get("model_durations", {}).get(model) or contract.get("durations", [])
+
+
+def duration_label(choices):
+    if len(choices) > 1 and choices == list(range(choices[0], choices[-1] + 1)):
+        return f"{choices[0]}–{choices[-1]} 秒（每秒可调）"
+    return "、".join(str(value) for value in choices) + " 秒"
+
+
+def valid_duration_input(value):
+    return type(value) is int and 1 <= value <= MAX_DURATION_INPUT
+
+
+def parameters(platform, spec, *, draft_duration=False):
     contract = CONTRACTS.get(platform)
     if not contract or not isinstance(spec, dict):
         raise PlatformError("平台无效")
     if (spec.get("model") not in contract["models"] or spec.get("ratio") not in RATIOS
-            or spec.get("size") not in contract["sizes"] or type(spec.get("duration")) is not int
-            or spec["duration"] not in contract.get("model_durations", {}).get(spec.get("model"), contract["durations"])
+            or spec.get("size") not in contract["sizes"]
             or type(spec.get("count")) is not int
             or not 1 <= spec["count"] <= 3):
-        raise PlatformError("模型、分辨率、时长、比例或数量超出首版支持范围")
+        raise PlatformError("模型、分辨率、比例或数量超出支持范围")
+    duration = spec.get("duration")
+    if not valid_duration_input(duration):
+        raise PlatformError(f"时长须为 1–{MAX_DURATION_INPUT} 的整数秒")
+    supported = model_durations(contract, spec["model"])
+    if not draft_duration and duration not in supported:
+        raise PlatformError(f"所选模型不支持 {duration} 秒，支持 {duration_label(supported)}")
     mode = spec.get("schedule_mode", "normal")
     if mode != "normal" and not (mode == "nopeak" and platform == "vidu" and spec["model"] == "3.4"):
         raise PlatformError("只有 Vidu Q4 支持工作台的普通闲时模式")

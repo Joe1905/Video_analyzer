@@ -1413,6 +1413,11 @@ def accept_generation_batches(origin, store, alice, bob, evidence, calls):
     assert "不受" in api("/plans", request | {"entry_durations":[None, 46]}, status=422)["error"]
     assert "短于" in api("/plans", request | {"entry_durations":[None, 14]}, status=422)["error"]
     api("/plans", request | {"entry_durations":[10]}, status=422)
+    for value in (0, 61, 9.5):
+        assert "1–60" in api("/plans", request | {"entry_durations":[None, value]}, status=422)["error"]
+    q4 = api("/duration-preview", request | {"model":"3.4", "size":"720p", "entries":[unspecified],
+                                            "entry_durations":[1]})
+    assert q4[0]["duration"] == 1
     assert [shot["duration"] for shot in api("/plans", request | {"duration_mode":"manual",
                                                                "entry_durations":[None, 22]})["spec"]["shots"]] == [20,20]
     assert [shot["duration"] for shot in api("/plans", request | {"duration_mode":"manual"})["spec"]["shots"]] == [20,20]
@@ -1497,6 +1502,28 @@ def accept_generation_batches(origin, store, alice, bob, evidence, calls):
         store.batch_queue.join()
         assert submissions == [(first,9,18,live["items"][0]["id"]), (second,22,44,live["items"][1]["id"])]
 
+    jimeng = request | {"platform":"jimeng", "account":"real-jimeng-1", "model":"Seedance_2.6_flash", "size":"720p",
+                        "entries":[first,second], "entry_durations":[9,30], "duration":60}
+    jimeng_account = fake_account | {"id":"real-jimeng-1", "platform":"jimeng"}
+    observed.clear()
+    submissions.clear()
+    with patch.object(store, "config", return_value=config), patch.object(store, "account", return_value=jimeng_account), \
+            patch.object(store, "provider", side_effect=provider):
+        preview = store.preview_durations(user, jimeng)
+        assert [row["duration"] for row in preview] == [9,30]
+        assert "4–30" in store.preview_durations(user, jimeng | {"entry_durations":[9,60]})[1]["error"]
+        quoted = store.plan(user, jimeng)
+        assert observed == [9,30] and quoted["price"] == 78
+        assert [shot["duration"] for shot in quoted["spec"]["shots"]] == [9,30]
+        live = store.confirm(user, {"plan":quoted["id"], "budget":78, "confirm":True})
+        store.batch_queue.join()
+        assert sorted((text, seconds) for text, seconds, _, _ in submissions) == sorted([(first,9), (second,30)])
+        assert len(live["items"]) == 2
+        cli_spec = jimeng | {"duration":9, "prompt":first}
+        assert "duration=9" in platforms.cli_args("jimeng", "quote", cli_spec)
+        args = platforms.cli_args("jimeng", "submit", cli_spec)
+        assert args[args.index("--duration") + 1] == "9"
+
     with sync_playwright() as playwright:
         browser = playwright.chromium.launch(headless=True, args=["--no-sandbox"])
         for mobile in (False, True):
@@ -1562,13 +1589,50 @@ def accept_generation_batches(origin, store, alice, bob, evidence, calls):
             expect(page.locator("#generation-batch-summary")).to_contain_text("3 条")
             press(page.get_by_role("button", name="移除文案 3"))
             expect(page.locator("#generation-batch-rows")).to_contain_text("自动匹配 15 秒")
-            per_entry = page.get_by_role("combobox", name="文案 2时长")
-            per_entry.select_option("22")
+            entry_mode = page.get_by_role("combobox", name="文案 2 时长方式")
+            per_entry = page.get_by_role("spinbutton", name="文案 2 时长（秒）")
+            entry_mode.select_option("manual")
+            per_entry.fill("22")
             expect(page.locator("#generation-batch-rows")).to_contain_text("本条指定 22 秒")
-            page.locator("#model").select_option("viduq2-drama-std")
+            page.locator("#model").select_option("3.4")
             expect(page.locator("#generation-batch-rows")).to_contain_text("不受当前模型支持")
             page.locator("#model").select_option("happywan")
             expect(per_entry).to_have_value("22")
+            page.locator("#platform").select_option("jimeng")
+            expect(page.locator("#generation-duration-support")).to_have_text("所选模型支持 4–30 秒")
+            first_mode = page.get_by_role("combobox", name="文案 1 时长方式")
+            first_duration = page.get_by_role("spinbutton", name="文案 1 时长（秒）")
+            first_mode.select_option("manual")
+            expect(first_duration).to_have_attribute("min", "1")
+            expect(first_duration).to_have_attribute("max", "60")
+            expect(first_duration).to_have_attribute("step", "1")
+            first_duration.fill("1")
+            expect(page.get_by_role("button", name="文案 1 减少 1 秒")).to_be_disabled()
+            press(page.get_by_role("button", name="文案 1 增加 1 秒"))
+            expect(first_duration).to_have_value("2")
+            first_duration.fill("60")
+            expect(page.get_by_role("button", name="文案 1 增加 1 秒")).to_be_disabled()
+            expect(page.locator("#generation-batch-rows")).to_contain_text("本条指定的 60 秒不受当前模型支持")
+            expect(page.locator("#generation-quote")).to_be_disabled()
+            if evidence:
+                page.locator("#generation-batch-rows article").first.screenshot(path=evidence / f"{device}-duration-limit.png")
+            first_duration.fill("9")
+            expect(page.locator("#generation-batch-rows")).to_contain_text("本条指定 9 秒")
+            expect(per_entry).to_have_value("22")
+            press(page.locator("#generation-quote"))
+            jimeng_confirmation = page.locator("#confirm-dialog")
+            expect(jimeng_confirmation.locator("#plan-summary")).to_contain_text("即梦")
+            expect(jimeng_confirmation.locator("#plan-batch")).to_contain_text("9 秒")
+            expect(jimeng_confirmation.locator("#plan-batch")).to_contain_text("22 秒")
+            if evidence:
+                jimeng_confirmation.screenshot(path=evidence / f"{device}-jimeng-duration-quote.png")
+            press(jimeng_confirmation.get_by_role("button", name="关闭", exact=True))
+            page.locator("#platform").select_option("vidu")
+            page.locator("#model").select_option("happywan")
+            expect(first_duration).to_have_value("9")
+            expect(per_entry).to_have_value("22")
+            first_mode.select_option("auto")
+            expect(first_duration).not_to_be_visible()
             page.locator("#duration-mode").select_option("manual")
             page.locator("#duration").select_option("20")
             expect(per_entry).not_to_be_visible()
@@ -1615,7 +1679,7 @@ def accept_generation_batches(origin, store, alice, bob, evidence, calls):
             context.close()
         browser.close()
     assert calls == before
-    print("PASS batch duration detection, shared references, per-item pricing, idempotency, safe retries, desktop/mobile")
+    print("PASS duration steps, 1–60 input, exact Jimeng 9s quote and submit parameters, per-row persistence, batches, desktop/mobile")
 
 
 def accept_collections(origin, store, evidence, calls):

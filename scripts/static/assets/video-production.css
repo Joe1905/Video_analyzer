@@ -223,8 +223,14 @@ fieldset { border: 1px solid var(--rule); border-radius: 7px; padding: 5px 8px 8
 .generation-draft p { overflow-wrap: anywhere; }
 .generation-draft [data-error="true"] { color: #923825; }
 .generation-draft [data-basis="fallback"] { color: #835124; }
-.generation-entry-duration { display: flex; align-items: center; gap: 8px; width: fit-content; max-width: 100%; }
+.generation-entry-duration, .entry-duration-mode, .entry-duration-stepper { display: flex; align-items: center; gap: 8px; }
+.generation-entry-duration { flex-wrap: wrap; }
 .generation-entry-duration select { width: auto; min-width: 100px; max-width: 100%; }
+.entry-duration-stepper { gap: 4px; }
+.entry-duration-stepper button { padding-inline: 0; width: 36px; min-height: 36px; }
+.entry-duration-stepper input { width: 64px; text-align: center; appearance: textfield; }
+.entry-duration-stepper input::-webkit-inner-spin-button { appearance: none; }
+.entry-duration-stepper input[aria-invalid="true"] { border-color: #923825; }
 .generation-draft textarea { min-height: 75px; }
 .production-import-list { display: grid; gap: 8px; max-height: 36dvh; overflow: auto; margin-block: 10px; }
 .production-import-list article { padding: 8px; border-radius: 6px; background: var(--surface); overflow-wrap: anywhere; }

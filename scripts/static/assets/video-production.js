@@ -1233,9 +1233,12 @@
     const contract = app.platforms[$("platform").value];
     return contract.model_durations?.[$("model").value] || contract.durations;
   }
-  function modelChanged(preferred = 5) {
+  function modelChanged(preferred = Number($("duration").value) || 5) {
     const values = generationDurations();
-    options($("duration"), values, values.find(value => value >= preferred) ?? values.at(-1));
+    const choices = values.map(value => [value, value]);
+    if (!values.includes(preferred)) choices.push([preferred, preferred + "（当前模型不支持）"]);
+    options($("duration"), choices, preferred);
+    $("generation-duration-support").textContent = "所选模型支持 " + values[0] + "–" + values.at(-1) + " 秒";
     const nopeak = $("platform").value === "vidu" && $("model").value === "3.4";
     $("generation-schedule-field").hidden = !nopeak;
     if (!nopeak) $("generation-schedule").value = "normal";
@@ -1258,7 +1261,7 @@
     if (settings?.account != null) $("account").value = availableVideoAccount(
       app.accounts.find(account => account.id === settings.account)) ? settings.account : "";
     set("model", settings?.model);
-    modelChanged(settings?.duration);
+    modelChanged(settings?.duration ?? 5);
     set("duration", settings?.duration);
     set("size", settings?.size);
     set("ratio", settings?.ratio);
@@ -1683,6 +1686,8 @@
     const target = generationDraft();
     if (target.importing) throw new Error("请等待文件导入完成");
     const payload = productionSnapshot();
+    const invalid = payload.entries.findIndex(entry => entry.duration_override != null && !validEntryDuration(entry.duration_override));
+    if (invalid >= 0) throw new Error("文案 " + (invalid + 1) + " 的时长须为 1–" + app.max_duration_input + " 的整数秒");
     const saved = await api("/projects/" + current + "/production", {...payload, revision:target.revision});
     if (current !== project?.id || activeCollection || generationDraft() !== target) return;
     target.revision = saved.revision;
@@ -1837,7 +1842,11 @@
       output.textContent = result?.error || result?.note || "";
       output.dataset.error = String(Boolean(result?.error));
       output.dataset.basis = result?.basis || "";
+      output.dataset.seconds = result?.duration ?? "";
     });
+  }
+  function validEntryDuration(value) {
+    return Number.isInteger(value) && value >= 1 && value <= app.max_duration_input;
   }
   function scheduleGenerationPreview() {
     if (!project || activeCollection) return;
@@ -1848,30 +1857,27 @@
     drawSubmissionPreview();
     const entries = generationDraft().entries;
     const auto = $("duration-mode").value === "auto";
-    const supported = generationDurations();
-    $("generation-batch-rows").querySelectorAll("[data-entry-duration]").forEach((select, index) => {
-      const override = entries[index]?.duration_override ?? "";
-      const choices = supported.map(value => [value, value + " 秒"]);
-      if (override !== "" && !supported.includes(override)) choices.push([override, override + " 秒 · 当前模型不支持"]);
-      const signature = JSON.stringify([choices, override]);
-      if (select.dataset.choices !== signature) {
-        options(select, [["", "自动匹配"], ...choices], override);
-        select.dataset.choices = signature;
-      }
-      select.closest("label").hidden = !auto;
+    $("generation-batch-rows").querySelectorAll(".generation-entry-duration").forEach(field => {
+      field.hidden = !auto;
+      field.querySelector("input").disabled = !auto || field.querySelector("select").value !== "manual";
     });
     const picked = entries.flatMap((entry, index) => entry.checked === false ? [] :
       [{text:entry.text, index, duration_override:entry.duration_override ?? null}]);
     const pending = picked.filter(entry => entry.text.trim());
-    $("generation-quote").disabled = !$("account").value || !picked.length || pending.length !== picked.length;
+    const quote = $("generation-quote");
+    const ready = Boolean($("account").value) && picked.length > 0 && pending.length === picked.length;
+    quote.disabled = true;
     updateProductionState();
     if (!pending.length) return;
     const results = entries.map(entry => entry.checked === false ? {note:"未勾选"} :
       entry.text.trim() ? {} : {error:"请填写这条文案，或移除该空条目"});
-    const valid = pending.filter(({text, index}) => {
-      if (Array.from(text).length <= 16000) return true;
-      results[index] = {error:"原稿超出 16000 字符，请调整这条文案"};
-      return false;
+    const valid = pending.filter(({text, index, duration_override}) => {
+      if (auto && duration_override !== null && !validEntryDuration(duration_override)) {
+        results[index] = {error:"本条时长须为 1–" + app.max_duration_input + " 的整数秒"};
+      } else if (Array.from(text).length > 16000) {
+        results[index] = {error:"原稿超出 16000 字符，请调整这条文案"};
+      }
+      return !results[index]?.error;
     });
     drawSubmissionPreview(results);
     const params = {...generationParameters(), input_mode:"batch", duration_mode:$("duration-mode").value};
@@ -1880,14 +1886,16 @@
         for (let offset = 0; offset < valid.length && sequence === generationPreviewSequence; offset += 20) {
           const slice = valid.slice(offset, offset + 20);
           const found = await api("/duration-preview", {...params, entries:slice.map(item => item.text),
-            entry_durations:slice.map(item => item.duration_override)});
+            entry_durations:slice.map(item => auto ? item.duration_override : null)});
           found.forEach((result, index) => { results[slice[index].index] = result; });
           if (sequence === generationPreviewSequence) drawSubmissionPreview(results);
         }
+        if (sequence === generationPreviewSequence) quote.disabled = !ready || results.some(result => result?.error);
       } catch (error) {
         if (sequence !== generationPreviewSequence || error.name === "AbortError") return;
         status.textContent = "暂无法预估时长。打开确认单时会重新校验。";
         status.hidden = false;
+        quote.disabled = !ready || results.some(result => result?.error);
       }
     }, 170);
   }
@@ -1929,23 +1937,65 @@
       };
       const result = node("p", "", "muted");
       result.dataset.duration = "";
-      const duration = node("label", undefined, "generation-entry-duration");
-      const durationSelect = node("select");
-      durationSelect.dataset.entryDuration = "";
-      durationSelect.setAttribute("aria-label", label + "时长");
-      durationSelect.onchange = () => {
-        if (durationSelect.value) entry.duration_override = Number(durationSelect.value);
-        else delete entry.duration_override;
-        scheduleGenerationPreview();
-      };
-      duration.append(node("span", "本条时长"), durationSelect);
       const type = {original:"原稿", prompt:"生成提示词", legacy:"旧集合", file:"本地原稿"}[entry.kind];
       if (type) head.querySelector("label").append(node("small", " · " + type, "muted"));
       if (entry.warning) row.append(node("p", entry.warning, "notice"));
-      row.append(head, input, duration, result);
+      row.append(head, input, entryDurationControls(entry, label, result), result);
       return row;
     }));
     scheduleGenerationPreview();
+  }
+  function entryDurationControls(entry, label, result) {
+    const container = node("div", undefined, "generation-entry-duration");
+    const mode = node("select");
+    mode.setAttribute("aria-label", label + " 时长方式");
+    options(mode, [["auto", "自动匹配"], ["manual", "手动调节"]], entry.duration_override == null ? "auto" : "manual");
+    const field = node("label", undefined, "entry-duration-mode");
+    field.append(node("span", "本条时长"), mode);
+    const stepper = node("div", undefined, "entry-duration-stepper");
+    const number = node("input");
+    number.type = "number";
+    number.inputMode = "numeric";
+    number.min = "1";
+    number.max = String(app.max_duration_input);
+    number.step = "1";
+    number.value = entry.duration_override ?? "";
+    number.setAttribute("aria-label", label + " 时长（秒）");
+    const down = node("button", "−");
+    const up = node("button", "+");
+    down.type = up.type = "button";
+    down.setAttribute("aria-label", label + " 减少 1 秒");
+    up.setAttribute("aria-label", label + " 增加 1 秒");
+    const updateSteps = () => {
+      const value = number.valueAsNumber;
+      const valid = validEntryDuration(value);
+      number.setAttribute("aria-invalid", String(!valid));
+      down.disabled = !valid || value === 1;
+      up.disabled = !valid || value === app.max_duration_input;
+    };
+    number.oninput = () => {
+      entry.duration_override = validEntryDuration(number.valueAsNumber) ? number.valueAsNumber : number.value;
+      updateSteps();
+      scheduleGenerationPreview();
+    };
+    down.onclick = () => { number.stepDown(); number.oninput(); };
+    up.onclick = () => { number.stepUp(); number.oninput(); };
+    mode.onchange = () => {
+      stepper.hidden = mode.value === "auto";
+      if (stepper.hidden) {
+        delete entry.duration_override;
+        scheduleGenerationPreview();
+        return;
+      }
+      if (!number.value) number.value = result.dataset.seconds || $("duration").value;
+      number.oninput();
+      number.focus();
+    };
+    stepper.hidden = mode.value === "auto";
+    stepper.append(down, number, up, node("span", "秒"));
+    container.append(field, stepper);
+    updateSteps();
+    return container;
   }
   function appendBatchDraft(entries) {
     const draft = generationDraft();
@@ -2301,7 +2351,7 @@
   });
   $("platform").onchange = platformChanged;
   $("model").onchange = () => { modelChanged(); drawRefs(); };
-  $("account").onchange = accountChanged;
+  $("account").onchange = () => { accountChanged(); scheduleGenerationPreview(); };
   $("reload-assets").onclick = () => run(refreshAssets, $("reload-assets"));
   let createDestination = "render";
   const openCreate = next => {
