@@ -53,7 +53,7 @@ def finish_login(login, executable, directory, env, stage):
         with (staged / "owner.json").open("x", encoding="utf-8") as stream:
             json.dump({"owner": login["owner"]}, stream)
         pending = directory / PENDING
-        if login["renewing_personal"]:
+        if login.get("renewing_personal"):
             identity = personal_identity(executable, staged, env)
             if not identity or identity != login["renewing_personal"]:
                 login["state"] = "wrong_account"

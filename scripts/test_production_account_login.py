@@ -2,8 +2,11 @@
 
 import os
 from pathlib import Path
+import secrets
+import sys
 import tempfile
 import threading
+import time
 from unittest.mock import patch
 
 from playwright.sync_api import expect, sync_playwright
@@ -167,9 +170,88 @@ def host_checks():
         assert login.perform(message, home, "vidu", "1", Path("unused"), active, lambda _: {"state":"connected"}) == {
             "state":"already_connected"}
         assert login.active_grant(home, "vidu", "1", old) == (active, grant)
+        completed = threading.Event()
+
+        class WaitProcess:
+            returncode = 0
+
+            def communicate(self, timeout):
+                assert timeout == login.LOGIN_SECONDS
+                completed.wait(5)
+
+            def poll(self):
+                return self.returncode if completed.is_set() else None
+
+        def fake_cli(_, stage, arguments):
+            assert stage.parent == login.grant_directory(home, "jimeng", "3")
+            if arguments[0] == "login":
+                assert "--non-interactive" in arguments
+                return 0, {"data":{"status":"authorization_required",
+                                   "challenge":{"verificationUriComplete":"https://jimeng.jianying.com/fixture"}}}
+            assert arguments[0] == "status"
+            return 0, {"logged_in":True}
+
+        def fake_wait(arguments, **kwargs):
+            assert arguments[1:3] == ["login", "--wait"]
+            assert "--device-code" not in arguments and kwargs["cwd"].parent.name == "3"
+            return WaitProcess()
+
+        begin = {"action":"authorization_begin", "job":"b"*32}
+        disconnected = home / "unused-jimeng-profile"
+        with patch.object(login, "run_cli", side_effect=fake_cli), patch.object(login.subprocess, "Popen", side_effect=fake_wait):
+            assert login.perform(begin, home, "jimeng", "3", Path("fixture-cli"), disconnected, None)["state"] == "waiting"
+            completed.set()
+            status = {**begin, "action":"authorization_status"}
+            ready = threading.Event()
+            for _ in range(50):
+                if login.perform(status, home, "jimeng", "3", Path("fixture-cli"), disconnected, None)["state"] == "connected":
+                    break
+                ready.wait(0.02)
+            else:
+                raise AssertionError("the test authorization never published")
+        assert login.active_grant(home, "jimeng", "3", disconnected)[1]
+
+
+def capture_live(evidence):
+    """A short-lived empty workspace on the deployed development service."""
+    assert os.getenv("WEB_PORT") == "4003"
+    address = "http://192.168.1.254:4003"
+    store = workbench.Workbench(Path("/workspace/data"))
+    token = secrets.token_urlsafe(32)
+    with store.db() as conn:
+        conn.execute("INSERT INTO sessions(token, tenant, subject, name, expires, verified) VALUES (?, ?, ?, ?, ?, 0)",
+                     (auth.digest(token), "account-screenshot", workbench.uid(), "账号验收", time.time() + 180))
+    evidence.mkdir(exist_ok=True)
+    try:
+        with sync_playwright() as playwright:
+            browser = playwright.chromium.launch(headless=True, args=["--no-sandbox"])
+            for name, dimensions in (("desktop", (1440, 940)), ("mobile", (390, 844))):
+                context = browser.new_context(viewport=dict(zip(("width", "height"), dimensions)))
+                context.add_cookies([{"name":auth.LAN_SESSION, "value":token, "url":address}])
+                page = context.new_page()
+                page.goto(address + auth.PAGE + "#jimeng-accounts")
+                expect(page.locator("#platform-name")).to_have_text("即梦 · CLI")
+                expect(page.locator("#projects")).to_have_text("暂无项目")
+                for platform in page.request.get(address + auth.API + "/platform-status").json():
+                    expect(page.locator(f'[data-platform="{platform["id"]}"] .platform-count')).to_have_text(
+                        f'已连接 {platform["connected"]} 个账号')
+                assert page.evaluate("document.documentElement.scrollWidth <= innerWidth")
+                page.screenshot(path=evidence / f"4003-{name}-accounts.png", full_page=True)
+                page.locator("#platform-add-account").click()
+                expect(page.locator("#platform-authorization-dialog")).to_contain_text("打开本机安全入口")
+                page.screenshot(path=evidence / f"4003-{name}-authorization.png", full_page=True)
+                page.get_by_role("button", name="关闭", exact=True).click()
+                context.close()
+            browser.close()
+    finally:
+        with store.db() as conn:
+            conn.execute("DELETE FROM sessions WHERE token=?", (auth.digest(token),))
 
 
 if __name__ == "__main__":
+    if len(sys.argv) == 3 and sys.argv[1] == "--capture-4003":
+        capture_live(Path(sys.argv[2]))
+        sys.exit(0)
     host_checks()
     if location := os.getenv("WORKBENCH_ACCOUNT_EVIDENCE"):
         browser_checks(Path(location))
