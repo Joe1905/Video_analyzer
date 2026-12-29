@@ -6,9 +6,11 @@ import json
 import mimetypes
 import os
 import re
+import string
 import subprocess
 import threading
 import time
+import unicodedata
 import uuid
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
@@ -135,6 +137,19 @@ def _clean_text(value: Any, limit: int) -> str:
 
 def _clean_product_link(value: Any) -> str:
     return _clean_text(value, 2000)
+
+
+def _clean_linked_product_name(value: str) -> str:
+    # Common marks like + and ＋ fall outside Unicode's punctuation categories.
+    fullwidth_punctuation = "".join(chr(ord(char) + 0xFEE0) for char in string.punctuation)
+    separators = string.punctuation + fullwidth_punctuation + "°¥￥"
+    name = "".join(
+        " " if char in separators or unicodedata.category(char).startswith("P") else char
+        for char in value
+    )
+    # Match the input's 30 UTF-16 code unit limit without splitting a character.
+    collapsed = " ".join(name.split())
+    return collapsed.encode("utf-16-le")[:30 * 2].decode("utf-16-le", errors="ignore").rstrip()
 
 
 def _row_to_job(row: Any) -> dict[str, Any]:
@@ -2098,8 +2113,7 @@ def _add_product_link(page: Any, product_id: str, log_dir: Path) -> bool:
     if not product_name_input:
         raise ManualReviewRequired("商品名称确认页没有可用的默认商品名称")
     default_name = product_name_input.input_value()
-    # TikTok rejects the degree sign; truncation can leave a dangling comma.
-    linked_name = _clean_text(default_name.replace("°", ""), 30).rstrip(" ,")
+    linked_name = _clean_linked_product_name(default_name)
     if not linked_name:
         raise ManualReviewRequired("商品名称确认页没有可用的默认商品名称")
     if linked_name != default_name:

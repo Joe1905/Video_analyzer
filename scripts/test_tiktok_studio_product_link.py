@@ -1,6 +1,7 @@
 #!/usr/bin/env python3
 """Offline browser regression for ID selection and renamed product labels."""
 
+from html import escape
 from pathlib import Path
 from tempfile import TemporaryDirectory
 from unittest.mock import patch
@@ -13,7 +14,7 @@ import tiktok_studio_publish as publish
 
 def main() -> None:
     product_id = "1732591319412675493"
-    label = "Rechargeable RC Bulldozer & Ma"
+    label = "Rechargeable RC Bulldozer"
     with TemporaryDirectory() as directory, patch.object(proxy_pool, "DATA_DIR", Path(directory)), patch.object(
         proxy_pool, "DB_PATH", Path(directory) / "proxy_pool.sqlite"
     ), sync_playwright() as playwright:
@@ -47,11 +48,19 @@ def main() -> None:
             for default_name, linked_name in (
                 (label, label),
                 ("360° Spinning Lightsaber Toy,", "360 Spinning Lightsaber Toy"),
-                ("360° Spinning Toy, Red & Blue X Pack", "360 Spinning Toy, Red & Blue X"),
+                ("360°Spinning Toy, Red & Blue X Pack", "360 Spinning Toy Red Blue X Pa"),
+                ("360° Spinning Toy, Red & Blue XXL Pack", "360 Spinning Toy Red Blue XXL"),
+                ("A＋B+C＄D$E＜F>G｜H~I_J", "A B C D E F G H I J"),
+                ("【新品】套装、红－蓝…モデル／２", "新品 套装 红 蓝 モデル ２"),
+                ("  Café\tCafe\u0301\u00a0— العربية؛١٢𐄀ไทย   ", "Café Cafe\u0301 العربية ١٢ ไทย"),
+                ("1234567890123456789012345678𠮷X", "1234567890123456789012345678𠮷"),
+                ("12345678901234567890123456789𠮷", "12345678901234567890123456789"),
+                ("  ，、…—° ＋$¥￥！？ ", ""),
             ):
+                caption = f"Video caption: {default_name} #Keep-Topic"
                 page.set_content(f"""
-                    <p>{linked_name}</p>
-                    <div id="caption" contenteditable="true">Video caption: {default_name}</div>
+                    <p>{escape(linked_name)}</p>
+                    <div id="caption" contenteditable="true">{escape(caption)}</div>
                     <button onclick="document.querySelector('[role=dialog]').hidden=false">Add link</button>
                     <div role="dialog" hidden>
                       <h2>Add product links</h2>
@@ -60,21 +69,40 @@ def main() -> None:
                       <button onclick="document.querySelector('#detail').hidden=false">Next</button>
                       <div id="detail" hidden>
                         <p>Product name will appear on your video</p>
-                        <p>{default_name}</p>
-                        <input value="{default_name}" maxlength="30">
-                        <button onclick="const name=document.querySelector('#detail input').value;
-                          if(name.includes('°') || name.length > 30) return;
+                        <p id="original-name">{escape(default_name)}</p>
+                        <input id="product-name" value="{escape(default_name)}" maxlength="30">
+                        <button onclick="document.body.dataset.addClicked='true';
+                          const name=document.querySelector('#product-name').value;
+                          if(!name || name.includes('°') || name.length > 30) return;
                           document.querySelector('[role=dialog]').hidden=true;
                           const tag=document.createElement('span');
+                          tag.id='linked-name';
                           tag.textContent=name;
                           document.body.appendChild(tag)">Add</button>
                       </div>
                     </div>
                 """)
-                assert publish._add_product_link(page, jobs[0]["product_link"], Path(directory)) is False
+                input_box = page.locator("#product-name")
+                assert input_box.input_value() == default_name
+                if linked_name:
+                    assert publish._add_product_link(page, jobs[0]["product_link"], Path(directory)) is False
+                    assert input_box.input_value() == linked_name
+                    assert page.locator("#linked-name").text_content() == linked_name
+                    assert page.get_by_text(linked_name, exact=True).filter(visible=True).count() == 2
+                    print(f"PASS: {default_name!r} -> filled and confirmed {input_box.input_value()!r}")
+                else:
+                    try:
+                        publish._add_product_link(page, jobs[0]["product_link"], Path(directory))
+                    except publish.ManualReviewRequired as exc:
+                        assert "没有可用的默认商品名称" in str(exc)
+                    else:
+                        raise AssertionError("Punctuation-only product name did not require review")
+                    assert input_box.input_value() == default_name
+                    assert page.locator("body").get_attribute("data-add-clicked") is None
+                    print(f"PASS: {default_name!r} -> empty, Add untouched")
                 assert page.locator("input[type=radio]").is_checked()
-                assert page.get_by_text(linked_name, exact=True).filter(visible=True).count() == 2
-                assert page.locator("#caption").inner_text() == f"Video caption: {default_name}"
+                assert page.locator("#original-name").text_content() == default_name
+                assert page.locator("#caption").text_content() == caption
 
             # An existing description, hidden label, or shared title prefix is not a new binding.
             page.set_content(f"<p>{label}</p><span hidden>{label}</span><p>{label} OTHER</p>")
@@ -87,6 +115,7 @@ def main() -> None:
             assert publish._wait_for_linked_product(page, label, 10) is None
             page.set_content(f"<table><tr><td>{product_id}0</td></tr></table>")
             assert publish._find_product_row(page, product_id) is None
+            assert publish.list_jobs(account)["jobs"] == jobs
             print("PASS: exact ID binding, sanitized product labels, preserved captions and queued jobs")
         finally:
             browser.close()
