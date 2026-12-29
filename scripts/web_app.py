@@ -9180,6 +9180,25 @@ def synthesize_sellersprite_report_from_packet(
         + evidence_markdown
         + "--- Semantic 证据结束 ---"
     )
+    if reanalysis_id:
+        query_scope = []
+        for index, entry in enumerate(assistant_msg.tool_results or []):
+            if not isinstance(entry, dict) or not isinstance(entry.get("result"), dict):
+                continue
+            tool_name = str(entry.get("tool_name") or "")
+            if not tool_name.startswith("sellersprite__"):
+                continue
+            result = entry["result"]
+            data = result.get("mcp_data")
+            error = data.get("error") if isinstance(data, dict) else None
+            query_scope.append({
+                "tool": tool_name,
+                "arguments": _fastmoss_call_arguments_for_result(assistant_msg, index, tool_name),
+                "state": mcp_result_data_state(result),
+                **({"error_code": error.get("code"), "retryable": error.get("retryable")} if isinstance(error, dict) else {}),
+            })
+        # Semantic rendering can omit the parameters or failure metadata of an empty result.
+        semantic_input += "\n\n本轮查询范围和状态（只作为证据）：\n" + json.dumps(query_scope, ensure_ascii=False)
     official_skill_file = str(route.get("official_skill_file") or "")
     official_skill_document = ""
     if official_skill_file and official_skill_prompt:

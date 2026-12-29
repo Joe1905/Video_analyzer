@@ -115,7 +115,11 @@ def test_sellersprite_reanalysis():
                 assert "tools" not in model_calls[0] and "tool_choice" not in model_calls[0]
                 sent = json.dumps(model_calls[0], ensure_ascii=False)
                 assert question["content"] in sent and "19.95" in sent
-                assert "120" in model_calls[0]["messages"][-1]["content"]
+                query_scope = model_calls[0]["messages"][-1]["content"].split("本轮查询范围和状态（只作为证据）：\n")[-1]
+                assert json.loads(query_scope)[-1] == {
+                    "tool": prediction_tool, "arguments": {"asin": "B000000001", "days": 120},
+                    "state": "empty", "error_code": "NOT_FOUND", "retryable": False,
+                }
                 assert "Later private" not in sent and "Other session private" not in sent
                 assert audit[0][1] == "sellersprite_reanalysis" and audit[0][2]["tool_count"] == 0
                 tool.assert_not_called()
