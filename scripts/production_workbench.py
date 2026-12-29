@@ -439,6 +439,11 @@ class Workbench:
                 item["kind"] = entry["kind"]
             if entry.get("origin"):
                 item["origin"] = clean(entry["origin"], 100, "文案来源", False)
+            override = entry.get("duration_override")
+            if override is not None:
+                if type(override) is not int or override <= 0:
+                    raise WorkbenchError("单条时长须选填正整数秒", 422)
+                item["duration_override"] = override
             documents.append(item)
         if settings is not None:
             account_id = clean(settings.get("account"), 64, "平台账号", False)
@@ -1542,6 +1547,7 @@ class Workbench:
             body = {"project":saved["id"], "revision":saved.get("head", 1), "input_mode":"batch", **saved["settings"],
                     "entries":[entry["text"] for _, entry in checked],
                     "entry_names":[entry["name"] or f"第 {index} 条" for index, entry in checked],
+                    "entry_durations":[entry.get("duration_override") for _, entry in checked],
                     "transient":body.get("transient"), "mock_one_failure":body.get("mock_one_failure")}
         account = self.account(user, body.get("account"), config)
         if not self.selectable_account(account, config):
@@ -1577,7 +1583,7 @@ class Workbench:
                     shots.append({"id":auth.digest(f"{project['id']}:batch:{text}:{row['duration']}")[:32],
                                   "timing":f"文案 {index}" + (f" · {name}" if name else ""),
                                   "raw":True, "prompt":text, "visual":"", "dialogue":"",
-                                  "duration":row["duration"], "duration_note":row["note"]})
+                                  "duration":row["duration"], "duration_note":row["note"], "duration_basis":row["basis"]})
                 if len({shot["id"] for shot in shots}) != len(shots):
                     raise WorkbenchError("批次中有相同文案和时长，请移除重复项。多份成片使用份数设置", 422)
                 spec["input_mode"] = "batch"
@@ -1599,6 +1605,7 @@ class Workbench:
                         raise WorkbenchError(row["error"], 422)
                     spec["duration"] = row["duration"]
                     spec["duration_note"] = row["note"]
+                    spec["duration_basis"] = row["basis"]
             elif studio is not None:
                 if (platform != "vidu" or spec["model"] != vidu_studio.MODEL or not isinstance(studio, dict)
                         or studio.get("source_hash") != source_hash):
@@ -1694,22 +1701,34 @@ class Workbench:
         entries = body.get("entries")
         if not isinstance(entries, list) or not entries:
             raise WorkbenchError("请填写至少一条文案", 422)
+        overrides = body.get("entry_durations", [None] * len(entries))
+        if not isinstance(overrides, list) or len(overrides) != len(entries) or any(
+                value is not None and (type(value) is not int or value <= 0) for value in overrides):
+            raise WorkbenchError("单条时长与文案没有对应，或数据格式错误", 422)
         contract = platforms.CONTRACTS[platform]
         supported = contract.get("model_durations", {}).get(spec["model"], contract["durations"])
         limit = vidu_studio.PROMPT_LIMIT if platform == "vidu" and spec["model"] == vidu_studio.MODEL else 10000
         rows = []
-        for text in entries:
-            result = {"text":text, "error":"", "duration":None, "note":""}
+        for text, override in zip(entries, overrides):
+            result = {"text":text, "error":"", "duration":None, "note":"", "basis":None}
             try:
                 text = source_file.source_text(text)
                 if not text.strip() or len(text) > limit:
                     raise WorkbenchError(f"请填写文案，{contract['label']} 所选模型最多 {limit} 字符（当前 {len(text)} 字符）", 422)
                 estimate = durations.estimate(text)
                 mode = body.get("duration_mode", "manual")
-                chosen = durations.choose(estimate, supported, spec["duration"], mode)
-                observation = estimate["note"] + (f" {estimate['seconds']:g} 秒" if estimate["seconds"] is not None else "")
-                head = "手动设置" if mode == "manual" else "按所选时长" if estimate["seconds"] is None else "自动匹配"
-                result.update(text=text, duration=chosen, note=f"{head} {chosen} 秒 · {observation}")
+                edited = mode == "auto" and override is not None
+                if edited and override not in supported:
+                    raise WorkbenchError(f"本条指定的 {override} 秒不受当前模型支持，请重新选择或改回自动", 422)
+                chosen = durations.choose(estimate, supported, override if edited else spec["duration"],
+                                          "manual" if edited else mode)
+                observation = estimate["note"]
+                if estimate["seconds"] is not None:
+                    observation += f" {estimate['seconds']:g} 秒"
+                basis = ("override" if edited else "manual" if mode == "manual" else
+                         "fallback" if estimate["seconds"] is None else estimate["kind"])
+                head = {"override":"本条指定", "manual":"手动设置", "fallback":"统一兜底"}.get(basis, "自动匹配")
+                result.update(text=text, duration=chosen, note=f"{head} {chosen} 秒 · {observation}", basis=basis)
             except WorkbenchError as error:
                 result["error"] = str(error)
             rows.append(result)

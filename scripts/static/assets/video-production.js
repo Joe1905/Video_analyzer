@@ -1229,9 +1229,12 @@
     accountChanged();
     drawRefs();
   }
-  function modelChanged(preferred = 5) {
+  function generationDurations() {
     const contract = app.platforms[$("platform").value];
-    const values = contract.model_durations?.[$("model").value] || contract.durations;
+    return contract.model_durations?.[$("model").value] || contract.durations;
+  }
+  function modelChanged(preferred = 5) {
+    const values = generationDurations();
     options($("duration"), values, values.find(value => value >= preferred) ?? values.at(-1));
     const nopeak = $("platform").value === "vidu" && $("model").value === "3.4";
     $("generation-schedule-field").hidden = !nopeak;
@@ -1628,7 +1631,8 @@
   function productionSnapshot() {
     const {entries} = generationDraft();
     const {project:_, revision:__, ...settings} = generationParameters();
-    return {entries:entries.map(({text, name, checked, kind, origin}) => ({text, name:name || "", checked:checked !== false, kind, origin})),
+    return {entries:entries.map(({text, name, checked, kind, origin, duration_override}) =>
+      ({text, name:name || "", checked:checked !== false, kind, origin, duration_override})),
       settings:{...settings, refs:selected("reference-list"), duration_mode:$("duration-mode").value}};
   }
   function updateProductionState() {
@@ -1832,6 +1836,7 @@
       const result = results[index];
       output.textContent = result?.error || result?.note || "";
       output.dataset.error = String(Boolean(result?.error));
+      output.dataset.basis = result?.basis || "";
     });
   }
   function scheduleGenerationPreview() {
@@ -1842,7 +1847,21 @@
     status.hidden = true;
     drawSubmissionPreview();
     const entries = generationDraft().entries;
-    const picked = entries.flatMap((entry, index) => entry.checked === false ? [] : [{text:entry.text, index}]);
+    const auto = $("duration-mode").value === "auto";
+    const supported = generationDurations();
+    $("generation-batch-rows").querySelectorAll("[data-entry-duration]").forEach((select, index) => {
+      const override = entries[index]?.duration_override ?? "";
+      const choices = supported.map(value => [value, value + " 秒"]);
+      if (override !== "" && !supported.includes(override)) choices.push([override, override + " 秒 · 当前模型不支持"]);
+      const signature = JSON.stringify([choices, override]);
+      if (select.dataset.choices !== signature) {
+        options(select, [["", "自动匹配"], ...choices], override);
+        select.dataset.choices = signature;
+      }
+      select.closest("label").hidden = !auto;
+    });
+    const picked = entries.flatMap((entry, index) => entry.checked === false ? [] :
+      [{text:entry.text, index, duration_override:entry.duration_override ?? null}]);
     const pending = picked.filter(entry => entry.text.trim());
     $("generation-quote").disabled = !$("account").value || !picked.length || pending.length !== picked.length;
     updateProductionState();
@@ -1860,7 +1879,8 @@
       try {
         for (let offset = 0; offset < valid.length && sequence === generationPreviewSequence; offset += 20) {
           const slice = valid.slice(offset, offset + 20);
-          const found = await api("/duration-preview", {...params, entries:slice.map(item => item.text)});
+          const found = await api("/duration-preview", {...params, entries:slice.map(item => item.text),
+            entry_durations:slice.map(item => item.duration_override)});
           found.forEach((result, index) => { results[slice[index].index] = result; });
           if (sequence === generationPreviewSequence) drawSubmissionPreview(results);
         }
@@ -1909,10 +1929,20 @@
       };
       const result = node("p", "", "muted");
       result.dataset.duration = "";
+      const duration = node("label", undefined, "generation-entry-duration");
+      const durationSelect = node("select");
+      durationSelect.dataset.entryDuration = "";
+      durationSelect.setAttribute("aria-label", label + "时长");
+      durationSelect.onchange = () => {
+        if (durationSelect.value) entry.duration_override = Number(durationSelect.value);
+        else delete entry.duration_override;
+        scheduleGenerationPreview();
+      };
+      duration.append(node("span", "本条时长"), durationSelect);
       const type = {original:"原稿", prompt:"生成提示词", legacy:"旧集合", file:"本地原稿"}[entry.kind];
       if (type) head.querySelector("label").append(node("small", " · " + type, "muted"));
       if (entry.warning) row.append(node("p", entry.warning, "notice"));
-      row.append(head, input, result);
+      row.append(head, input, duration, result);
       return row;
     }));
     scheduleGenerationPreview();
@@ -2686,6 +2716,7 @@
     const original = spec.input_mode === "source";
     const batch = spec.input_mode === "batch";
     const price = plan.price === null ? "报价未知" : "预计 " + plan.price + " 积分";
+    const fallback = spec.shots.filter(shot => shot.duration_basis === "fallback").map(shot => shot.timing);
     $("plan-summary").replaceChildren(node("p", app.platforms[spec.platform].label + " · " + spec.account_label +
       " · " + (spec.mode === "mock" ? "受控模拟" : "真实平台") + " · " + price),
     node("p", spec.model + " · " + spec.ratio + " · " + spec.size + (batch ? "" : " · " + spec.duration + " 秒") +
@@ -2694,6 +2725,9 @@
       : original ? " · 原稿版本 " + spec.source_hash.slice(0, 10) + " · 原稿全文"
       : " · 脚本版本 " + spec.revision + " · " + spec.shots.length + " 个镜头") + " · 共 " + plan.quantity + " 份"),
     node("p", "参考素材：" + (spec.refs.map(ref => ref.name).join("、") || "无")),
+    ...(fallback.length ? [node("p", fallback.join("、") + "未识别到可靠时长，将使用统一兜底 " +
+      spec.duration + " 秒。可返回逐条调整。", "notice")] : []),
+    ...(original && spec.duration_note ? [node("p", spec.duration_note, spec.duration_basis === "fallback" ? "notice" : "muted")] : []),
     node("p", plan.balance == null ? "" : "该账号可查询余额 " + plan.balance + " 积分", "muted"),
     node("p", plan.reason || "", "muted"));
     $("plan-prompts").textContent = spec.shots.map(shot => shot.raw ? shot.prompt

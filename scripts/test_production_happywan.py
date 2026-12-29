@@ -1368,6 +1368,16 @@ def accept_generation_batches(origin, store, alice, bob, evidence, calls):
     assert estimate("00:00:01.080 --> 00:00:19.210\n镜头")["seconds"] == 19.21
     assert estimate("总时长：12 秒\n0–12.2秒，动作")["kind"] == "conflict"
     assert estimate("西语：Hola, necesito ayuda.\n英语：Please wait here.")["kind"] == "speech"
+    assert estimate("### **总时长：** **１２．４ 秒**。")["seconds"] == 12.4
+    assert estimate("**Total duration**: 1 minute 2.5 seconds.")["seconds"] == 62.5
+    assert estimate("A 15-second vertical video")["seconds"] == 15
+    assert estimate("## 时间轴\n- **00:00–00:04.25** opening\n- **00:04.25 to 00:12.6** ending")["seconds"] == 12.6
+    assert estimate("| Time | Action |\n| --- | --- |\n| 0–3 | opening |\n| 3–12.4 | finish |")["seconds"] == 12.4
+    assert estimate("镜头 1：0–2 秒\n镜头 2：0–3 秒")["kind"] == "unknown"
+    assert estimate("镜头 1：2–3 秒\n局部抬手。")["kind"] == "unknown"
+    assert estimate("视频时长：7 岁")["kind"] == "unknown"
+    unspecified = "**拍摄** 9:16 竖屏，演员 7 岁，抬手后停 2 秒。"
+    assert estimate(unspecified)["kind"] == "unknown"
     before = list(calls)
     user = {"tenant":"feishu-lan", "subject":"alice"}
     project = store.create(user, {"title":"接口批量文案验收"})
@@ -1377,10 +1387,10 @@ def accept_generation_batches(origin, store, alice, bob, evidence, calls):
         asset = conn.execute("SELECT blob, name FROM assets WHERE id=?", (board,)).fetchone()
     for file in store.asset_paths(asset["blob"], asset["name"]):
         Image.new("RGB", (160, 110), "#7f9578").save(file)
-    first = ("总时长：8.4 秒\n镜头第一行。\n镜头第二行。\n"
+    first = ("**总时长**：**8.4 秒**\n镜头第一行。\n镜头第二行。\n"
              "[00:00.150 --> 00:01,400] 镜头移近。Ana（西班牙语原声）「¿Dónde está?」\n"
              "1.4–2.84秒 动作。 米黄色机器（英语译音）“Where is it?”")
-    second = "0–14.2秒，镜头。\n第二份原文。"
+    second = "### **0–4.2s**，镜头。\n### **4.2–14.2s**，第二份原文。"
     third = "总时长：9 秒\n隔离第三条。"
 
     def api(path, payload=None, token=alice, status=200):
@@ -1398,6 +1408,13 @@ def accept_generation_batches(origin, store, alice, bob, evidence, calls):
     assert quote["price"] == 0 and quote["quantity"] == 2
     assert [shot["duration"] for shot in quote["spec"]["shots"]] == [9,15]
     assert [shot["prompt"] for shot in quote["spec"]["shots"]] == [first,second]
+    fallback = api("/duration-preview", request | {"entries":[unspecified]})[0]
+    assert fallback["duration"] == 20 and fallback["basis"] == "fallback" and "未识别" in fallback["note"]
+    assert "不受" in api("/plans", request | {"entry_durations":[None, 46]}, status=422)["error"]
+    assert "短于" in api("/plans", request | {"entry_durations":[None, 14]}, status=422)["error"]
+    api("/plans", request | {"entry_durations":[10]}, status=422)
+    assert [shot["duration"] for shot in api("/plans", request | {"duration_mode":"manual",
+                                                               "entry_durations":[None, 22]})["spec"]["shots"]] == [20,20]
     assert [shot["duration"] for shot in api("/plans", request | {"duration_mode":"manual"})["spec"]["shots"]] == [20,20]
     assert "上限" in api("/plans", request | {"entries":["总时长：46.1 秒"]}, status=422)["error"]
     assert "矛盾" in api("/plans", request | {"entries":["总时长：9 秒\n0–10秒，动作"]}, status=422)["error"]
@@ -1459,16 +1476,16 @@ def accept_generation_batches(origin, store, alice, bob, evidence, calls):
 
     with patch.object(store, "config", return_value=config), patch.object(store, "account", return_value=fake_account), \
             patch.object(store, "provider", side_effect=provider):
-        quoted = store.plan(user, request)
-        assert observed == [9,15] and quoted["price"] == 48
-        assert [shot["unit_price"] for shot in quoted["spec"]["shots"]] == [18,30]
+        quoted = store.plan(user, request | {"entry_durations":[None, 22]})
+        assert observed == [9,22] and quoted["price"] == 62
+        assert [shot["unit_price"] for shot in quoted["spec"]["shots"]] == [18,44]
         with patch.object(store, "provider", side_effect=[{"credits":18}, {"credits":None}, {"state":"connected"}]):
             unpriced = store.plan(user, request)
         assert unpriced["price"] is None and not unpriced["can_submit"] and not unpriced["unknown_charge"]
         store.worker_slots.acquire()
         store.worker_slots.acquire()
         try:
-            live = store.confirm(user, {"plan":quoted["id"], "budget":48, "confirm":True})
+            live = store.confirm(user, {"plan":quoted["id"], "budget":62, "confirm":True})
             aged = [{**item, "remote":[], "started":0} for item in live["items"]]
             with store.db() as conn:
                 conn.execute("UPDATE jobs SET items=? WHERE id=?", (json.dumps(aged), live["id"]))
@@ -1478,7 +1495,7 @@ def accept_generation_batches(origin, store, alice, bob, evidence, calls):
             store.worker_slots.release()
             store.worker_slots.release()
         store.batch_queue.join()
-        assert submissions == [(first,9,18,live["items"][0]["id"]), (second,15,30,live["items"][1]["id"])]
+        assert submissions == [(first,9,18,live["items"][0]["id"]), (second,22,44,live["items"][1]["id"])]
 
     with sync_playwright() as playwright:
         browser = playwright.chromium.launch(headless=True, args=["--no-sandbox"])
@@ -1545,14 +1562,27 @@ def accept_generation_batches(origin, store, alice, bob, evidence, calls):
             expect(page.locator("#generation-batch-summary")).to_contain_text("3 条")
             press(page.get_by_role("button", name="移除文案 3"))
             expect(page.locator("#generation-batch-rows")).to_contain_text("自动匹配 15 秒")
+            per_entry = page.get_by_role("combobox", name="文案 2时长")
+            per_entry.select_option("22")
+            expect(page.locator("#generation-batch-rows")).to_contain_text("本条指定 22 秒")
+            page.locator("#model").select_option("viduq2-drama-std")
+            expect(page.locator("#generation-batch-rows")).to_contain_text("不受当前模型支持")
+            page.locator("#model").select_option("happywan")
+            expect(per_entry).to_have_value("22")
             page.locator("#duration-mode").select_option("manual")
             page.locator("#duration").select_option("20")
+            expect(per_entry).not_to_be_visible()
             expect(page.locator("#generation-batch-rows")).to_contain_text("手动设置 20 秒")
             page.locator("#duration-mode").select_option("auto")
+            expect(page.locator("#generation-batch-rows")).to_contain_text("本条指定 22 秒")
+            press(page.get_by_role("button", name="保存制作清单"))
+            expect(page.locator("#production-state")).to_have_text("已保存")
+            page.reload()
+            expect(per_entry).to_have_value("22")
             if evidence:
                 page.locator("#generation").screenshot(path=evidence / f"{device}-batch-editor.png")
             length = 10 if mobile else 7
-            additions = [f"总时长：{index + 8} 秒\n浏览器隔离文案 {index}" for index in range(2, length)]
+            additions = [unspecified, *(f"总时长：{index + 8} 秒\n浏览器隔离文案 {index}" for index in range(3, length))]
             page.locator("#generation-batch-paste").fill("\n===下一条===\n".join(additions))
             press(page.get_by_role("button", name="加入本批次"))
             page.locator("#count").select_option("2")
@@ -1562,7 +1592,8 @@ def accept_generation_batches(origin, store, alice, bob, evidence, calls):
             confirm = page.locator("#confirm-dialog")
             expect(confirm).to_contain_text(f"{length} 条文案")
             expect(confirm).to_contain_text("9 秒")
-            expect(confirm).to_contain_text("15 秒")
+            expect(confirm).to_contain_text("22 秒")
+            expect(confirm.locator("#plan-summary")).to_contain_text("未识别到可靠时长，将使用统一兜底 20 秒")
             expect(confirm).to_contain_text(current["title"])
             if evidence:
                 confirm.screenshot(path=evidence / f"{device}-batch-quote.png")
