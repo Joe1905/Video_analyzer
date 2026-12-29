@@ -19,6 +19,9 @@
   let studioRefs = [], studioDraft, studioEpoch = 0;
   let platformDirectory = [], platformFocus = "libtv";
   let libtvAuthorizationSlot;
+  let accountAuthorization;
+  const platformHash = /^#(libtv|jimeng|vidu)-accounts$/;
+  const accountForward = "ssh -N -o ExitOnForwardFailure=yes -L 127.0.0.1:44003:127.0.0.1:4003 openclaw@192.168.1.254";
   const folderBatch = new Map();
   const generationDrafts = new Map();
   let activeCollection, collectionJobs = [], transferEntry, collectionLoad = 0, suggestedRefs;
@@ -217,8 +220,8 @@
       else await loadCollection(match[2], false);
     } else if (known) {
       opened = await openProjectView(match[2], match[1] === "script" ? "story" : "render", false);
-    } else if (requested === "#libtv-accounts" || requested === "#platform-accounts") {
-      if (requested === "#libtv-accounts") platformFocus = "libtv";
+    } else if (platformHash.test(requested) || requested === "#platform-accounts") {
+      platformFocus = platformHash.exec(requested)?.[1] || platformFocus;
       showView("platforms", true, false);
     } else if (requested === "#script" || match?.[1] === "script") {
       opened = await openStory(false);
@@ -278,7 +281,7 @@
     $("identity").textContent = app.name;
     $("switch-person").hidden = !app.selection;
     $("logout").hidden = false;
-    $("live-state").textContent = app.live ? "真实制作与模拟可选" : "当前仅模拟生成";
+    $("live-state").textContent = app.accounts.length ? "平台制作" : "暂无可制作账号";
     $("rewrite-mode").textContent = app.text_live ? "选择记录要求或对当前镜头发起一次 DeepSeek 改写。"
       : "把重制要求写入本镜头提示词。";
     $("rewrite-real-options").hidden = !app.text_live;
@@ -307,6 +310,7 @@
   function clearWorkspace() {
     switching = true;
     ++selection;
+    cancelAccountAuthorization();
     requests.abort();
     $("workspace").hidden = true;
     $("project-search").value = "";
@@ -343,7 +347,7 @@
     platformDirectory = [];
     libtvAuthorizationSlot = undefined;
     platformFocus = "libtv";
-    for (const id of ["platform-at-a-glance", "platform-summary", "platform-accounts", "platform-simulation"]) $(id).replaceChildren();
+    for (const id of ["platform-at-a-glance", "platform-summary", "platform-accounts"]) $(id).replaceChildren();
     $("platform-details").hidden = true;
     drawUploadBatch();
     clearStage();
@@ -384,7 +388,7 @@
   });
   function workspaceLocation() {
     const hash = location.hash;
-    if (["#libtv-accounts", "#platform-accounts", "#script", "#video", "#assets"].includes(hash)) return "/video-production" + hash;
+    if (platformHash.test(hash) || ["#platform-accounts", "#script", "#video", "#assets"].includes(hash)) return "/video-production" + hash;
     return "/video-production" + (view === "story" ? "#script" : view === "platforms" ? "#platform-accounts" : "");
   }
   function drawStoryProjects() {
@@ -1202,19 +1206,20 @@
   function availableVideoAccount(account) {
     if (!account) return false;
     if (account.mode === "mock") return true;
-    const directoryKey = account.id.replace(/^real-libtv-/, "libtv-cli-").replace(/^real-/, "");
-    const row = platformDirectory.find(platform => platform.id === account.platform)?.accounts.find(item => item.id === directoryKey);
-    const state = row?.state || account.authorization;
-    return (account.platform !== "libtv" || account.personal)
-      && !["unconnected", "expired", "disconnected", "team_required"].includes(state);
+    return account.platform === "libtv" ? account.personal : account.authorization === "connected";
+  }
+  function drawAccountChoices(preferred) {
+    const key = $("platform").value;
+    const accounts = app.accounts.filter(item => item.platform === key && availableVideoAccount(item));
+    const rows = accounts.map(item => [item.id, item.label + (item.personal ? " · 本人个人空间" : "")]);
+    const selection = preferred === undefined ? accounts[0]?.id : preferred;
+    options($("account"), [["", accounts.length ? "请选择账号" : "暂无可用账号"], ...rows], selection);
+    accountChanged();
   }
   function platformChanged() {
     const key = $("platform").value;
     const contract = app.platforms[key];
-    const accounts = app.accounts.filter(item => item.platform === key);
-    const preferred = accounts.find(item => item.mode === "live" && availableVideoAccount(item)) || accounts.find(item => item.mode === "mock");
-    options($("account"), accounts.map(item => [item.id, item.label + (item.mode === "live"
-      ? item.personal ? " · 本人个人空间" : key === "libtv" ? " · 工作台不可生成" : " · 团队真实账号" : "")]), preferred?.id);
+    drawAccountChoices();
     options($("model"), contract.models);
     modelChanged();
     options($("size"), contract.sizes, contract.sizes.includes("480p") ? "480p" : contract.sizes[0]);
@@ -1237,7 +1242,9 @@
     const set = (id, value) => {
       if (value != null && [...$(id).options].some(option => option.value === String(value))) $(id).value = String(value);
     };
-    $("platform").value = app.live ? "jimeng" : "libtv";
+    const preferred = app.accounts.filter(availableVideoAccount);
+    $("platform").value = preferred.find(item => item.platform === "jimeng" && item.mode === "live")?.platform
+      || preferred[0]?.platform || "jimeng";
     $("ratio").value = "9:16";
     $("count").value = "1";
     $("duration-mode").value = "auto";
@@ -1245,7 +1252,8 @@
     set("platform", settings?.platform);
     suggestedRefs = settings?.refs ? {platform:$("platform").value, ids:settings.refs} : undefined;
     platformChanged();
-    if (availableVideoAccount(app.accounts.find(account => account.id === settings?.account))) set("account", settings.account);
+    if (settings?.account != null) $("account").value = availableVideoAccount(
+      app.accounts.find(account => account.id === settings.account)) ? settings.account : "";
     set("model", settings?.model);
     modelChanged(settings?.duration);
     set("duration", settings?.duration);
@@ -1261,7 +1269,7 @@
       : history ? "初始设置来自本工作区 " + timeLabel(history.created) + " 的实际接单，可修改。时长按每条文案重新匹配。"
       : "当前工作区没有可复用的实际接单，已使用工作台默认设置。";
     if (settings && (!settings.account || settings.account !== $("account").value)) {
-      note.textContent += " 原账号当前不可用，请核对下方实际选用的账号。";
+      note.textContent += " 请重新选择可用账号。";
     }
     accountChanged();
     drawRefs();
@@ -1270,12 +1278,13 @@
     const current = app.accounts.find(account => account.id === $("account").value);
     const mock = current?.mode === "mock";
     const provider = $("platform").value;
+    if (!provider) return;
     const method = platformDirectory.find(platform => platform.id === provider)?.method;
-    $("generation-account-summary").textContent = [app.platforms[provider].label, method, current?.label,
-      mock ? "模拟模式" : "真实模式"].filter(Boolean).join(" · ");
+    $("generation-account-summary").textContent = [app.platforms[provider].label, method, current?.label]
+      .filter(Boolean).join(" · ");
     $("account-note").textContent = mock
       ? (app.fixture ? "模拟使用测试视频，预计 0 积分" : "模拟已启用，播放样片待配置")
-      : "可核查当前授权。真实生成仍需确认单。";
+      : current ? "生成前请核对确认单。" : "请在平台与账号中添加或刷新授权，再选择账号。";
     if (provider === "libtv" && current?.mode === "live") {
       const status = platformDirectory.find(item => item.id === provider)?.accounts.find(item => "real-libtv-" + item.id.split("-").at(-1) === current.id);
       $("account-note").textContent = current.personal ? "本人空间可生成。请选择参考图并逐单确认未知费用。"
@@ -1283,6 +1292,8 @@
     }
     $("transient-label").hidden = !mock;
     $("batch-failure-label").hidden = !mock;
+    if (!mock) $("transient").checked = $("batch-failure").checked = false;
+    $("account-status").disabled = !current;
   }
   $("view-platform-status").onclick = () => {
     platformFocus = $("platform").value;
@@ -1294,11 +1305,11 @@
     hour12:false, timeZone:"Asia/Shanghai",
   }) : "尚未核验";
 
-  async function loadPlatformStatus() {
+  async function loadPlatformStatus(updated) {
     const workspace = app;
     if (!platformDirectory.length) $("platform-status-message").textContent = "正在读取平台状态";
     try {
-      const result = await api("/platform-status");
+      const result = updated || await api("/platform-status");
       if (switching || app !== workspace) return;
       platformDirectory = result;
       $("platform-status-message").textContent = "";
@@ -1308,6 +1319,19 @@
       if (switching || error.name === "AbortError") return;
       $("platform-status-message").textContent = "平台状态暂不可用";
     }
+  }
+  async function refreshAccountChoices(updated) {
+    const workspace = app;
+    const previous = $("account").value;
+    const fresh = await api("/bootstrap");
+    if (switching || app !== workspace) return;
+    app.accounts = fresh.accounts;
+    app.live = fresh.live;
+    $("live-state").textContent = app.accounts.length ? "平台制作" : "暂无可制作账号";
+    drawAccountChoices(previous);
+    drawStudio();
+    await loadPlatformStatus(updated);
+    scheduleGenerationPreview();
   }
 
   function drawPlatformStatus() {
@@ -1363,13 +1387,8 @@
       if (account.attempted_at && account.state === "disconnected") time.append(node("small", "最近尝试 " + timeLabel(account.attempted_at)));
       const refresh = button("刷新状态", async () => {
         const result = await api("/platform-status/" + account.id + "/refresh", {});
-        if (slot) {
-          const fresh = await api("/bootstrap");
-          if (switching) return;
-          app.accounts = fresh.accounts;
-        }
         if (switching) return;
-        await loadPlatformStatus();
+        await refreshAccountChoices();
         if (view === "platforms" && platformFocus === account.platform) {
           $("platform-status-message").textContent = result.cached ? "刚核验过该账号，已显示最新记录。"
             : current.label + " " + account.label + " · " + accountStates[result.state];
@@ -1380,8 +1399,8 @@
       refresh.className = "compact-button";
       const controls = node("div", undefined, "actions");
       controls.append(refresh);
-      if (slot && account.state !== "personal_connected") {
-        controls.append(button(account.state === "connected" ? "续授权" : account.state === "team_required" ? "查看可用空间" : "登录授权", () => beginLibtv(slot)));
+      if (slot && account.state === "team_required") {
+        controls.append(button("查看可用空间", () => beginLibtv(slot)));
       }
       if (personal) {
         controls.append(button("本人制作", async () => {
@@ -1409,12 +1428,153 @@
       row.append(head, capability, points, time, controls);
       return row;
     }));
-    if (!current.accounts.length) $("platform-accounts").append(node("p", "暂无真实账号配置", "muted"));
-    $("platform-simulation").replaceChildren(node("strong", current.simulation.label),
-      node("span", "受控模拟，不计入真实账号", "muted"));
+    if (!current.accounts.length) $("platform-accounts").append(node("p", "暂无已连接账号。请选择添加账号。", "muted"));
   }
-  async function beginLibtv(slot) {
-    const result = await api("/libtv-production/" + slot + "/authorize", {});
+  const authorizationDialog = $("platform-authorization-dialog");
+  const authorizationLink = $("platform-authorization-link");
+  const authorizationStatus = $("platform-authorization-status");
+  const authorizationSlot = $("platform-authorization-slot");
+  function showAuthorizationLink(url, title) {
+    authorizationLink.hidden = !url;
+    if (url) authorizationLink.href = url;
+    else authorizationLink.removeAttribute("href");
+    authorizationLink.textContent = title || "";
+  }
+  function cancelAccountAuthorization() {
+    const pending = accountAuthorization;
+    accountAuthorization = undefined;
+    $("platform-authorization-token").value = "";
+    showAuthorizationLink();
+    if (!pending?.flow) return;
+    clearTimeout(pending.timer);
+    fetch(base + "/account-authorization/" + pending.slot + "/cancel", {
+      method:"POST", keepalive:true, headers:{"Content-Type":"application/json", "X-Workbench-Context":pending.context},
+      body:JSON.stringify({flow:pending.flow}),
+    }).catch(() => {});
+  }
+  authorizationDialog.addEventListener("close", cancelAccountAuthorization);
+  function selectAuthorizationSlot() {
+    const draft = accountAuthorization;
+    const slot = draft?.slots?.find(item => item.id === authorizationSlot.value);
+    const token = slot && draft.platform === "vidu";
+    $("platform-authorization-token-field").hidden = !token;
+    $("platform-authorization-token").required = Boolean(token);
+    $("platform-authorization-token").value = "";
+    showAuthorizationLink(token ? "https://platform.vidu.cn/" : null, "打开 Vidu 官方平台");
+    $("platform-authorization-submit").textContent = slot?.state === "expired" ? "重新授权" : token ? "验证并添加" : "开始授权";
+    if (slot) authorizationStatus.textContent = slot.state === "expired"
+      ? "请使用该账号本人重新授权。既有凭据及任务记录会保留。"
+      : token ? "在 Vidu 官方平台获取兼容 CLI 的 API Token，再在这里验证。只检查授权和余额。"
+      : "准备就绪后打开官方登录页面，由账号本人同意。";
+  }
+  authorizationSlot.onchange = selectAuthorizationSlot;
+  async function showAccountAuthorization() {
+    const platform = platformFocus;
+    const context = app.context;
+    const result = await api("/account-authorization/" + platform);
+    if (app?.context !== context || view !== "platforms" || platform !== platformFocus) return;
+    const slots = result.slots?.filter(item => ["unconnected", "unknown", "expired"].includes(item.state)) || [];
+    const first = slots.find(item => item.state === "unconnected") || slots[0];
+    accountAuthorization = {platform, slots, context};
+    $("platform-authorization-title").textContent = app.platforms[platform].label + " · 添加账号";
+    $("platform-authorization-slot-field").hidden = !slots.length;
+    authorizationSlot.disabled = false;
+    options(authorizationSlot, slots.map(item => [item.id, item.label + (item.state === "expired" ? " · 重新授权" : "")]), first?.id);
+    $("platform-authorization-form").hidden = !slots.length;
+    $("platform-authorization-submit").hidden = false;
+    $("platform-authorization-cancel").textContent = "取消";
+    const forward = $("platform-authorization-forward");
+    forward.hidden = !result.secure_entry;
+    forward.textContent = result.secure_entry ? accountForward : "";
+    selectAuthorizationSlot();
+    if (result.secure_entry) {
+      authorizationStatus.textContent = "请由账号本人通过已授权 SSH 转发打开安全入口，再点添加账号。";
+      showAuthorizationLink(result.secure_entry, "打开本机安全入口");
+    } else if (!slots.length) {
+      authorizationStatus.textContent = "当前没有可用授权位置。请先刷新核验；已连接账号会保留，如需增加位置请联系管理员。";
+    }
+    openDialog("platform-authorization-dialog");
+  }
+  $("platform-add-account").onclick = () => run(showAccountAuthorization, $("platform-add-account"));
+  $("platform-refresh").onclick = () => run(async () => {
+    const platform = platformFocus;
+    const updated = await api("/platform-status/" + platform + "/refresh-all", {});
+    if (switching) return;
+    await refreshAccountChoices(updated);
+    if (platform === platformFocus && view === "platforms") $("platform-status-message").textContent = "账号状态已更新";
+  }, $("platform-refresh"));
+  async function pollAuthorization(draft) {
+    if (accountAuthorization !== draft) return;
+    try {
+      const result = await api("/account-authorization/" + draft.slot + "/status", {flow:draft.flow});
+      if (accountAuthorization !== draft) return;
+      if (result.state === "waiting") {
+        draft.timer = setTimeout(() => pollAuthorization(draft), 1800);
+        return;
+      }
+      draft.flow = undefined;
+      showAuthorizationLink();
+      if (result.state === "connected") {
+        authorizationDialog.close();
+        await refreshAccountChoices();
+        message("账号已连接");
+      } else {
+        authorizationSlot.disabled = false;
+        $("platform-authorization-submit").hidden = false;
+        $("platform-authorization-cancel").textContent = "取消";
+        authorizationStatus.textContent = "授权已结束或过期。请重新开始。";
+      }
+    } catch (error) {
+      if (accountAuthorization === draft) {
+        authorizationStatus.textContent = "暂时无法核验授权，正在继续回查。";
+        draft.timer = setTimeout(() => pollAuthorization(draft), 3000);
+      }
+    }
+  }
+  onForm("platform-authorization-form", async () => {
+    const draft = accountAuthorization;
+    const slot = draft?.slots.find(item => item.id === authorizationSlot.value);
+    if (!slot) return;
+    const renew = slot.state === "expired";
+    if (draft.platform === "libtv") {
+      authorizationDialog.close();
+      await beginLibtv(slot.id.split("-").at(-1), renew);
+      return;
+    }
+    draft.slot = slot.id;
+    const token = $("platform-authorization-token").value.trim();
+    $("platform-authorization-token").value = "";
+    const result = await api("/account-authorization/" + slot.id + "/begin", {renew, token});
+    draft.flow = result.flow;
+    if (accountAuthorization !== draft) {
+      if (draft.flow && app?.context === draft.context)
+        await api("/account-authorization/" + slot.id + "/cancel", {flow:draft.flow});
+      return;
+    }
+    if (result.state === "connected" || result.state === "already_connected") {
+      authorizationDialog.close();
+      await refreshAccountChoices();
+      message("账号已连接");
+      return;
+    }
+    if (result.state !== "waiting") {
+      authorizationStatus.textContent = ({
+        login_busy:"该账号正在授权，请完成或取消之前的授权。",
+        invalid_token:"Token 无效或已过期。请到 Vidu 官网核对后重试。",
+        verify_before_login:"暂时无法核验已有授权，请刷新后重试。",
+        authorization_changed:"账号状态已变化，请关闭后刷新账号。",
+      })[result.error] || "授权暂时无法启动，请刷新后重试。";
+      return;
+    }
+    authorizationSlot.disabled = true;
+    $("platform-authorization-submit").hidden = true;
+    $("platform-authorization-cancel").textContent = "取消授权";
+    showAuthorizationLink(result.url, "打开即梦官网授权");
+    authorizationStatus.textContent = "请在即梦官网同意授权，完成后此页会自动更新。";
+    draft.timer = setTimeout(() => pollAuthorization(draft), 1000);
+  });
+  async function beginLibtv(slot, renew = false) {
+    const result = await api("/libtv-production/" + slot + "/authorize", {renew});
     libtvAuthorizationSlot = slot;
     const teams = result.teams || [];
     const choosingTeam = result.state === "team_required" || result.state === "verification_required";
@@ -1423,7 +1583,7 @@
       : "这个窗口仅供当前授权会话使用。请本人在 LibTV 官网页面完成手机号或团队邮箱登录。");
     const guide = $("libtv-authorization-forward");
     guide.hidden = !result.secure_entry;
-    guide.textContent = result.secure_entry ? "ssh -N -o ExitOnForwardFailure=yes -L 127.0.0.1:44003:127.0.0.1:4003 openclaw@192.168.1.254" : "";
+    guide.textContent = result.secure_entry ? accountForward : "";
     const link = $("libtv-authorization-link");
     if (result.window || result.secure_entry) link.href = result.window || result.secure_entry;
     else link.removeAttribute("href");
@@ -1443,8 +1603,7 @@
     const result = await api("/libtv-production/" + libtvAuthorizationSlot + "/bind-team", {team:$("libtv-team").value});
     if (result.state === "connected") {
       $("libtv-authorization-dialog").close();
-      app.accounts = (await api("/bootstrap")).accounts;
-      await loadPlatformStatus();
+      await refreshAccountChoices();
       message("LibTV 团队已确认，账号状态已同步");
       return;
     }
@@ -1685,7 +1844,7 @@
     const entries = generationDraft().entries;
     const picked = entries.flatMap((entry, index) => entry.checked === false ? [] : [{text:entry.text, index}]);
     const pending = picked.filter(entry => entry.text.trim());
-    $("generation-quote").disabled = !picked.length || pending.length !== picked.length;
+    $("generation-quote").disabled = !$("account").value || !picked.length || pending.length !== picked.length;
     updateProductionState();
     if (!pending.length) return;
     const results = entries.map(entry => entry.checked === false ? {note:"未勾选"} :
@@ -2436,9 +2595,10 @@
     $("studio-preview").hidden = true;
   }
   function drawStudio() {
-    const accounts = app.accounts.filter(item => item.platform === "vidu");
+    const accounts = app.accounts.filter(item => item.platform === "vidu" && availableVideoAccount(item));
     const selectedAccount = $("studio-account").value || accounts.find(item => item.mode === "live")?.id;
-    options($("studio-account"), accounts.map(item => [item.id, item.label + (item.mode === "live" ? " · 真实" : "")]), selectedAccount);
+    options($("studio-account"), [["", accounts.length ? "请选择账号" : "暂无可用账号"],
+      ...accounts.map(item => [item.id, item.label])], selectedAccount);
     const images = assets.filter(item => item.kind === "image" && item.use);
     const priorCount = studioRefs.length;
     studioRefs = studioRefs.filter(id => images.some(item => item.id === id));
@@ -2491,6 +2651,7 @@
   };
   $("studio-quote").onclick = () => run(async () => {
     if (!studioDraft?.ready) return;
+    if (!$("studio-account").value) throw new Error("请选择一个已授权的 Vidu 账号");
     const {settings} = studioDraft;
     const request = {...settings, account:$("studio-account").value,
       studio:{group:settings.group, prompt:settings.prompt, source_hash:settings.source_hash,
@@ -2499,6 +2660,7 @@
     if (project?.id === settings.project && studioDraft?.settings === settings) showPlan(value);
   }, $("studio-quote"));
   onForm("generation-form", async () => {
+    if (!$("account").value) throw new Error("请先选择可用的制作账号");
     const workspace = app;
     const current = renderId();
     const before = JSON.stringify(productionSnapshot());

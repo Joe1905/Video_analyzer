@@ -178,7 +178,7 @@
           <fieldset><legend>参考素材</legend><p class="muted" id="generation-reference-note"></p><div id="reference-list" class="generation-refs"></div></fieldset>
           <section id="generation-preview" aria-label="实际提交文案"></section>
           <p id="generation-duration-status" class="muted" role="status" hidden></p>
-          <label id="transient-label" class="check"><input type="checkbox" id="transient"> 模拟一次状态回查超时</label>
+          <label id="transient-label" class="check" hidden><input type="checkbox" id="transient"> 模拟一次状态回查超时</label>
           <label id="batch-failure-label" class="check" hidden><input type="checkbox" id="batch-failure"> 模拟首份未提交失败</label>
           <div class="actions"><button id="production-save" type="button">保存制作清单</button><button id="generation-quote" type="submit" class="primary">查看报价与确认单</button><small id="production-state" class="muted" role="status"></small></div>
         </form>
@@ -214,13 +214,14 @@
         </div>
       </section>
       <section id="platform-view" aria-labelledby="tab-platforms" class="workspace-view" hidden>
-        <div class="section-heading view-heading"><div><p class="breadcrumb">只读接入状态</p><h2>平台与账号</h2></div></div>
+        <div class="section-heading view-heading"><h2>平台与账号</h2></div>
         <p id="platform-status-message" class="muted" role="status"></p>
         <div id="platform-summary" class="platform-summary" role="group" aria-label="平台接入概要"></div>
         <section id="platform-details" class="platform-details" hidden>
-          <div class="section-heading"><div><h3 id="platform-name"></h3><p id="platform-detail-note" class="muted"></p></div><span class="muted">北京时间</span></div>
+          <div class="section-heading"><div><h3 id="platform-name"></h3><p id="platform-detail-note" class="muted"></p></div>
+            <div class="actions"><button id="platform-refresh" type="button">刷新账号</button><button id="platform-add-account" class="primary" type="button">添加账号</button></div>
+          </div>
           <div id="platform-accounts" class="platform-accounts"></div>
-          <div id="platform-simulation" class="platform-simulation"></div>
         </section>
       </section>
     </div>
@@ -293,6 +294,17 @@
   <a id="libtv-authorization-link" class="button" target="_blank" rel="noopener noreferrer">打开授权入口</a>
   <label id="libtv-team-field" hidden>团队空间<select id="libtv-team"></select></label>
   <div class="actions"><button id="libtv-team-confirm" type="button" hidden disabled>确认绑定团队</button><button id="libtv-team-retry" type="button" hidden>重新查询团队</button></div>
+</dialog>
+<dialog id="platform-authorization-dialog">
+  <div class="section-heading"><h2 id="platform-authorization-title">添加账号</h2><button type="button" data-close class="dialog-close" aria-label="关闭" title="关闭"><span data-icon="close"></span></button></div>
+  <p id="platform-authorization-status" role="status"></p>
+  <pre id="platform-authorization-forward" hidden></pre>
+  <a id="platform-authorization-link" class="button" target="_blank" rel="noopener noreferrer" hidden></a>
+  <label id="platform-authorization-slot-field" hidden>账号<select id="platform-authorization-slot"></select></label>
+  <form id="platform-authorization-form" hidden>
+    <label id="platform-authorization-token-field" hidden>Vidu API Token<input id="platform-authorization-token" type="password" autocomplete="off" spellcheck="false" maxlength="1024"></label>
+    <div class="actions"><button id="platform-authorization-submit" class="primary" type="submit">开始授权</button><button id="platform-authorization-cancel" type="button" data-close>取消</button></div>
+  </form>
 </dialog>
 <dialog id="source-dialog">
   <form id="source-form">

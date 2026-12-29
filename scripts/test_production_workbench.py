@@ -156,6 +156,8 @@ def accept_operator_jobs():
 
         spec = {"project":project["id"], "revision":1, "account":"real-jimeng-1", "model":"Seedance_2.6_flash",
                 "ratio":"9:16", "size":"720p", "duration":5, "count":2, "shots":[shot], "refs":[]}
+        with patch.object(platforms, "call", return_value={"state":"connected"}):
+            store.platform_status.refresh("jimeng-1", config)
         with patch.object(store, "provider", side_effect=fake_provider) as provider, patch.object(store, "config", return_value=config):
             assert not store.can_manage(operator, {"asset_managers":{"fixture":["fixture"]}})
             assert all(account["mode"] == "mock" for account in store.accounts(ordinary, config).values())
@@ -243,9 +245,10 @@ def accept_personal_workbench():
                 return {"state":"running", "remote":[kwargs["job"]]}
             return {"state":"succeeded"}
 
-        snapshot = [{"id":"libtv", "accounts":[{"id":f"libtv-cli-{slot}", "label":f"账号 0{slot}",
-                                                "state":"personal_connected"} for slot in (1, 2)]}]
-        with patch.object(store.platform_status, "snapshot", return_value=snapshot), \
+        with patch.object(platforms, "call", return_value={"state":"personal_connected"}):
+            for slot in (1, 2):
+                store.platform_status.refresh(f"libtv-cli-{slot}", config)
+        with \
                 patch.object(store, "config", return_value=config), \
                 patch.object(store, "provider", side_effect=provider), \
                 patch.object(store, "refs", return_value=[ref]):
@@ -340,7 +343,7 @@ def accept_libtv_retained_login():
             assert provider.call_count == 1
             status.refresh("libtv-cli-1", {}, force=True)
         libtv = next(item for item in status.snapshot({}) if item["id"] == "libtv")
-        assert (libtv["connected"], libtv["total"]) == (1, 2)
+        assert libtv["connected"] == len(libtv["accounts"]) == 1
         assert libtv["accounts"][0]["generation"] is False
     print("PASS LibTV team binding, personal login without team, no unverifiable charges, and 1/2 status sync")
 
@@ -418,6 +421,10 @@ def accept_source_draft():
     with TemporaryDirectory() as directory:
         store = Workbench(Path(directory))
         user = {"tenant":"fixture", "subject":"fixture", "verified":False}
+        with store.db():
+            pass
+        (store.root / "runtime.json").touch(mode=0o600)
+        (store.root / "runtime.json").write_text('{"test_simulation":true}', encoding="utf-8")
         original = seed_legacy(store, store.create(user, {"title":"拆镜验收", "source":"短"}))
         key = original["id"]
         context = {"base":1, "source_hash":original["source_hash"]}
@@ -455,16 +462,17 @@ def accept_platform_totals():
             status.refresh("jimeng-1", config)
             status.refresh("jimeng-2", config)
         before = next(item for item in status.snapshot(config) if item["id"] == "jimeng")
-        assert (before["connected"], before["total"], before["configured"], before["unconnected"]) == (2, 3, 2, 1)
-        assert before["simulation"]["mode"] == "mock"
+        assert before["connected"] == len(before["accounts"]) == 2
+        assert "simulation" not in before and "total" not in before
         with workspace.db() as conn:
             conn.execute("UPDATE platform_account_status SET attempted_at=0 WHERE id=?", ("jimeng-2",))
         with patch.object(platforms, "call", return_value={"state":"expired"}):
             status.refresh("jimeng-2", config)
         after = next(item for item in status.snapshot(config) if item["id"] == "jimeng")
-        assert (after["connected"], after["total"]) == (1, 3)
-        assert next(row for row in after["accounts"] if row["id"] == "jimeng-2")["state"] == "expired"
-    print("PASS platform total retains pending and expired slots and excludes simulation")
+        assert after["connected"] == len(after["accounts"]) == 1
+        assert all(row["id"] != "jimeng-2" for row in after["accounts"])
+        assert workspace.account_authorizations("jimeng", config)[1]["state"] == "expired"
+    print("PASS the main roster excludes pending and expired slots and simulations")
 
 
 def accept_asset_migration():
@@ -513,7 +521,7 @@ def accept_api(store, alice, bob, outsider):
     call(alice, "/account-status", 403, body={"account": "jimeng-operator"})
     directory = call(alice, "/platform-status").json()
     assert [platform["id"] for platform in directory] == ["libtv", "jimeng", "vidu"]
-    assert all(platform["simulation"]["mode"] == "mock" for platform in directory)
+    assert all("simulation" not in platform for platform in directory)
     call(alice, "/platform-status/jimeng-99999/refresh", 404, body={})
     call(alice, "/projects", 403, body={"title": "跨站"}, headers={"Origin": "http://external.invalid"})
     original = first["versions"][0]["shots"]
@@ -909,7 +917,7 @@ def accept_lan_directory(store):
                              if item["id"] == "libtv")
                 for account in libtv["accounts"]:
                     key = "real-libtv-" + account["id"].rsplit("-", 1)[-1]
-                    assert (key in real_accounts) == (account["state"] != "personal_connected")
+                    assert key not in real_accounts
                 assert not any(item.get("personal") for item in boot_a["accounts"])
             page.locator("#tab-platforms").click()
             page.locator("#platform-summary [data-platform=vidu]").wait_for()
@@ -1119,7 +1127,7 @@ def accept_platform_accounts(store, evidence):
             def check_connections(platform):
                 key = platform["id"]
                 label = f'已连接 {platform["connected"]} 个账号'
-                assert platform["total"] == len(platform["accounts"])
+                assert platform["connected"] == len(platform["accounts"])
                 assert all(account["mode"] == "real" for account in platform["accounts"])
                 assert platform["connected"] == sum(account["state"] in CONNECTED for account in platform["accounts"])
                 expect(page.locator(f"#platform-summary [data-platform={key}] .platform-count")).to_have_text(label)
@@ -1147,7 +1155,7 @@ def accept_platform_accounts(store, evidence):
                         assert result["state"] == "unconnected" and result["balance"] is None
                     print("READ_ONLY", identifier, account["label"], result["state"], result["balance"], result["checked_at"])
                     page.get_by_role("button", name=f'刷新 {platform["label"]} {account["label"]}', exact=True).wait_for()
-                assert page.locator("#platform-simulation").is_visible()
+                assert page.locator("#platform-add-account").is_visible()
             for platform in snapshots:
                 identifier = platform["id"]
                 page.locator(f"#platform-summary [data-platform={identifier}]").click()
@@ -1177,16 +1185,16 @@ def accept_platform_accounts(store, evidence):
             page.locator("#platform-summary [data-platform=jimeng]").click()
             check_connections(jimeng)
             connected["state"] = "expired"
+            jimeng["accounts"].remove(connected)
             jimeng["connected"] -= 1
             page.route(f'**/platform-status/{connected["id"]}/refresh', lambda route: route.fulfill(json=connected))
             page.locator(f'.platform-account[data-account="{connected["id"]}"] button').click()
             check_connections(jimeng)
-            expect(page.locator(f'.platform-account[data-account="{connected["id"]}"] .account-state')).to_have_text("授权过期")
-            for account in jimeng["accounts"]:
-                if account["state"] in CONNECTED:
-                    account["state"] = "expired"
+            expect(page.locator(f'.platform-account[data-account="{connected["id"]}"]')).to_have_count(0)
+            jimeng["accounts"] = []
             jimeng["connected"] = 0
-            page.locator(f'.platform-account[data-account="{connected["id"]}"] button').click()
+            page.route("**/platform-status/jimeng/refresh-all", lambda route: route.fulfill(json=fixture))
+            page.locator("#platform-refresh").click()
             check_connections(jimeng)
             browser.close()
         print("PASS connected counts on desktop and mobile, read-only refresh, expiry and zero accounts")
@@ -1205,7 +1213,7 @@ def main():
     assert not original.get("oauth"), "This suite exercises the 4003 LAN test sessions"
     with store.db():
         pass
-    config = {**original, "mock_fixture": FIXTURE,
+    config = {**original, "mock_fixture": FIXTURE, "test_simulation":True,
               "asset_managers": {**original.get("asset_managers", {}), acceptance_tenant: ["alice"]}}
     temp = config_path.with_suffix(".acceptance")
     temp.touch(mode=0o600, exist_ok=False)

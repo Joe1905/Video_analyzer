@@ -6,6 +6,7 @@ import time
 from datetime import datetime
 
 import production_platforms as platforms
+import production_libtv_cli as libtv
 from production_auth import WorkbenchError
 from jimeng_preflight import PROFILE_HOMES
 
@@ -15,8 +16,8 @@ CONNECTIONS = {
     "jimeng": ("CLI", "可查询余额和报价", "当前账号仅提供只读核验"),
     "vidu": ("CLI", "可查询余额和报价", "当前账号仅提供只读核验"),
 }
-CONNECTED = {"connected", "personal_connected"}
-STATES = CONNECTED | {"expired", "unconnected", "disconnected", "unknown", "team_required"}
+CONNECTED = {"connected", "personal_connected", "team_required"}
+STATES = CONNECTED | {"expired", "unconnected", "disconnected", "unknown"}
 REFRESH_INTERVAL = 12
 STALE_AFTER = 900
 
@@ -30,7 +31,7 @@ class PlatformStatus:
 
     def entries(self, config):
         entries = {}
-        for profile in ("1", "2"):
+        for profile in libtv.SLOTS:
             entries[f"libtv-cli-{profile}"] = ("libtv", profile, False, None)
         for platform, profiles in (("jimeng", PROFILE_HOMES), ("vidu", platforms.VIDU_PROFILE_HOMES)):
             for profile in profiles:
@@ -78,25 +79,25 @@ class PlatformStatus:
                 "官网登录已保留，请从安全入口查看可用空间" if state == "team_required" else
                 "授权已过期" if state == "expired" else "接口断连，暂无法核验" if state == "disconnected" else reason}
 
-    def snapshot(self, config):
+    def observations(self, config):
         with self.db() as conn:
             saved = {row["id"]: row for row in conn.execute("SELECT * FROM platform_account_status")}
-        observed = self.entries(config)
+        return {key: {**self._view(key, entry, saved.get(key)),
+                      "grant":saved[key]["grant"] if key in saved else None}
+                for key, entry in self.entries(config).items()}
+
+    def snapshot(self, config):
+        observed = self.observations(config)
         result = []
         for platform, (method, _, _) in CONNECTIONS.items():
-            accounts = [self._view(key, entry, saved.get(key)) for key, entry in observed.items() if entry[0] == platform]
-            accounts.sort(key=lambda account: (not account["configured"], len(account["label"]), account["label"]))
+            accounts = [{key:value for key, value in account.items() if key != "grant"}
+                        for account in observed.values() if account["platform"] == platform and account["state"] in CONNECTED]
             result.append({"id":platform, "label":platforms.CONTRACTS[platform]["label"], "method":method,
-                           "accounts":accounts, "total":len(accounts),
-                           "configured":sum(account["configured"] for account in accounts),
-                           "connected":sum(account["state"] in CONNECTED for account in accounts),
-                           "unconnected":sum(account["state"] == "unconnected" for account in accounts),
-                           "unknown":sum(account["state"] == "unknown" for account in accounts),
-                           "simulation":{"label":"模拟账号", "mode":"mock", "state":"mock"}})
+                           "accounts":accounts, "connected":len(accounts)})
         return result
 
     def refresh_libtv(self, config):
-        for profile in ("1", "2"):
+        for profile in libtv.SLOTS:
             self.refresh(f"libtv-cli-{profile}", config)
 
     def refresh(self, key, config, *, force=False):
@@ -126,13 +127,18 @@ class PlatformStatus:
             balance_at = attempt if balance is not None else None
             if balance is None and not pending and saved:
                 balance, balance_at = saved["balance"], saved["balance_at"]
-            snapshot = {"state":state, "balance":balance, "checked_at":checked,
+            grant = result.get("grant")
+            if isinstance(grant, str) and not re.fullmatch(r"grant-[a-z0-9_]{6,32}", grant):
+                grant = None
+            if "grant" not in result:
+                grant = saved["grant"] if saved else None
+            snapshot = {"state":state, "balance":balance, "checked_at":checked, "grant":grant,
                         "balance_at":balance_at, "attempted_at":attempt}
             with self.db() as conn:
                 conn.execute("""INSERT INTO platform_account_status
-                                (id,state,balance,checked_at,balance_at,attempted_at)
-                                VALUES (:id,:state,:balance,:checked_at,:balance_at,:attempted_at)
+                                (id,state,balance,checked_at,balance_at,attempted_at,grant)
+                                VALUES (:id,:state,:balance,:checked_at,:balance_at,:attempted_at,:grant)
                                 ON CONFLICT(id) DO UPDATE SET state=excluded.state, balance=excluded.balance,
                                 checked_at=excluded.checked_at, balance_at=excluded.balance_at,
-                                attempted_at=excluded.attempted_at""", {"id":key, **snapshot})
+                                attempted_at=excluded.attempted_at, grant=excluded.grant""", {"id":key, **snapshot})
             return self._view(key, self.entries(config).get(key, entry), snapshot)

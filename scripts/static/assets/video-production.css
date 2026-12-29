@@ -250,7 +250,6 @@ button.platform-card { display: grid; justify-content: stretch; justify-items: s
 .account-state[data-state="connected"] { background: #e5ebe0; color: #3c5738; }
 .account-state[data-state="expired"] { background: #f0e8d6; color: #745a31; }
 .account-state[data-state="disconnected"] { background: var(--accent-soft); color: #8f2f1f; }
-.platform-simulation { display: flex; align-items: center; gap: 8px; flex-wrap: wrap; padding: 7px; background: var(--surface); border-radius: 6px; font-size: 12px; }
 
 dialog { border: 1px solid var(--rule); border-radius: 12px; width: min(620px, calc(100% - 20px)); max-height: 89dvh; padding: 15px; color: var(--ink); background: var(--paper); }
 dialog::backdrop { background: #1c1d19a3; }

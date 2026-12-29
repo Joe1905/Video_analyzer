@@ -1,6 +1,6 @@
 # 视频制作工作台
 
-开发版入口是 `http://192.168.1.254:4003/video-production`，也可从导航进入「视频制作」。从现有飞书人员目录选人后即可使用团队真实账号和 DeepSeek，也可切换到模拟账号。项目、脚本、引用及任务按所选工作区保存。每个平台任务固定使用提交时的脚本版本、镜头、素材、账号授权和预算。
+开发版入口是 `http://192.168.1.254:4003/video-production`，也可从导航进入「视频制作」。从现有飞书人员目录选人后即可使用获准的真实平台账号和 DeepSeek。项目、脚本、引用及任务按所选工作区保存。每个平台任务固定使用提交时的脚本版本、镜头、素材、账号授权和预算。历史模拟任务保留原模式和结果。
 
 ## 4003 验收
 
@@ -18,24 +18,30 @@ docker-compose -p short-video-analyzer-dev -f docker-compose.yml -f docker-compo
 
 ## 受保护配置
 
-在环境数据卷的 `production-workbench/runtime.json` 配置以下字段，文件权限为 `0600`。开发版使用 `data-dev`。账号白名单默认只有三个模拟账号。
+在环境数据卷的 `production-workbench/runtime.json` 配置以下字段，文件权限为 `0600`。开发版使用 `data-dev`。
 
 | 字段 | 用途 |
 | --- | --- |
 | `oauth` | 供需要本人身份核验的管理及真实平台授权使用。配置飞书自建应用的 `client_id`、`client_secret`、团队 `tenant` 和 `redirect_uri`，登记 HTTPS 回调 `/api/video-production/oauth/callback`。 |
 | `asset_managers` | 团队 `tenant_key` 到素材管理员 `open_id` 数组的映射。仅管理员可把素材标为 NeuroBuddie 基础素材。 |
 | `accounts` | 私有平台账号白名单。每个条目包含 `id`、`label`、`tenant`、`owners`（有权使用的飞书 `open_id` 数组）、`platform`、`profile` 和 `binding`（32 位小写十六进制）。更换平台授权时换掉对应的 `binding`。 |
-| `mock_fixture` | 容器内经管理员核实的非敏感 MP4 绝对路径。 |
-| `platform_status_pending` | 按平台登记尚未授权的只读观察编号，例如 `{"jimeng": [3]}`。待授权条目不计入真实已配置账号数，也不调用上游。 |
+| `mock_fixture` | 供历史模拟任务预览和隔离验收使用的非敏感 MP4 绝对路径。新模拟制作由隔离测试显式开启。 |
+| `platform_status_pending` | 兼容已有的待配置账号登记。未授权槽位从公开账号列表隐藏。 |
 | `text_live` | 管理员启用后，使用项目已有 DeepSeek 服务编写 HappyWan 提示词和局部修订。 |
 | `text_owners` | 可选。团队 `tenant_key` 到飞书已核验文本操作员 `open_id` 数组的映射，用于未通过开发版内网入口的本人会话。 |
 | `live` | 管理员允许真实付费生成的总开关。即梦和 Vidu 还要求宿主机 `~/.local/state/production-workbench/live-enabled`。 |
 
 ## 团队平台授权
 
-即梦和 Vidu 复用服务器现有团队授权。LibTV 只使用官方 CLI，直接入口为 `/video-production#libtv-accounts`。每个账号行提供「登录授权」或「续授权」和 CLI 状态刷新。宿主机 1.2.1 分槽保存凭据，目录分别为 `~/.local/state/video-analyzer-libtv-4003/slot-1` 和 `slot-2`，通过 `LIBTV_CONFIG_DIR` 注入。旧账号数据留在原位置，不用于判断当前 CLI 是否登录。
+从「平台与账号」选择平台，再点击「添加账号」。账号清单只显示已登录的真实账号，授权过期的账号可从添加入口重新授权。点击「刷新账号」核验平台状态和可查询余额。即梦账号 03 与前两份授权独立，Vidu 可登记额外 API Token。
 
-官方短信子命令需要把手机号与验证码作为参数，团队授权使用官方 `login web`。负责人可以在自己电脑通过已授权的 SSH 建立 `ssh -N -o ExitOnForwardFailure=yes -L 127.0.0.1:44003:127.0.0.1:4003 openclaw@192.168.1.254`，然后打开 `http://127.0.0.1:44003/video-production#libtv-accounts`。另一台电脑的回环需要在那台电脑单独建立转发。进入对应账号行，点「登录授权 → 打开独立登录窗口」，在 LibTV 官网页面输入手机号或团队邮箱。无需下载程序。窗口只对开始授权的工作区会话开放，超时、取消或切换人员会关闭。CLI 与隔离浏览器共享服务器回环，已有站点共享浏览器不参与授权。
+负责人在自己的电脑使用已授权的 SSH 建立 `ssh -N -o ExitOnForwardFailure=yes -L 127.0.0.1:44003:127.0.0.1:4003 openclaw@192.168.1.254`，打开 `http://127.0.0.1:44003/video-production`。选人后进入对应平台：
+
+- [LibTV](http://127.0.0.1:44003/video-production#libtv-accounts) 选择账号、打开独立登录窗口，在官网由本人使用手机号或团队邮箱登录。个人空间沿用本人制作权限，旧授权无法核对身份时使用空闲位置。
+- [即梦](http://127.0.0.1:44003/video-production#jimeng-accounts) 选择账号 03 或过期位置，点击「开始授权」或「重新授权」，打开即梦官网并同意，原页自动核验。
+- [Vidu](http://127.0.0.1:44003/video-production#vidu-accounts) 从官方平台取得兼容 CLI 的 API Token，在安全入口选择账号，填写并点击「验证并添加」。工作台只查询授权和余额。
+
+普通内网地址提供安全入口说明。手机号、验证码和 Token 仅在官方页面或明确标注的 SSH 安全入口处理。授权成功且核验后才更新对应槽位。即梦和 Vidu 新授权独立存储，旧任务绑定原授权；新授权不会重放旧确认单。
 
 官网登录成功后，CLI 登录成果保存在该槽位的私有目录。如果 LibTV 只返回个人空间，普通入口会显示「已登录 · 个人空间」，无需再确认团队。已有授权和待核验登录分别保留。内部账号池决定工作台用户可选择的接入，LibTV 空间决定平台侧的项目及费用归属。[LibTV 用户协议](https://www.libtv.com/statement/29a01291e3b54f5b999322cfe4fa8dee)第 3.1.2 条要求许可其他人使用账号前取得平台书面同意。
 

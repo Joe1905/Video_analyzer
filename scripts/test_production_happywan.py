@@ -2161,7 +2161,7 @@ def main():
 
             with patch.dict(os.environ, {"WEB_PORT": "4003", "DEEPSEEK_API_KEY": "synthetic", "VISION_API_KEY": "synthetic"}), \
                     patch.object(auth, "LAN_HOSTS", {host}), \
-                    patch.object(store, "config", return_value={"text_live": True}), \
+                    patch.object(store, "config", return_value={"text_live": True, "test_simulation":True}), \
                     patch.object(happywan, "video_facts", side_effect=mock_vision), \
                     patch("deepseek_postprocess.call_deepseek", side_effect=mock_text), \
                     patch.object(requests.sessions.Session, "send", local_only):

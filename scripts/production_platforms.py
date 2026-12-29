@@ -11,6 +11,7 @@ from urllib.parse import urlsplit
 
 from jimeng_preflight import CLI_RELEASE, PROFILE_HOMES, SOCKET_FILE, STATE_ROOT
 from jimeng_preflight import cli_environment, preflight, query_host, run_cli
+import production_account_login as account_login
 
 
 class PlatformError(Exception):
@@ -30,7 +31,8 @@ CONTRACTS = {
 }
 RATIOS = ["9:16", "16:9", "1:1"]
 OFFICIAL_WEB = {"libtv": "https://www.libtv.com/", "jimeng": "https://jimeng.jianying.com/", "vidu": "https://www.vidu.cn/"}
-VIDU_PROFILE_HOMES = {"1": "."}
+VIDU_PROFILE_HOMES = {"1": ".", "2": ".local/state/video-analyzer-vidu-4003/home-2",
+                      "3": ".local/state/video-analyzer-vidu-4003/home-3"}
 KEY = re.compile(r"[a-f0-9]{32}\Z")
 REMOTE = re.compile(r"[A-Za-z0-9][A-Za-z0-9_.:-]{0,159}\Z")
 MAX_BYTES = 128 * 1024 * 1024
@@ -157,7 +159,7 @@ def observe_cli(platform, profile, executable, account_home):
         return {"state": state, "balance": None}
 
     result = subprocess.run([str(executable), *cli_args(platform, "status", {})], cwd=account_home,
-                            env=cli_environment(account_home), stdin=subprocess.DEVNULL, stdout=subprocess.PIPE,
+                            env=account_login.environment(account_home), stdin=subprocess.DEVNULL, stdout=subprocess.PIPE,
                             stderr=subprocess.PIPE, timeout=16, check=False)
     if result.returncode == 0 and len(result.stdout) <= 512 * 1024:
         payload = json.loads(result.stdout)
@@ -165,7 +167,7 @@ def observe_cli(platform, profile, executable, account_home):
             return {"state":"connected", "balance":quote_value(payload.get("credits"))}
     # Classify known auth errors without returning CLI output or identifiers.
     message = (result.stderr[:16384] + result.stdout[:16384]).decode("utf-8", errors="replace").lower()
-    if re.search(r"expired (token|credential)|(token|credential) (is |has )?expired|\bhttp\s*401\b|\b401 unauthorized\b", message):
+    if re.search(r"expired (token|credential)|(token|credential) (is |has )?expired|\bhttp\s*401\b|\b401 unauthorized\b|invalid (api key|token)", message):
         return {"state":"expired"}
     if re.search(r"not logged in|missing (token|credential)|no (token|credential)|token not (found|configured)", message):
         return {"state":"unconnected"}
@@ -179,7 +181,8 @@ def host_request(message, home, data_dir):
         return production_libtv_cli.run(message, home, data_dir)
     try:
         platform, action, profile = (message[key] for key in ("platform", "action", "profile"))
-        if action not in {"observe", "status", "quote", "submit", "poll", "recover"}:
+        if action not in {"observe", "status", "quote", "submit", "poll", "recover",
+                          "authorization_begin", "authorization_status", "authorization_cancel"}:
             raise PlatformError("invalid_action")
         if platform == "jimeng" and profile in PROFILE_HOMES:
             executable = home / CLI_RELEASE
@@ -189,8 +192,15 @@ def host_request(message, home, data_dir):
             account_home = home / VIDU_PROFILE_HOMES[profile]
         else:
             raise PlatformError("invalid_account")
+        account_home, grant = account_login.active_grant(home, platform, profile, account_home)
+        if action.startswith("authorization_"):
+            return account_login.perform(message, home, platform, profile, executable, account_home,
+                                         lambda path: observe_cli(platform, profile, executable, path))
         if action in {"observe", "status"}:
-            return observe_cli(platform, profile, executable, account_home)
+            result = observe_cli(platform, profile, executable, account_home) if account_home.is_dir() else {"state":"unconnected"}
+            return {**result, "grant":grant} if action == "observe" else result
+        if action in {"quote", "submit", "poll"} and message.get("grant") != grant:
+            raise PlatformError("authorization_changed")
         job = message.get("job")
         claims = data_dir / SOCKET_FILE.parent / "workbench-submit-claims"
         if action == "recover":
@@ -248,7 +258,7 @@ def host_request(message, home, data_dir):
                 (claims / job).touch(mode=0o600, exist_ok=False)
             except FileExistsError:
                 raise PlatformError("already_attempted") from None
-        result = subprocess.run([str(executable), *args], cwd=account_home, env=cli_environment(account_home),
+        result = subprocess.run([str(executable), *args], cwd=account_home, env=account_login.environment(account_home),
                                 stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
                                 timeout=35 if action == "poll" else 20, check=False)
         if output and result_file(output):
@@ -420,14 +430,16 @@ def call(root, pool, account, action, spec=None, refs=(), remote=(), job="", ref
                           "profile":account["profile"], "action":action, "spec":spec, "refs":refs,
                           "remote":remote, "job":job, "canvas":account.get("project_id"),
                           "watermark":account.get("watermark"), "team_id":account.get("team_id"),
-                          "owner":owner or account.get("personal_owner"), "personal":personal, "team":team})
+                          "owner":owner or account.get("personal_owner"), "personal":personal, "team":team,
+                          "renew":account.get("renew")})
     if platform == "libtv":
         if account["profile"] != "generation":
             return libtv_slot(pool, int(account["profile"]), refresh) if action == "status" else {"credits": None}
         return libtv_action(account, action, spec, remote, job, root)
     return query_host(root.parent / SOCKET_FILE, {"workbench": True, "platform": platform,
                       "profile": account["profile"], "action": action, "spec": spec, "refs": refs,
-                      "remote": remote, "job": job})
+                      "remote": remote, "job": job, "grant":account.get("grant"),
+                      "renew":account.get("renew"), "token":account.get("token")})
 
 
 def fetch_libtv_media(url, path, domains):

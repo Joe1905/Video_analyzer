@@ -47,7 +47,10 @@ class LoginBrowser:
                 official = launch_cli()
                 address = official.get("url")
                 if not isinstance(address, str):
-                    raise WorkbenchError("官方 CLI 暂时无法启动登录，请稍后重试", 502)
+                    reason = {"identity_unavailable":"旧授权缺少可校验的账号标识，请保留旧授权并从空闲位置添加。",
+                              "login_pending":"已有登录成果或正在授权，请返回账号页核对。",
+                              "login_busy":"该账号正在授权，请完成或取消原登录窗口。"}.get(official.get("error"))
+                    raise WorkbenchError(reason or "官方 CLI 暂时无法启动登录，请稍后重试", 502)
                 common = {"stdout":subprocess.DEVNULL, "stderr":subprocess.DEVNULL}
                 processes.append(subprocess.Popen(["Xvfb", DISPLAY, "-screen", "0", "1280x850x24", "-nolisten", "tcp"], **common))
                 self.wait_display(processes[0])
@@ -120,7 +123,7 @@ class LoginBrowser:
         try:
             while time.monotonic() < record["expires"] and session_active():
                 result = poll_cli()
-                if result.get("state") in {"connected", "ended", "team_required", "wrong_team",
+                if result.get("state") in {"connected", "personal_connected", "ended", "team_required", "wrong_team", "wrong_account",
                                            "verification_required", "callback_without_credentials"}:
                     record["status"] = result["state"]
                     break
@@ -202,6 +205,7 @@ rfb.addEventListener('disconnect', async () => {{
   const labels = {{connected:'团队 CLI 账号已登录，返回账号页可看到最新状态。', team_required:'登录成果已保留，请返回账号页确认团队。',
     personal_connected:'个人空间已登录并保存。请返回账号页查看制作状态。',
     wrong_team:'登录成果已保留，当前团队不匹配，请返回核对。',
+    wrong_account:'本次登录不是原账号，旧授权未变更。请返回账号页重新核对。',
     verification_required:'登录成果已保留，暂时未能核验团队，请返回账号页重试。',
     callback_without_credentials:'官网流程已结束，CLI 未收到可保存的凭据。'}};
   document.querySelector('#state').textContent = labels[data.state] || '登录窗口已结束。请返回工作台刷新对应账号。';

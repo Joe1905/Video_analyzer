@@ -213,6 +213,8 @@ class Workbench:
         self.batch_pending = set()
         self.batch_dispatcher = None
         self.libtv_browser = libtv_browser.LoginBrowser()
+        self.account_login_lock = threading.Lock()
+        self.account_logins = {}
         self.script_slots = threading.BoundedSemaphore(2)
         self.script_lock = threading.Lock()
         self.script_projects = set()
@@ -239,6 +241,8 @@ class Workbench:
                         init.execute("ALTER TABLE revisions ADD COLUMN source_hash TEXT")
                     if "style" not in {row[1] for row in init.execute("PRAGMA table_info(job_subtitles)")}:
                         init.execute("ALTER TABLE job_subtitles ADD COLUMN style TEXT")
+                    if "grant" not in {row[1] for row in init.execute("PRAGMA table_info(platform_account_status)")}:
+                        init.execute("ALTER TABLE platform_account_status ADD COLUMN grant TEXT")
                 (self.root / "workbench.sqlite").chmod(0o600)
                 self.initialized = True
         conn = sqlite3.connect(self.root / "workbench.sqlite", timeout=10)
@@ -437,13 +441,14 @@ class Workbench:
                 item["origin"] = clean(entry["origin"], 100, "文案来源", False)
             documents.append(item)
         if settings is not None:
-            account = self.account(user, clean(settings.get("account"), 64, "平台账号"), config)
-            platform = account["platform"]
+            account_id = clean(settings.get("account"), 64, "平台账号", False)
+            account = self.account(user, account_id, config) if account_id else None
+            platform = account["platform"] if account else settings.get("platform")
             values = platforms.parameters(platform, settings)
             if settings.get("duration_mode") not in {"auto", "manual"}:
                 raise WorkbenchError("请选择制作时长策略", 422)
             refs = self.refs(conn, user, settings.get("refs"), platform, config, values["model"])
-            settings = {**values, "platform":platform, "account":account["id"], "duration_mode":settings["duration_mode"],
+            settings = {**values, "platform":platform, "account":account_id, "duration_mode":settings["duration_mode"],
                         "refs":[ref["id"] for ref in refs]}
         return {"entries":documents, "settings":settings}
 
@@ -1250,6 +1255,7 @@ class Workbench:
         return path, mime, row["name"]
 
     def accounts(self, user, config):
+        observed = self.platform_status.observations(config)
         accounts = {}
         for platform in platforms.CONTRACTS:
             key = "mock-" + platform
@@ -1258,10 +1264,14 @@ class Workbench:
             for provider, homes in (("jimeng", platforms.PROFILE_HOMES), ("vidu", platforms.VIDU_PROFILE_HOMES)):
                 for profile in homes:
                     key = f"real-{provider}-{profile}"
-                    accounts[key] = {"id": key, "binding": auth.digest(key)[:32], "platform": provider, "mode": "live",
+                    record = observed[f"{provider}-{profile}"]
+                    grant = record["grant"]
+                    accounts[key] = {"id": key, "binding": auth.digest(f"{key}:{grant}" if grant else key)[:32],
+                                     "platform": provider, "mode": "live", "grant":grant, "authorization":record["state"],
                                      "profile": profile, "label": f"账号 {int(profile):02d}"}
-            cli = next(item for item in self.platform_status.snapshot(config) if item["id"] == "libtv")
-            for slot in cli["accounts"]:
+            for slot in (record for record in observed.values() if record["platform"] == "libtv"):
+                if not slot["configured"] or slot["state"] not in {"connected", "personal_connected", "team_required"}:
+                    continue
                 number = int(slot["id"].rsplit("-", 1)[-1])
                 key = f"real-libtv-{number}"
                 settings = config.get("libtv_cli", {}).get(str(number), {})
@@ -1289,7 +1299,10 @@ class Workbench:
                     or key.startswith("mock-") or not isinstance(binding, str) or not platforms.valid_id(binding)
                     or platform not in profiles or profile not in profiles[platform]):
                 continue
-            accounts[key] = {**record, "mode": "live"}
+            status = observed[f"{platform}-{profile}"]
+            grant = status["grant"]
+            accounts[key] = {**record, "mode": "live", "grant":grant, "authorization":status["state"],
+                             "binding":auth.digest(f"{binding}:{grant}")[:32] if grant else binding}
         return accounts
 
     def account(self, user, key, config, bound=None):
@@ -1308,16 +1321,48 @@ class Workbench:
     def provider(self, account, action, *args, **kwargs):
         return platforms.call(self.root, self.pool, account, action, *args, **kwargs)
 
-    def libtv_login(self, user, slot, config):
+    def account_authorizations(self, platform, config):
+        return [{field:row[field] for field in ("id", "label", "state")}
+                for row in self.platform_status.observations(config).values()
+                if row["platform"] == platform and row["configured"]]
+
+    def authorize_account(self, user, key, action, body, config):
+        entry = self.platform_status.entries(config).get(key)
+        if not entry or entry[2] or entry[0] not in {"jimeng", "vidu"}:
+            raise WorkbenchError("找不到该授权账号", 404)
+        platform, profile, _, _ = entry
+        account = {"platform":platform, "profile":profile, "renew":body.get("renew") is True}
+        scope = user["context"]
+        if action == "begin":
+            flow = uid()
+            account["token"] = body.get("token") if platform == "vidu" else None
+        else:
+            flow = check_id(body.get("flow"))
+            with self.account_login_lock:
+                match = self.account_logins.get(flow)
+                if not match or match[:2] != (scope, key) or match[2] <= time.monotonic():
+                    raise WorkbenchError("该授权流程已结束或不属于当前会话", 404)
+        result = self.provider(account, "authorization_" + action, job=flow)
+        if result.get("state") == "waiting" and action == "begin":
+            with self.account_login_lock:
+                now = time.monotonic()
+                self.account_logins = {key:value for key, value in self.account_logins.items() if value[2] > now}
+                self.account_logins[flow] = (scope, key, now + 650)
+            return {**result, "flow":flow}
+        if result.get("state") in {"connected", "already_connected"}:
+            self.platform_status.refresh(key, config, force=True)
+        return result
+
+    def libtv_login(self, user, slot, config, renew=False):
         account = self.libtv_slot(user, slot, config)
         owner, key = user["context"], uid()
         principal = auth.digest(pack(self.principal(user)))
         pending = self.libtv_teams(user, slot, config)
-        if pending.get("state") != "unconnected":
+        if pending.get("state") != "unconnected" and not renew:
             return pending
 
         def command(action):
-            return self.provider(account, action, job=key, owner=principal)
+            return self.provider({**account, "renew":renew}, action, job=key, owner=principal)
 
         def poll():
             result = command("login_state")
@@ -1373,13 +1418,15 @@ class Workbench:
                 "asset_products": ASSET_PRODUCTS, "default_asset_product": N1_PRODUCT,
                 "default_generation_asset":default_ref, "default_generation_configured":platforms.valid_id(reference),
                 "product_name": PRODUCT_NAME, "default_project_title": DEFAULT_PROJECT_TITLE,
-                "live": config.get("live") is True and any(item["mode"] == "live" for item in accounts.values()),
+                "live": config.get("live") is True and any(item["mode"] == "live" and self.selectable_account(item, config)
+                                                           for item in accounts.values()),
                 "text_live": self.text_allowed(user, config),
                 "happywan_vision_live": self.text_allowed(user, config) and bool(os.getenv("VISION_API_KEY")),
                 "context": user["context"], "selection": not user["verified"],
                 "fixture": self.fixture(config) is not None,
                 "accounts": [{key: item.get(key) for key in ("id", "label", "mode", "platform", "authorization")}
-                             | {"personal":bool(item.get("personal_owner"))} for item in accounts.values()],
+                             | {"personal":bool(item.get("personal_owner"))} for item in accounts.values()
+                             if self.selectable_account(item, config)],
                 "template": TEMPLATE_VERSION}
 
     def generation_defaults(self, user, config, accounts):
@@ -1408,7 +1455,7 @@ class Workbench:
                 status_key = current["id"].removeprefix("real-") if current else ""
                 if platform == "libtv" and status_key.startswith("libtv-"):
                     status_key = "libtv-cli-" + status_key.removeprefix("libtv-")
-                if (current and current["mode"] == "live" and current["platform"] == platform
+                if (current and current["mode"] == "live" and self.selectable_account(current, config) and current["platform"] == platform
                         and current["binding"] == spec.get("binding")
                         and bool(current.get("personal_owner")) == bool(spec.get("personal"))
                         and listed.get(status_key, current.get("authorization")) not in
@@ -1432,6 +1479,14 @@ class Workbench:
                             draft = {key:script["settings"].get(key) for key in ("ratio", "camera", "sound_mode")}
                 return {"created":row["created"], "video":settings, "script":draft}
         return None
+
+    @staticmethod
+    def selectable_account(account, config):
+        if account["mode"] == "mock":
+            return config.get("test_simulation") is True
+        if account["platform"] == "libtv":
+            return account.get("authorization") == "personal_connected" and bool(account.get("personal_owner"))
+        return account.get("authorization") == "connected"
 
     @staticmethod
     def fixture(config):
@@ -1489,6 +1544,8 @@ class Workbench:
                     "entry_names":[entry["name"] or f"第 {index} 条" for index, entry in checked],
                     "transient":body.get("transient"), "mock_one_failure":body.get("mock_one_failure")}
         account = self.account(user, body.get("account"), config)
+        if not self.selectable_account(account, config):
+            raise WorkbenchError("请选择一个已授权且可制作的账号", 409)
         platform = account["platform"]
         spec = platforms.parameters(platform, body)
         studio = body.get("studio")
@@ -1720,6 +1777,8 @@ class Workbench:
                 raise WorkbenchError("确认单已过期或不存在，请重新报价", 404)
             spec = json.loads(plan["spec"])
             account = self.account(user, spec["account"], config, spec["binding"])
+            if spec["mode"] != account["mode"] or not self.selectable_account(account, config):
+                raise WorkbenchError("原确认单的账号或授权已变更，请重新核价", 409)
             personal = spec.get("personal") is True and bool(account.get("personal_owner"))
             batch = spec.get("input_mode") == "batch"
             unknown_charge = personal and self.unknown_price(spec) and body.get("unknown_charge") is True
@@ -2375,6 +2434,10 @@ def handle(handler, parsed, workbench, serve_file, render, directory):
                 if lan:
                     workbench.platform_status.refresh_libtv(config)
                 result = workbench.platform_status.snapshot(config)
+            elif (directory := re.fullmatch(r"/account-authorization/(libtv|jimeng|vidu)", path)):
+                result = ({"slots":workbench.account_authorizations(directory[1], config)}
+                          if lan and _operator(handler) else
+                          {"secure_entry":libtv_browser.ORIGIN + PAGE + "#" + directory[1] + "-accounts"})
             elif path == "/assets":
                 result = workbench.assets(user)
             elif asset and asset[2] is None:
@@ -2428,7 +2491,11 @@ def handle(handler, parsed, workbench, serve_file, render, directory):
                     result = workbench.save_collection(user, body)
                 elif project and project[2] == "production":
                     result = workbench.save_production(user, project[1], body)
-                elif (route := re.fullmatch(r"/libtv-production/([12])/(authorize|bind-team)", path)):
+                elif (authorization := re.fullmatch(r"/account-authorization/((?:jimeng|vidu)-[0-9]+)/(begin|status|cancel)", path)):
+                    if not lan or not _operator(handler) or handler.headers.get("Origin") != libtv_browser.ORIGIN:
+                        raise WorkbenchError("请通过本人 SSH 安全入口授权", 403)
+                    result = workbench.authorize_account(user, authorization[1], authorization[2], body, config)
+                elif (route := re.fullmatch(r"/libtv-production/([123])/(authorize|bind-team)", path)):
                     if not lan:
                         raise WorkbenchError("请从开发版内网工作台进入", 403)
                     if route[2] == "bind-team":
@@ -2436,7 +2503,7 @@ def handle(handler, parsed, workbench, serve_file, render, directory):
                             raise WorkbenchError("团队绑定仅能从安全入口完成", 403)
                         result = workbench.libtv_teams(user, route[1], config, check_id(body.get("team")))
                     elif _operator(handler):
-                        result = workbench.libtv_login(user, route[1], config)
+                        result = workbench.libtv_login(user, route[1], config, body.get("renew") is True)
                     else:
                         result = {"secure_entry":libtv_browser.ORIGIN + PAGE + "#libtv-accounts",
                                   "detail":"首次本人登录请从自己电脑的已授权 SSH 转发入口打开隔离浏览器。请在 LibTV 官网填写手机号或团队邮箱。另一台电脑需要在那台电脑建立转发，团队使用平时仍在当前内网入口。"}
@@ -2458,6 +2525,10 @@ def handle(handler, parsed, workbench, serve_file, render, directory):
                     result = workbench.manage_asset(user, asset[1], body, asset[2])
                 elif path == "/account-status":
                     result = workbench.account_status(user, body.get("account"))
+                elif (refresh := re.fullmatch(r"/platform-status/(libtv|jimeng|vidu)/refresh-all", path)):
+                    for slot in workbench.account_authorizations(refresh[1], config):
+                        workbench.platform_status.refresh(slot["id"], config)
+                    result = workbench.platform_status.snapshot(config)
                 elif observation:
                     result = workbench.platform_status.refresh(observation[1], config)
                 elif path == "/plans":

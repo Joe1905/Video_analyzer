@@ -14,7 +14,7 @@ from urllib.parse import parse_qs, urlsplit
 
 
 STATE = Path(".local/state/video-analyzer-libtv-4003")
-SLOTS = ("1", "2")
+SLOTS = ("1", "2", "3")
 LOGIN_SECONDS = 240
 _login_guard = threading.Lock()
 _logins = {}
@@ -53,7 +53,21 @@ def finish_login(login, executable, directory, env, stage):
         with (staged / "owner.json").open("x", encoding="utf-8") as stream:
             json.dump({"owner": login["owner"]}, stream)
         pending = directory / PENDING
-        staged.rename(pending)
+        if login["renewing_personal"]:
+            identity = personal_identity(executable, staged, env)
+            if not identity or identity != login["renewing_personal"]:
+                login["state"] = "wrong_account"
+                return
+            write_personal_identity(staged, identity)
+            previous = directory / ("previous-" + os.urandom(16).hex())
+            pending.rename(previous)
+            try:
+                staged.rename(pending)
+            except OSError:
+                previous.rename(pending)
+                raise
+        else:
+            staged.rename(pending)
         # A provider login is retained before any network or team verification.
         status = pending_account(executable, pending, env)
         if status["state"] != "connected":
@@ -63,6 +77,7 @@ def finish_login(login, executable, directory, env, stage):
         if status.get("team_scope"):
             login["state"] = activate_team(executable, directory, env, status, login["expected_team"])
         elif not login["expected_team"] and has_only_personal_space(executable, pending, env):
+            write_personal_identity(pending, personal_identity(executable, pending, env))
             login["state"] = "personal_connected"
     except (OSError, subprocess.TimeoutExpired):
         login["state"] = "verification_required" if (directory / PENDING / "credentials.json").is_file() else "ended"
@@ -83,8 +98,18 @@ def start_login(message, executable, directory, env):
             or not isinstance(owner, str) or not re.fullmatch(r"[a-f0-9]{64}", owner)):
         return {"error":"invalid_login"}
     with _login_guard:
+        renewing = None
         if (directory / PENDING / "credentials.json").is_file():
-            return {"error":"login_pending"}
+            pending = directory / PENDING
+            if (message.get("renew") is not True or pending_account(executable, pending, env)["state"] != "expired"
+                    or json.loads((pending / "owner.json").read_text(encoding="utf-8"))["owner"] != owner):
+                return {"error":"login_pending"}
+            marker = pending / "personal-identity"
+            if not marker.is_file():
+                return {"error":"identity_unavailable"}
+            renewing = marker.read_text(encoding="ascii").strip()
+            if not re.fullmatch(r"[a-f0-9]{64}", renewing):
+                return {"error":"identity_unavailable"}
         original = _logins.get(profile)
         if original and original["state"] == "waiting":
             return {"error":"login_busy"}
@@ -96,7 +121,8 @@ def start_login(message, executable, directory, env):
         except OSError:
             stage.cleanup()
             raise
-        login = {"process":process, "key":key, "owner":owner, "state":"waiting", "expected_team":str(message.get("team_id") or "")}
+        login = {"process":process, "key":key, "owner":owner, "state":"waiting",
+                 "renewing_personal":renewing, "expected_team":str(message.get("team_id") or "")}
         _logins[profile] = login
     threading.Thread(target=finish_login, args=(login, executable, directory, private_env, stage), daemon=True).start()
 
@@ -207,13 +233,36 @@ def has_only_personal_space(executable, pending, env):
     return result.returncode == 0 and only_personal_space(list(listed_accounts(result)))
 
 
+def personal_identity(executable, pending, env):
+    result = invoke(executable, pending, {**env, "LIBTV_CONFIG_DIR":str(pending)}, ["account", "list"])
+    entries = list(listed_accounts(result))
+    if result.returncode == 0 and only_personal_space(entries):
+        account = str(entries[0].get("accountId", ""))
+        if re.fullmatch(r"[1-9][0-9]{0,23}", account):
+            return hashlib.sha256(account.encode()).hexdigest()
+    return None
+
+
+def write_personal_identity(path, identity):
+    marker = path / "personal-identity"
+    if identity and not marker.exists():
+        with marker.open("x", encoding="ascii") as stream:
+            stream.write(identity + "\n")
+
+
 def observed_account(message, executable, directory, env):
     status = account_state(executable, directory, env)
     pending = directory / PENDING
     if status.get("team_scope") or not (pending / "credentials.json").is_file():
         return status
-    if not message.get("team_id") and has_only_personal_space(executable, pending, env):
-        return {"state":"personal_connected", "pending_login":True, "detail":PERSONAL_ONLY}
+    if not message.get("team_id"):
+        identity = personal_identity(executable, pending, env)
+        if identity:
+            write_personal_identity(pending, identity)
+            return {"state":"personal_connected", "pending_login":True, "detail":PERSONAL_ONLY}
+        pending_state = pending_account(executable, pending, env)
+        if pending_state["state"] != "connected":
+            return pending_state
     return {"state":"team_required", "pending_login":True, "detail":"LibTV 登录已保留，请从安全入口查看可用空间"}
 
 
