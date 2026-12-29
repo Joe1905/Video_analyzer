@@ -1598,7 +1598,8 @@ def accept_collections(origin, store, evidence, calls):
               "input":{"mode":"topic", "topic":"隔离选题", "use_source":False},
               "parts":happywan.validate([duplex()], settings, [])}
     saved_part = store.render_happywan(project["id"], script)[0]
-    history_account = {"id":"history-vidu", "platform":"vidu", "mode":"live", "binding":uid(), "label":"隔离真实账号"}
+    history_account = {"id":"history-vidu", "platform":"vidu", "mode":"live", "binding":uid(),
+                       "label":"隔离真实账号", "authorization":"connected"}
     with store.db() as conn:
         conn.execute("UPDATE assets SET product_id=? WHERE id=?", ("neurobuddie-n1", board))
         reference = dict(conn.execute("SELECT id, name, kind, blob FROM assets WHERE id=?", (board,)).fetchone())
@@ -2145,7 +2146,8 @@ def main():
 
     with TemporaryDirectory() as root:
         store = Workbench(Path(root))
-        accept_vidu_studio(store)
+        with patch.object(store, "config", return_value={"test_simulation":True}):
+            accept_vidu_studio(store)
         alice = auth.issue_session(store.db, "feishu-lan", "alice", "测试操作员", verified=False)
         bob = auth.issue_session(store.db, "feishu-lan", "bob", "测试同事", verified=False)
         video = fixture_asset(store, "alice", "视频资料占位.mp4", "video")
