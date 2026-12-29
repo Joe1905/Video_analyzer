@@ -30,6 +30,7 @@ def test_sellersprite_reanalysis():
     ]
     results = [{"tool_name": tool_name, "result": {
         "ok": True, "data_state": "data", "enough_data": True,
+        "tool_domain": "sellersprite", "tool_name": "asin_detail",
         "mcp_data": {"items": [{"asin": "B000000001", "title": "Test product", "price": 19.95}]},
     }}]
     prediction = {
@@ -114,7 +115,7 @@ def test_sellersprite_reanalysis():
                 assert "tools" not in model_calls[0] and "tool_choice" not in model_calls[0]
                 sent = json.dumps(model_calls[0], ensure_ascii=False)
                 assert question["content"] in sent and "19.95" in sent
-                assert "120" in sent
+                assert "120" in model_calls[0]["messages"][-1]["content"]
                 assert "Later private" not in sent and "Other session private" not in sent
                 assert audit[0][1] == "sellersprite_reanalysis" and audit[0][2]["tool_count"] == 0
                 tool.assert_not_called()
