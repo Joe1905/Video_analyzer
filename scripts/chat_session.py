@@ -1,5 +1,7 @@
 """Session management and persistence for AI chat system."""
 import json
+import os
+import tempfile
 import threading
 import time
 from dataclasses import dataclass, field
@@ -23,6 +25,9 @@ class Message:
     request: dict | None = None
     raw: dict | None = None
     created_at: float = field(default_factory=time.time)
+    reply_to: str = ""
+    reanalysis_version: str = ""
+    reanalysis_unconfirmed: bool = False
 
 
 @dataclass
@@ -48,6 +53,7 @@ class ChatStore:
         self.sse_clients: dict[str, set] = {}
         self._save_timer: threading.Timer | None = None
         self._lock = threading.Lock()
+        self._save_lock = threading.Lock()
 
     def create_session(self, session_id: str) -> Session:
         with self._lock:
@@ -146,20 +152,40 @@ class ChatStore:
 def save_sessions_to_disk(store: ChatStore):
     sessions_file = getattr(store, "sessions_file", SESSIONS_FILE)
     sessions_file.parent.mkdir(parents=True, exist_ok=True)
-    serialized = []
-    for s in store.sessions.values():
-        serialized.append({
-            "id": s.id, "title": ChatStore._auto_title(s),
-            "created_at": s.created_at, "updated_at": s.updated_at,
-            "messages": [{
-                "id": m.id, "role": m.role, "content": m.content,
-                "attachments": m.attachments,
-                "tool_calls": m.tool_calls, "tool_results": m.tool_results,
-                "status": m.status, "created_at": m.created_at,
-            } for m in s.messages],
-        })
-    with open(sessions_file, "w", encoding="utf-8") as f:
-        json.dump(serialized, f, ensure_ascii=False, indent=2)
+    with store._save_lock:
+        with store._lock:
+            serialized = [{
+                "id": s.id, "title": s.title or ChatStore._auto_title(s),
+                "created_at": s.created_at, "updated_at": s.updated_at,
+                "messages": [{
+                    "id": m.id, "role": m.role, "content": m.content,
+                    "attachments": m.attachments,
+                    "tool_calls": list(m.tool_calls) if m.tool_calls is not None else None,
+                    "tool_results": list(m.tool_results) if m.tool_results is not None else None,
+                    "status": m.status, "created_at": m.created_at,
+                    **({"reply_to": m.reply_to} if m.reply_to else {}),
+                    **({
+                        "reanalysis_version": m.reanalysis_version,
+                        "reanalysis_unconfirmed": m.reanalysis_unconfirmed,
+                    } if m.reanalysis_version else {}),
+                } for m in s.messages],
+            } for s in store.sessions.values()]
+        temp_path = None
+        try:
+            with tempfile.NamedTemporaryFile(
+                mode="w", encoding="utf-8", dir=sessions_file.parent,
+                prefix=f".{sessions_file.name}.", delete=False,
+            ) as f:
+                temp_path = Path(f.name)
+                json.dump(serialized, f, ensure_ascii=False, indent=2)
+                f.flush()
+                os.fsync(f.fileno())
+            if sessions_file.exists():
+                temp_path.chmod(sessions_file.stat().st_mode & 0o777)
+            os.replace(temp_path, sessions_file)
+        finally:
+            if temp_path is not None:
+                temp_path.unlink(missing_ok=True)
 
 
 def load_sessions_from_disk(store: ChatStore):
@@ -186,6 +212,9 @@ def load_sessions_from_disk(store: ChatStore):
                     tool_calls=m.get("tool_calls"), tool_results=m.get("tool_results"),
                     status=m.get("status", "done"),
                     created_at=m.get("created_at", time.time()),
+                    reply_to=m.get("reply_to", ""),
+                    reanalysis_version=m.get("reanalysis_version", ""),
+                    reanalysis_unconfirmed=bool(m.get("reanalysis_unconfirmed")),
                 ))
             store.sessions[sid] = session
         print(f"Loaded {len(store.sessions)} chat sessions from disk.")
