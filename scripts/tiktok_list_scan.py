@@ -64,7 +64,7 @@ PROBE = r"""({step, reset}) => {
     const problem = [...document.querySelectorAll('iframe[src*="captcha"], [role="alert"], button')].some(node => {
         const rect = node.getBoundingClientRect();
         return rect.height && rect.bottom > 0 && rect.top < innerHeight &&
-            (node.tagName === "IFRAME" || /^(?:try again|something went wrong|unable to load|加载失败|重试)\b/i.test(node.innerText.trim()));
+            (node.tagName === "IFRAME" || /^(?:(?:try again|something went wrong|unable to load)\b|加载失败|重试)/i.test(node.innerText.trim()));
     });
     const before = root.scrollTop;
     const height = root.scrollHeight;

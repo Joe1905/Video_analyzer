@@ -64,9 +64,6 @@ class DetailWorker:
                 last_progress = self.clock()
                 progress(message["progress"])
             else:
-                # The worker closes the analytics tab before returning a result.
-                if not message.get("interrupted"):
-                    self.tab_id = ""
                 if "error" in message:
                     raise DetailFailure(message["error"], interrupted=bool(message.get("interrupted")))
                 return message["payload"]
@@ -116,9 +113,9 @@ def _work(debug_port):
                     "error": str(exc),
                     "interrupted": isinstance(exc, (AccountReviewRequired, PlaywrightTimeout)) or not browser.is_connected(),
                 }
-            finally:
-                page.close()
             emit(**result)
+            page.close()
+            emit(tab="")
 
 
 if __name__ == "__main__":
