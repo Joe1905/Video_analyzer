@@ -1583,6 +1583,7 @@ def accept_generation_batches(origin, store, alice, bob, evidence, calls):
                 page.locator("#generation").screenshot(path=evidence / f"{device}-batch-editor.png")
             length = 10 if mobile else 7
             additions = [unspecified, *(f"总时长：{index + 8} 秒\n浏览器隔离文案 {index}" for index in range(3, length))]
+            press(page.get_by_text("粘贴多条文案", exact=True))
             page.locator("#generation-batch-paste").fill("\n===下一条===\n".join(additions))
             press(page.get_by_role("button", name="加入本批次"))
             page.locator("#count").select_option("2")
