@@ -443,7 +443,7 @@ class Workbench:
         if settings is not None:
             account_id = clean(settings.get("account"), 64, "平台账号", False)
             account = self.account(user, account_id, config) if account_id else None
-            platform = account["platform"] if account else settings.get("platform")
+            platform = account["platform"] if account else clean(settings.get("platform"), 32, "制作平台")
             values = platforms.parameters(platform, settings)
             if settings.get("duration_mode") not in {"auto", "manual"}:
                 raise WorkbenchError("请选择制作时长策略", 422)
