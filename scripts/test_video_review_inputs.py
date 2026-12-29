@@ -94,13 +94,10 @@ class InputTests(unittest.TestCase):
             inputs.start_collection(workspace,dict(self.payload,product_id='account:4',account_id=5))
         self.assertEqual(creator.call_args.args[0]['account_id'],4)
 
-    def test_target_discovery_ignores_publish_range_and_stops_at_id(self):
-        from unittest.mock import Mock
-        page=Mock();page.url='https://www.tiktok.com/tiktokstudio/content'
+    def test_target_discovery_ignores_publish_range(self):
         link={'id':VID,'url':'https://www.tiktok.com/@test/video/'+VID,'title_hint':''}
-        with patch.object(collect,'_discover_links_on_page',return_value=[link]),patch.object(collect,'_list_scroll',return_value={}):
-            found=collect._discover_video_links(page,'2030-01-01','2030-01-02',target_video_id=VID)
-        self.assertEqual(found[0]['id'],VID)
+        found=collect._match_studio_source(link,'2030-01-01','2030-01-02',target=VID)
+        self.assertEqual(found['id'],VID)
 
 
 if __name__=='__main__':unittest.main()

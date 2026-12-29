@@ -15607,9 +15607,13 @@ class Handler(BaseHTTPRequestHandler):
             if path == "/api/proxy/publish/runtime":
                 return json_response(self, HTTPStatus.OK, tiktok_studio_publish.runtime_status())
             if path == "/api/proxy/collect/dashboard":
-                account_id = int(parse_qs(query).get("account_id", ["0"])[0] or 0)
-                platform = parse_qs(query).get("platform", ["tiktok"])[0]
-                return json_response(self, HTTPStatus.OK, tiktok_studio_collect.dashboard(account_id, platform))
+                params = parse_qs(query)
+                account_id = int(params.get("account_id", ["0"])[0] or 0)
+                platform = params.get("platform", ["tiktok"])[0]
+                result_page = int(params["results_page"][0]) if "results_page" in params else None
+                return json_response(self, HTTPStatus.OK, tiktok_studio_collect.dashboard(
+                    account_id, platform, params.get("job_id", [""])[0], result_page,
+                ))
             if path == "/api/proxy/collect/runtime":
                 return json_response(self, HTTPStatus.OK, tiktok_studio_collect.runtime_status())
             if path.startswith("/api/proxy/publish/videos/"):

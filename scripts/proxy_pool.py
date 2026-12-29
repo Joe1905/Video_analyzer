@@ -546,6 +546,7 @@ def init_db(conn: sqlite3.Connection) -> None:
         },
         "collect_jobs": {
             "platform": "TEXT NOT NULL DEFAULT 'tiktok'",
+            "scan_checkpoint_json": "TEXT NOT NULL DEFAULT '{}'",
             "feishu_target_json": "TEXT NOT NULL DEFAULT '{}'",
             "publish_date_start": "TEXT NOT NULL DEFAULT ''",
             "publish_date_end": "TEXT NOT NULL DEFAULT ''",

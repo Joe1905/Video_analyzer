@@ -1,6 +1,7 @@
 #!/usr/bin/env python3
 from __future__ import annotations
 
+import asyncio
 import json
 import os
 import re
@@ -14,6 +15,8 @@ from urllib.parse import urljoin, urlparse
 from zoneinfo import ZoneInfo
 
 import proxy_pool
+from tiktok_detail_worker import DetailFailure, DetailWorker
+import tiktok_list_scan
 from browser_page_state import (
     BrowserPageBlocked,
     BrowserPageLoadError,
@@ -55,7 +58,7 @@ VIEWER_BLANK = r"(?:[-–—]+|N/?A)"
 WORKER_INTERVAL_SECONDS = max(3, int(os.getenv("TIKTOK_COLLECT_WORKER_INTERVAL_SECONDS", "10") or "10"))
 LIST_SCROLL_STEP_PX = max(60, min(240, int(os.getenv("TIKTOK_COLLECT_LIST_SCROLL_STEP_PX", "120") or "120")))
 LIST_SCROLL_WAIT_MS = max(300, min(3000, int(os.getenv("TIKTOK_COLLECT_LIST_SCROLL_WAIT_MS", "550") or "550")))
-LIST_SCROLL_MAX_ROUNDS = max(30, min(600, int(os.getenv("TIKTOK_COLLECT_LIST_SCROLL_MAX_ROUNDS", "240") or "240")))
+INSTAGRAM_LIST_SCROLL_MAX_ROUNDS = max(30, min(600, int(os.getenv("TIKTOK_COLLECT_LIST_SCROLL_MAX_ROUNDS", "240") or "240")))
 PENDING_COLLECTION_STATUS = "not_collected"
 JOB_ACTIVE_STATUSES = {"queued", "delayed", "preparing", "collecting"}
 JOB_RETRYABLE_STATUSES = {"failed", "partial", "cancelled"}
@@ -79,6 +82,10 @@ _feishu_client = FeishuCapabilityClient(timeout=30)
 
 
 class AccountReviewRequired(RuntimeError):
+    pass
+
+
+class CollectionCancelled(RuntimeError):
     pass
 
 
@@ -288,7 +295,7 @@ def _account(conn: Any, account_id: int) -> Any:
     return row
 
 
-def dashboard(account_id: int, platform: str = "tiktok") -> dict[str, Any]:
+def dashboard(account_id: int, platform: str = "tiktok", result_job_id="", result_page=None) -> dict[str, Any]:
     if not account_id:
         raise ValueError("account_id is required")
     platform = _collect_platform(platform)
@@ -314,16 +321,23 @@ def dashboard(account_id: int, platform: str = "tiktok") -> dict[str, Any]:
                 (account_id, platform),
             ).fetchall()
         ]
-        results = [
-            _result_row(row)
-            for row in conn.execute(
+        selected = next((job["id"] for job in jobs if job["id"] == result_job_id), jobs[0]["id"] if jobs else "")
+        if result_page is not None:
+            result_page = max(1, result_page)
+            result_rows = conn.execute(
+                """SELECT * FROM collect_results WHERE job_id=? AND account_id=?
+                   ORDER BY id LIMIT 101 OFFSET ?""",
+                (selected, account_id, (result_page - 1) * 100),
+            ).fetchall()
+        else:
+            result_rows = conn.execute(
                 """SELECT r.* FROM collect_results r
                    JOIN collect_jobs j ON j.id = r.job_id
                    WHERE r.account_id = ? AND j.platform = ?
                    ORDER BY r.collected_at DESC, r.id DESC LIMIT 100""",
                 (account_id, platform),
             ).fetchall()
-        ]
+        results = [_result_row(row) for row in result_rows[:100]]
         errors = [
             dict(row)
             for row in conn.execute(
@@ -347,6 +361,9 @@ def dashboard(account_id: int, platform: str = "tiktok") -> dict[str, Any]:
         "setting": setting_data,
         "jobs": jobs,
         "results": results,
+        "results_page": result_page,
+        "results_has_more": len(result_rows) > 100,
+        "results_job_id": selected if result_page is not None else "",
         "errors": errors,
         "worker": runtime_status(),
     }
@@ -483,24 +500,34 @@ def retry_job(payload: dict[str, Any]) -> dict[str, Any]:
     if not job_id:
         raise ValueError("job_id is required")
     with proxy_pool.connect() as conn:
+        conn.execute("BEGIN IMMEDIATE")
         row = conn.execute("SELECT * FROM collect_jobs WHERE id = ?", (job_id,)).fetchone()
         if not row:
             raise ValueError("collect job not found")
         account = _account(conn, int(row["account_id"]))
         proxy_pool.require_account_proxy_bound(account)
-        if str(row["status"]) not in JOB_RETRYABLE_STATUSES:
+        status = str(row["status"])
+        if status not in JOB_RETRYABLE_STATUSES | JOB_ACTIVE_STATUSES and not (
+            status == "complete" and conn.execute(
+                """SELECT 1 FROM collect_results WHERE job_id=? AND feishu_sync_status IN ('failed','pending') LIMIT 1""",
+                (job_id,),
+            ).fetchone()
+        ):
             raise ValueError("只有失败、部分失败或已取消的采集任务可以重试")
         now = _iso()
-        conn.execute(
-            """
-            UPDATE collect_jobs
-            SET status = 'queued', stage = 'retry_queued', attempt_count = 0,
-                status_detail = '', next_attempt_at = '', session_id = ?, current_video_id = '',
-                completed_at = '', last_error = '', updated_at = ?
-            WHERE id = ?
-            """,
-            (int(payload.get("observation_session_id") or 0) or None, now, job_id),
-        )
+        if status not in JOB_ACTIVE_STATUSES:
+            conn.execute(
+                """
+                UPDATE collect_jobs
+                SET status = 'queued', stage = 'retry_queued', attempt_count = 0,
+                    status_detail = '', next_attempt_at = '', session_id = ?, current_video_id = '',
+                    scan_checkpoint_json = CASE WHEN status = 'complete' AND scan_checkpoint_json = '{}'
+                         THEN '{"complete":true,"sources":[]}' ELSE scan_checkpoint_json END,
+                    completed_at = '', last_error = '', updated_at = ?
+                WHERE id = ?
+                """,
+                (int(payload.get("observation_session_id") or 0) or None, now, job_id),
+            )
         conn.commit()
         account_id = int(row["account_id"])
         platform = _collect_platform(row["platform"] if "platform" in row.keys() else "tiktok")
@@ -512,15 +539,22 @@ def cancel_job(payload: dict[str, Any]) -> dict[str, Any]:
     if not job_id:
         raise ValueError("job_id is required")
     with proxy_pool.connect() as conn:
+        conn.execute("BEGIN IMMEDIATE")
         row = conn.execute("SELECT * FROM collect_jobs WHERE id = ?", (job_id,)).fetchone()
         if not row:
             raise ValueError("collect job not found")
-        if str(row["status"]) not in {"queued", "delayed"}:
-            raise ValueError("只能取消尚未开始的采集任务")
-        conn.execute(
-            "UPDATE collect_jobs SET status = 'cancelled', stage = '', status_detail = '', completed_at = ?, updated_at = ? WHERE id = ?",
-            (_iso(), _iso(), job_id),
-        )
+        if row["stage"] in {"scan_video_list", "cancel_requested"} and row["status"] == "preparing":
+            conn.execute(
+                "UPDATE collect_jobs SET stage='cancel_requested', status_detail='正在保存已发现的视频并取消扫描', updated_at=? WHERE id=?",
+                (_iso(), job_id),
+            )
+        elif row["status"] in {"queued", "delayed"}:
+            conn.execute(
+                "UPDATE collect_jobs SET status='cancelled', stage='', status_detail='', completed_at=?, updated_at=? WHERE id=?",
+                (_iso(), _iso(), job_id),
+            )
+        elif row["status"] != "cancelled":
+            raise ValueError("只能取消排队任务或正在进行的 TikTok 列表扫描")
         conn.commit()
         account_id = int(row["account_id"])
         platform = _collect_platform(row["platform"] if "platform" in row.keys() else "tiktok")
@@ -693,6 +727,16 @@ def _is_feishu_record_not_found(exc: FeishuCapabilityError) -> bool:
 
 def _sync_result_to_feishu(result_id: int, job: dict[str, Any], payload: dict[str, Any]) -> None:
     target = _job_feishu_target(job)
+    with proxy_pool.connect() as conn:
+        claimed = conn.execute(
+            """UPDATE collect_results SET feishu_sync_status='syncing'
+               WHERE id=? AND feishu_sync_status IN ('pending','failed','not_synced')""",
+            (result_id,),
+        ).rowcount
+        conn.commit()
+    if not claimed:
+        return
+    creating = False
     try:
         fields = _feishu_fields(target, payload)
         request = bitable_record_payload(target, fields)
@@ -728,14 +772,25 @@ def _sync_result_to_feishu(result_id: int, job: dict[str, Any], payload: dict[st
                 if not _is_feishu_record_not_found(exc):
                     raise
                 request.pop("recordId", None)
+                with proxy_pool.connect() as conn:
+                    conn.execute("UPDATE collect_results SET feishu_record_id='' WHERE id=?", (result_id,))
+                    conn.commit()
+                creating = True
                 result = _feishu_client.create_bitable_record(request)
                 record_id = _clean_text(result.get("recordId"), 200)
         else:
+            creating = True
             result = _feishu_client.create_bitable_record(request)
             record_id = _clean_text(result.get("recordId"), 200)
+        if creating and not record_id:
+            raise FeishuCapabilityError("创建请求未返回记录 ID")
         _set_result_sync(result_id, "synced", record_id)
     except (FeishuCapabilityError, ValueError, TypeError) as exc:
-        _set_result_sync(result_id, "failed", error=str(exc))
+        uncertain = creating and (not isinstance(exc, FeishuCapabilityError) or exc.status >= 500)
+        _set_result_sync(
+            result_id, "sync_unknown" if uncertain else "failed",
+            error=f"请先核对飞书中是否已经写入：{exc}" if uncertain else str(exc),
+        )
 
 
 def _save_result(job: dict[str, Any], payload: dict[str, Any]) -> None:
@@ -787,6 +842,79 @@ def _save_result(job: dict[str, Any], payload: dict[str, Any]) -> None:
         _sync_result_to_feishu(int(result["id"]), job, payload)
 
 
+def _store_pending_sources(conn, job, sources, reason):
+    clean_job_id = job["id"]
+    target_json = json.dumps(_job_feishu_target(job), ensure_ascii=False, separators=(",", ":"))
+    recovered = skipped = 0
+    now = _iso()
+    for raw_source in sources:
+        video_id = _clean_text(raw_source.get("id") or raw_source.get("video_id"), 120)
+        video_url = _clean_text(raw_source.get("url") or raw_source.get("video_url"), 1000)
+        title = _clean_text(raw_source.get("title") or raw_source.get("title_hint"), 2000)
+        published_at = _clean_text(raw_source.get("published_date") or raw_source.get("published_at"), 120)
+        if not video_id or not video_url or not published_at:
+            raise ValueError("待补录视频必须包含视频 ID、链接和发布日期")
+        existing = conn.execute(
+            "SELECT feishu_sync_status FROM collect_results WHERE job_id = ? AND video_id = ?",
+            (clean_job_id, video_id),
+        ).fetchone()
+        if existing and str(existing["feishu_sync_status"]) != PENDING_COLLECTION_STATUS:
+            skipped += 1
+            continue
+        payload = {
+            "collection_status": PENDING_COLLECTION_STATUS,
+            "collection_note": _clean_text(reason, 500),
+            "reconciled_at": now,
+            "video": {
+                "id": video_id,
+                "url": video_url,
+                "title": title,
+                "published_at": published_at,
+            },
+            "time_filter": {
+                "requested": {
+                    "start": job["publish_date_start"],
+                    "end": job["publish_date_end"],
+                },
+                "applied": published_at,
+            },
+        }
+        conn.execute(
+            """
+            INSERT INTO collect_results (
+                job_id, account_id, video_id, video_url, title, published_at,
+                collected_at, retention_complete, payload_json, feishu_target_json,
+                feishu_sync_status, feishu_sync_error, feishu_synced_at
+            ) VALUES (?, ?, ?, ?, ?, ?, '', 0, ?, ?, ?, '', '')
+            ON CONFLICT(job_id, video_id) DO UPDATE SET
+                video_url = excluded.video_url,
+                title = excluded.title,
+                published_at = excluded.published_at,
+                collected_at = '',
+                retention_complete = 0,
+                payload_json = excluded.payload_json,
+                feishu_target_json = excluded.feishu_target_json,
+                feishu_sync_status = excluded.feishu_sync_status,
+                feishu_sync_error = '',
+                feishu_synced_at = ''
+            WHERE collect_results.feishu_sync_status = 'not_collected'
+            """,
+            (
+                clean_job_id,
+                job["account_id"],
+                video_id,
+                video_url,
+                title,
+                published_at,
+                json.dumps(payload, ensure_ascii=False, separators=(",", ":")),
+                target_json,
+                PENDING_COLLECTION_STATUS,
+            ),
+        )
+        recovered += 1
+    return recovered, skipped
+
+
 def restore_uncollected_videos(
     job_id: str,
     sources: list[dict[str, Any]],
@@ -796,80 +924,13 @@ def restore_uncollected_videos(
     clean_job_id = _clean_text(job_id, 80)
     if not clean_job_id:
         raise ValueError("job_id is required")
-    recovered = 0
-    skipped = 0
     now = _iso()
     with proxy_pool.connect() as conn:
         job_row = conn.execute("SELECT * FROM collect_jobs WHERE id = ?", (clean_job_id,)).fetchone()
         if not job_row:
             raise ValueError("collect job not found")
         job = _job_row(job_row)
-        target_json = json.dumps(_job_feishu_target(job), ensure_ascii=False, separators=(",", ":"))
-        for raw_source in sources:
-            video_id = _clean_text(raw_source.get("id") or raw_source.get("video_id"), 120)
-            video_url = _clean_text(raw_source.get("url") or raw_source.get("video_url"), 1000)
-            title = _clean_text(raw_source.get("title") or raw_source.get("title_hint"), 2000)
-            published_at = _clean_text(raw_source.get("published_date") or raw_source.get("published_at"), 120)
-            if not video_id or not video_url or not published_at:
-                raise ValueError("待补录视频必须包含视频 ID、链接和发布日期")
-            existing = conn.execute(
-                "SELECT feishu_sync_status FROM collect_results WHERE job_id = ? AND video_id = ?",
-                (clean_job_id, video_id),
-            ).fetchone()
-            if existing and str(existing["feishu_sync_status"]) != PENDING_COLLECTION_STATUS:
-                skipped += 1
-                continue
-            payload = {
-                "collection_status": PENDING_COLLECTION_STATUS,
-                "collection_note": _clean_text(reason, 500),
-                "reconciled_at": now,
-                "video": {
-                    "id": video_id,
-                    "url": video_url,
-                    "title": title,
-                    "published_at": published_at,
-                },
-                "time_filter": {
-                    "requested": {
-                        "start": job["publish_date_start"],
-                        "end": job["publish_date_end"],
-                    },
-                    "applied": published_at,
-                },
-            }
-            conn.execute(
-                """
-                INSERT INTO collect_results (
-                    job_id, account_id, video_id, video_url, title, published_at,
-                    collected_at, retention_complete, payload_json, feishu_target_json,
-                    feishu_sync_status, feishu_sync_error, feishu_synced_at
-                ) VALUES (?, ?, ?, ?, ?, ?, '', 0, ?, ?, ?, '', '')
-                ON CONFLICT(job_id, video_id) DO UPDATE SET
-                    video_url = excluded.video_url,
-                    title = excluded.title,
-                    published_at = excluded.published_at,
-                    collected_at = '',
-                    retention_complete = 0,
-                    payload_json = excluded.payload_json,
-                    feishu_target_json = excluded.feishu_target_json,
-                    feishu_sync_status = excluded.feishu_sync_status,
-                    feishu_sync_error = '',
-                    feishu_synced_at = ''
-                WHERE collect_results.feishu_sync_status = 'not_collected'
-                """,
-                (
-                    clean_job_id,
-                    job["account_id"],
-                    video_id,
-                    video_url,
-                    title,
-                    published_at,
-                    json.dumps(payload, ensure_ascii=False, separators=(",", ":")),
-                    target_json,
-                    PENDING_COLLECTION_STATUS,
-                ),
-            )
-            recovered += 1
+        recovered, skipped = _store_pending_sources(conn, job, sources, reason)
         completed = int(conn.execute(
             "SELECT COUNT(*) FROM collect_results WHERE job_id = ? AND feishu_sync_status != ?",
             (clean_job_id, PENDING_COLLECTION_STATUS),
@@ -895,45 +956,58 @@ def restore_uncollected_videos(
     return {"recovered": recovered, "skipped": skipped, "total": total, "completed": completed, "pending": pending}
 
 
-def _scan_job_video_list(job: dict[str, Any], session: dict[str, Any]) -> list[dict[str, str]]:
+def _scan_job_video_list(job, session, checkpoint, *, rescan=False):
     from playwright.sync_api import sync_playwright
 
     log_dir = LOG_ROOT / job["id"]
     log_dir.mkdir(parents=True, exist_ok=True)
+    label = "TikTok 视频列表重扫" if rescan else "TikTok 视频列表"
+
+    def prepare_status(_):
+        if checkpoint([], 0, 0, 0):
+            raise CollectionCancelled()
+
     with sync_playwright() as playwright:
         browser = playwright.chromium.connect_over_cdp(f"http://127.0.0.1:{session['debug_port']}")
         context = browser.contexts[0]
         page = context.pages[0] if context.pages else context.new_page()
         target = "https://www.tiktok.com/tiktokstudio/content?lang=en"
-        navigate_with_retries(page, target, label="TikTok 视频列表重扫")
+        navigate_with_retries(page, target, label=label, on_status=prepare_status)
         _skip_onboarding(page)
         try:
             list_state = wait_for_page_state(
                 page,
-                label="TikTok 视频列表重扫",
-                ready=lambda: bool(_discover_links_on_page(page)),
+                label=label,
+                ready=lambda: bool(page.locator(
+                    "a[href*='/tiktokstudio/analytics/'], a[href*='/video/']"
+                ).count()),
                 empty=lambda: bool(_first_visible([
                     page.get_by_text(re.compile(r"no posts|no videos|haven't posted|暂无(?:作品|视频)|没有(?:作品|视频)", re.I)),
                 ])),
                 allow_ocr_empty=True,
-                timeout_seconds=75,
+                on_status=prepare_status,
+                timeout_seconds=tiktok_list_scan.IDLE_SECONDS,
                 reload_attempts=1,
-                retry_action=lambda: navigate_with_retries(page, target, label="TikTok 视频列表重扫"),
+                retry_action=lambda: navigate_with_retries(page, target, label=label, on_status=prepare_status),
                 diagnostic_dir=log_dir,
-                diagnostic_step="video-list-rescan",
+                diagnostic_step="video-list-rescan" if rescan else "video-list-prepare",
             )
         except BrowserPageBlocked as exc:
             raise AccountReviewRequired(str(exc)) from exc
         _assert_account_ready(page)
-        if list_state.state == "empty":
-            raise RuntimeError("TikTok Studio 视频列表已加载，但账号当前没有视频")
-        return _target_video_links(job, _discover_video_links(
-            page,
-            job["publish_date_start"],
-            job["publish_date_end"],
-            diagnostic_path=log_dir / "video-list-discovery.json",
-            target_video_id=job.get('target_video_id', ''),
-        ))
+    result = (
+        {"stop_reason": "list_end_reached", "videos": [], "discovered_video_count": 0, "rounds": 0}
+        if list_state.state == "empty"
+        else asyncio.run(_discover_video_links(job, int(session["debug_port"]), checkpoint))
+    )
+    diagnostic = "video-list-rescan-discovery.json" if rescan else "video-list-discovery.json"
+    _write_discovery_snapshot(log_dir / diagnostic, {
+        **result,
+        "captured_at": _iso(),
+        "requested_publish_date_start": job["publish_date_start"],
+        "requested_publish_date_end": job["publish_date_end"],
+    })
+    return result
 
 
 def _run_discovery_rescan(job_id: str) -> None:
@@ -942,7 +1016,7 @@ def _run_discovery_rescan(job_id: str) -> None:
     job: dict[str, Any] | None = None
     try:
         job = _load_job(job_id)
-        if not job:
+        if not job or job["status"] in JOB_ACTIVE_STATUSES:
             return
         original_status = str(job["status"])
         _set_job(job_id, original_status, "rescan_discovery", "正在按新滚动逻辑重新扫描视频列表")
@@ -953,10 +1027,15 @@ def _run_discovery_rescan(job_id: str) -> None:
         else:
             session = proxy_pool.start_automation_session(job["account_id"], f"rescan_{job_id}")["session"]
         session_id = int(session["id"])
-        sources = _scan_job_video_list(job, session)
+        result = _scan_job_video_list(job, session, lambda *_: False, rescan=True)
+        sources = _target_video_links(job, result["videos"]) if result["videos"] else []
         completed_ids = _completed_video_ids(job_id)
         missing = [source for source in sources if source["id"] not in completed_ids]
-        restore_uncollected_videos(job_id, missing, "新列表扫描对账")
+        if result["stop_reason"] in {"list_end_reached", "target_video_found"}:
+            restore_uncollected_videos(job_id, missing, "新列表扫描对账")
+        else:
+            _persist_scan(job, _merge_sources(_known_sources(job), missing),
+                          reason=_scan_reason(result), finished=True, rescan=True)
     except Exception as exc:
         if job:
             _set_job(
@@ -1058,16 +1137,18 @@ def retry_failed_feishu_sync(payload: dict[str, Any]) -> dict[str, Any]:
             target = refreshed_targets[target_key]
         result_id = int(row["id"])
         with proxy_pool.connect() as conn:
-            conn.execute(
+            changed = conn.execute(
                 """
                 UPDATE collect_results
                 SET feishu_target_json = ?, feishu_sync_status = 'pending',
                     feishu_sync_error = '', feishu_synced_at = ''
-                WHERE id = ?
+                WHERE id = ? AND feishu_sync_status IN ('failed','not_synced')
                 """,
                 (json.dumps(target, ensure_ascii=False, separators=(",", ":")), result_id),
-            )
+            ).rowcount
             conn.commit()
+        if not changed:
+            continue
         _sync_result_to_feishu(
             result_id,
             {"account_id": int(row["account_id"]), "feishu_target": target},
@@ -1195,44 +1276,6 @@ def _source_published_date(hint: str, range_start: str, range_end: str) -> str:
     return chosen.isoformat()
 
 
-def _discover_links_on_page(page: Any) -> list[dict[str, str]]:
-    rows: list[dict[str, str]] = []
-    links = page.locator("a[href*='/tiktokstudio/analytics/'], a[href*='/video/']")
-    for index in range(min(links.count(), 200)):
-        link = links.nth(index)
-        try:
-            href = str(link.get_attribute("href") or "")
-            if not href:
-                continue
-            absolute_href = urljoin(page.url, href)
-            video_id = _video_id(absolute_href)
-            if not video_id:
-                continue
-            text = _clean_text(link.inner_text(), 2000)
-            if "/video/" in absolute_href:
-                for levels in ("..", "../..", "../../..", "../../../..", "../../../../..", "../../../../../.."):
-                    try:
-                        candidate = _clean_text(link.locator(f"xpath={levels}").inner_text(), 2000)
-                        if len(candidate) <= 1000 and re.search(r"(?m)^\d{1,2}:\d{2}$", candidate):
-                            text = candidate
-                            break
-                    except Exception:
-                        continue
-            elif not text:
-                for levels in ("..", "../..", "../../.."):
-                    try:
-                        text = _clean_text(link.locator(f"xpath={levels}").inner_text(), 2000)
-                        if text:
-                            break
-                    except Exception:
-                        continue
-            analytics_url = absolute_href if "/tiktokstudio/analytics/" in absolute_href else urljoin(
-                page.url, f"/tiktokstudio/analytics/{video_id}"
-            )
-            rows.append({"id": video_id, "url": analytics_url, "title_hint": text})
-        except Exception:
-            continue
-    return rows
 
 
 def _write_discovery_snapshot(path: Path | None, payload: dict[str, Any]) -> None:
@@ -1244,153 +1287,50 @@ def _write_discovery_snapshot(path: Path | None, payload: dict[str, Any]) -> Non
         pass
 
 
-def _list_scroll(page: Any, step_px: int, reset: bool = False) -> dict[str, Any]:
-    return page.evaluate(
-        """({stepPx, reset}) => {
-            const links = [...document.querySelectorAll(
-                "a[href*='/tiktokstudio/analytics/'], a[href*='/video/']"
-            )].filter(link => /\/(?:tiktokstudio\/analytics|video)\/\d{10,}/.test(link.getAttribute("href") || ""));
-            let root = document.scrollingElement;
-            const candidates = new Map();
-            for (const link of links) {
-                const videoId = ((link.getAttribute("href") || "").match(/\/(?:tiktokstudio\/analytics|video)\/(\d{10,})/) || [])[1];
-                let node = link.parentElement;
-                while (node && node !== document.documentElement) {
-                    if (node.scrollHeight > node.clientHeight + 20) {
-                        const candidate = candidates.get(node) || { node, videoIds: new Set() };
-                        if (videoId) candidate.videoIds.add(videoId);
-                        candidates.set(node, candidate);
-                    }
-                    node = node.parentElement;
-                }
-            }
-            const ranked = [...candidates.values()].sort((left, right) =>
-                right.videoIds.size - left.videoIds.size ||
-                (right.node.scrollHeight - right.node.clientHeight) - (left.node.scrollHeight - left.node.clientHeight)
-            );
-            if (ranked.length) root = ranked[0].node;
-            const beforePx = Number(root?.scrollTop || 0);
-            if (root) {
-                root.scrollTop = reset ? 0 : Math.min(
-                    root.scrollHeight,
-                    root.scrollTop + stepPx
-                );
-            }
-            const afterPx = Number(root?.scrollTop || 0);
-            const rootName = root === document.scrollingElement
-                ? "document"
-                : `${root?.tagName || "unknown"}.${String(root?.className || "").split(/\\s+/).filter(Boolean).slice(0, 3).join(".")}`;
-            return {
-                root: rootName,
-                before_px: beforePx,
-                after_px: afterPx,
-                delta_px: afterPx - beforePx,
-                scroll_height_px: Number(root?.scrollHeight || 0),
-                client_height_px: Number(root?.clientHeight || 0),
-                at_end: Boolean(root && afterPx + root.clientHeight >= root.scrollHeight - 2),
-                stalled: Boolean(root && root.scrollHeight > root.clientHeight + 20 && afterPx === beforePx),
-                candidate_video_links: ranked.length ? ranked[0].videoIds.size : 0,
-            };
-        }""",
-        {"stepPx": step_px, "reset": reset},
-    )
+def _match_studio_source(row, start, end, target=""):
+    if target and row["id"] != target:
+        return None
+    published = "" if target else _source_published_date(row.get("title_hint", ""), start, end)
+    published = published or _video_id_published_date(row["id"])
+    if not target and (not published or not start <= published <= end):
+        return None
+    return {**row, "published_date": published}
 
 
-def _discover_video_links(
-    page: Any,
-    publish_date_start: str,
-    publish_date_end: str,
-    diagnostic_path: Path | None = None,
-    target_video_id: str = '',
-) -> list[dict[str, str]]:
-    found: dict[str, dict[str, str]] = {}
-    scroll_events: list[dict[str, Any]] = []
-    stop_reason = "scan_limit"
+async def _discover_video_links(job, debug_port, checkpoint):
+    from playwright.async_api import async_playwright
 
-    def collect() -> None:
-        for row in _discover_links_on_page(page):
-            row["published_date"] = _video_id_published_date(row['id']) if target_video_id else _source_published_date(
-                row.get("title_hint", ""), publish_date_start, publish_date_end
-            ) or _video_id_published_date(row["id"])
-            existing = found.get(row["id"])
-            if not existing or (not existing.get("published_date") and row["published_date"]):
-                found[row["id"]] = row
+    async with async_playwright() as playwright:
+        browser = await playwright.chromium.connect_over_cdp(f"http://127.0.0.1:{debug_port}")
+        page = browser.contexts[0].pages[0]
+        requests = set()
 
-    def matching() -> list[dict[str, str]]:
-        if target_video_id:
-            return [row for row in found.values() if row['id'] == target_video_id]
-        return [
-            row for row in found.values()
-            if publish_date_start <= row.get("published_date", "") <= publish_date_end
-        ]
+        def started(request):
+            url = urlparse(request.url)
+            if (
+                request.resource_type in {"fetch", "xhr"}
+                and (url.hostname or "").endswith(".tiktok.com")
+                and not re.search(r"/(?:log|monitor|telemetry|report|verify)(?:/|$)", url.path)
+            ):
+                requests.add(request)
 
-    current_path = urlparse(page.url).path
-    if not (current_path.startswith("/tiktokstudio/content") or current_path.startswith("/tiktokstudio/manage")):
-        content_link = _first_visible([
-            page.locator("a[href*='/tiktokstudio/content']"),
-            page.locator("a[href*='/tiktokstudio/manage']"),
-            page.get_by_role("link", name=re.compile(r"content|posts|manage|内容|作品", re.I)),
-            page.get_by_role("button", name=re.compile(r"^recent posts$|^posts$|最近作品|近期作品", re.I)),
-        ])
-        if content_link:
-            href = str(content_link.get_attribute("href") or "")
-            if href:
-                page.goto(urljoin(page.url, href), wait_until="domcontentloaded", timeout=60000)
-            else:
-                content_link.click(timeout=5000)
-            page.wait_for_timeout(1800)
-            _assert_account_ready(page)
+        page.on("request", started)
+        page.on("requestfinished", requests.discard)
+        page.on("requestfailed", requests.discard)
 
-    try:
-        reset_event = _list_scroll(page, LIST_SCROLL_STEP_PX, reset=True)
-        reset_event.update({"round": 0, "action": "reset", "discovered_videos": 0})
-        scroll_events.append(reset_event)
-        page.wait_for_timeout(LIST_SCROLL_WAIT_MS)
+        async def probe(reset):
+            result = await page.evaluate(tiktok_list_scan.PROBE, {"step": LIST_SCROLL_STEP_PX, "reset": reset})
+            result["loading"] = result["loading"] or bool(requests)
+            return result
 
-        unchanged_rounds = 0
-        for round_index in range(1, LIST_SCROLL_MAX_ROUNDS + 1):
-            before = len(found)
-            collect()
-            if target_video_id in found:
-                stop_reason = 'target_video_found'
-                break
-            unchanged_rounds = unchanged_rounds + 1 if len(found) == before else 0
-            scroll_event = _list_scroll(page, LIST_SCROLL_STEP_PX)
-            scroll_event.update({
-                "round": round_index,
-                "action": "scroll",
-                "discovered_videos": len(found),
-                "unchanged_rounds": unchanged_rounds,
-            })
-            scroll_events.append(scroll_event)
-            if scroll_event["at_end"] and unchanged_rounds >= 6:
-                stop_reason = "list_end_reached"
-                break
-            if scroll_event["stalled"] and unchanged_rounds >= 6:
-                stop_reason = "scroll_stalled"
-                break
-            page.wait_for_timeout(LIST_SCROLL_WAIT_MS)
-        else:
-            raise RuntimeError(
-                f"TikTok Studio 视频列表扫描超过 {LIST_SCROLL_MAX_ROUNDS} 轮，未到达列表底部"
-            )
-        collect()
-        return matching()
-    finally:
-        _write_discovery_snapshot(
-            diagnostic_path,
-            {
-                "captured_at": _iso(),
-                "requested_publish_date_start": publish_date_start,
-                "requested_publish_date_end": publish_date_end,
-                "scroll_step_px": LIST_SCROLL_STEP_PX,
-                "scroll_wait_ms": LIST_SCROLL_WAIT_MS,
-                "stop_reason": stop_reason,
-                "discovered_video_count": len(found),
-                "matched_video_count": len(matching()),
-                "scroll_events": scroll_events,
-                "videos": sorted(found.values(), key=lambda row: (row.get("published_date", ""), row["id"])),
-            },
+        return await tiktok_list_scan.scan(
+            probe,
+            lambda row: _match_studio_source(
+                row, job["publish_date_start"], job["publish_date_end"], job.get("target_video_id", ""),
+            ),
+            checkpoint,
+            target=job.get("target_video_id", ""),
+            pause=LIST_SCROLL_WAIT_MS / 1000,
         )
 
 
@@ -1592,7 +1532,7 @@ def _retention_chart(page: Any) -> tuple[Any | None, int, str]:
     return fallback
 
 
-def _sample_retention(page: Any, duration_hint: int = 0) -> tuple[dict[str, str], bool, list[str], str]:
+def _sample_retention(page: Any, duration_hint: int = 0, progress=None) -> tuple[dict[str, str], bool, list[str], str]:
     chart, duration, reason = _retention_chart(page)
     if not chart:
         return {}, False, [], reason
@@ -1610,6 +1550,11 @@ def _sample_retention(page: Any, duration_hint: int = 0) -> tuple[dict[str, str]
     rows: dict[int, str] = {}
     targets = range(duration + 1)
 
+    def save_sample(second, value):
+        rows[second] = value
+        if progress:
+            progress(f"已读取 {len(rows)} 个留存率数据点")
+
     def read() -> tuple[int, str] | None:
         try:
             return _tooltip_value(chart.text_content() or "")
@@ -1622,7 +1567,7 @@ def _sample_retention(page: Any, duration_hint: int = 0) -> tuple[dict[str, str]
         page.wait_for_timeout(85)
         parsed = read()
         if parsed and parsed[0] == second:
-            rows[second] = parsed[1]
+            save_sample(second, parsed[1])
 
     missing = [second for second in targets if second not in rows]
     for second in missing:
@@ -1639,7 +1584,7 @@ def _sample_retention(page: Any, duration_hint: int = 0) -> tuple[dict[str, str]
             page.wait_for_timeout(60)
             parsed = read()
             if parsed and parsed[0] == second:
-                rows[second] = parsed[1]
+                save_sample(second, parsed[1])
                 break
 
     unresolved = {second for second in targets if second not in rows}
@@ -1651,7 +1596,7 @@ def _sample_retention(page: Any, duration_hint: int = 0) -> tuple[dict[str, str]
             page.wait_for_timeout(55)
             parsed = read()
             if parsed and parsed[0] in unresolved:
-                rows[parsed[0]] = parsed[1]
+                save_sample(parsed[0], parsed[1])
                 unresolved.discard(parsed[0])
                 if not unresolved:
                     break
@@ -1819,6 +1764,7 @@ def _collect_viewer_demographics(page: Any, overview_url: str, video_id: str) ->
 
 
 def _collect_video(page: Any, job: dict[str, Any], source: dict[str, str], log_dir: Path) -> dict[str, Any]:
+    progress = job.get("_detail_progress") or (lambda _: None)
     overview_path = f"/tiktokstudio/analytics/{source['id']}"
     overview_paths = {overview_path, f"{overview_path}/overview"}
     page.goto(source["url"], wait_until="domcontentloaded", timeout=60000)
@@ -1839,10 +1785,11 @@ def _collect_video(page: Any, job: dict[str, Any], source: dict[str, str], log_d
     if not any(overview.values()):
         page.screenshot(path=str(log_dir / f"{source['id']}-missing-overview.png"), full_page=True)
         raise RuntimeError("视频分析页没有识别到概览指标")
+    progress("已读取概览指标")
     title, detail_published_at = _title_and_date(lines, source.get("title_hint", ""))
     published_at = source.get("published_date", "") or detail_published_at
     retention, retention_complete, missing, retention_reason = _sample_retention(
-        page, _duration_seconds(source.get("title_hint", ""))
+        page, _duration_seconds(source.get("title_hint", "")), progress
     )
     detail_lines, traffic_sources, search_queries, traffic_reason, search_reason = _wait_for_detail_sections(page)
     overview_url = page.url
@@ -1851,6 +1798,7 @@ def _collect_video(page: Any, job: dict[str, Any], source: dict[str, str], log_d
     if not traffic_sources and not traffic_reason:
         page.screenshot(path=str(log_dir / f"{source['id']}-missing-traffic-sources.png"), full_page=True)
         raise RuntimeError("视频分析页已加载概览，但流量来源区域在等待后仍未完整渲染")
+    progress("已检查流量来源和搜索词")
     payload = {
         "account": {
             "id": job["account_id"],
@@ -1908,18 +1856,13 @@ def _load_job(job_id: str) -> dict[str, Any] | None:
         job["username"] = str(row["username"])
         job["observed_ip"] = str(row["last_checked_ip"])
         job["profile"] = _json_loads(row["profile_json"], {})
+        job["scan_checkpoint"] = _json_loads(row["scan_checkpoint_json"], {})
         return job
 
 
 def _completed_video_ids(job_id: str) -> set[str]:
     with proxy_pool.connect() as conn:
-        return {
-            str(row["video_id"])
-            for row in conn.execute(
-                "SELECT video_id FROM collect_results WHERE job_id = ? AND feishu_sync_status != ?",
-                (job_id, PENDING_COLLECTION_STATUS),
-            ).fetchall()
-        }
+        return _completed_ids_in_transaction(conn, job_id)
 
 
 def _pending_video_sources(job_id: str) -> list[dict[str, str]]:
@@ -1929,7 +1872,7 @@ def _pending_video_sources(job_id: str) -> list[dict[str, str]]:
             SELECT video_id, video_url, title, published_at
             FROM collect_results
             WHERE job_id = ? AND feishu_sync_status = ?
-            ORDER BY published_at, video_id
+            ORDER BY id
             """,
             (job_id, PENDING_COLLECTION_STATUS),
         ).fetchall()
@@ -1942,6 +1885,29 @@ def _pending_video_sources(job_id: str) -> list[dict[str, str]]:
         }
         for row in rows
     ]
+
+
+def _retry_saved_sync(job):
+    if not job.get("auto_sync"):
+        return 0
+    with proxy_pool.connect() as conn:
+        rows = conn.execute(
+            """SELECT id, payload_json FROM collect_results
+               WHERE job_id=? AND feishu_sync_status IN ('failed','pending') ORDER BY id""",
+            (job["id"],),
+        ).fetchall()
+    for row in rows:
+        _sync_result_to_feishu(int(row["id"]), job, _json_loads(row["payload_json"], {}))
+    return _remaining_sync(job["id"])
+
+
+def _remaining_sync(job_id):
+    with proxy_pool.connect() as conn:
+        return conn.execute(
+            """SELECT count(*) FROM collect_results
+               WHERE job_id=? AND feishu_sync_status IN ('failed','pending','syncing','sync_unknown')""",
+            (job_id,),
+        ).fetchone()[0]
 
 
 def _instagram_reels_url(job: dict[str, Any]) -> str:
@@ -2133,7 +2099,7 @@ def _execute_instagram_browser(job: dict[str, Any], session: dict[str, Any]) -> 
             pass
         collect_page = context.new_page()
         try:
-            for round_index in range(LIST_SCROLL_MAX_ROUNDS):
+            for round_index in range(INSTAGRAM_LIST_SCROLL_MAX_ROUNDS):
                 sources = _instagram_reel_sources(list_page)
                 if sources:
                     _set_job(
@@ -2208,131 +2174,161 @@ def _target_video_links(job, links):
     return matched
 
 
+def _scan_reason(result):
+    if result["stop_reason"] == "stalled":
+        return "连续 120 秒无有效进展，视频列表未扫完"
+    if result["stop_reason"] == "cancelled":
+        return "用户取消，视频列表未扫完"
+    if result["stop_reason"] == "browser_error":
+        return "视频列表未扫完：" + (result.get("error") or "浏览器连接中断")
+    return ""
+
+
+def _merge_sources(*groups):
+    sources = {}
+    for group in groups:
+        for source in group:
+            sources.setdefault(source["id"], source)
+    return list(sources.values())
+
+
+def _persist_scan(job, sources, *, reason="", complete=False, rounds=0, discovered=0, idle=0,
+                  finished=False, cancelled=False, rescan=False):
+    """Commit the ordered checkpoint and, on exit, materialize pending rows."""
+    with proxy_pool.connect() as conn:
+        conn.execute("BEGIN IMMEDIATE")
+        current = conn.execute("SELECT status, stage FROM collect_jobs WHERE id=?", (job["id"],)).fetchone()
+        cancelled = cancelled or current["stage"] == "cancel_requested"
+        finished = finished or cancelled
+        if cancelled:
+            reason = "用户取消，视频列表未扫完"
+            complete = False
+        checkpoint = {"sources": sources, "complete": complete, "reason": reason}
+        if finished:
+            _store_pending_sources(conn, job, sources, reason or "已发现，等待采集")
+        if finished:
+            detail = f"{reason or '视频列表已确认'}，已知 {len(sources)} 条目标视频"
+        else:
+            detail = f"正在扫描第 {rounds} 轮，已发现 {discovered} 条，已知目标 {len(sources)} 条"
+            if idle >= 5:
+                detail += f"，已等待新进展 {int(idle)} 秒"
+        status, stage = current["status"], current["stage"]
+        if cancelled:
+            status, stage = "cancelled", "scan_cancelled"
+        elif rescan:
+            status = "partial" if _completed_ids_in_transaction(conn, job["id"]) else "failed"
+            stage = "rescan_incomplete"
+        elif finished:
+            status, stage = "collecting", "video_list_ready"
+        completed = _completed_ids_in_transaction(conn, job["id"])
+        total = len(completed | {row["id"] for row in sources})
+        conn.execute(
+            """UPDATE collect_jobs SET scan_checkpoint_json=?, status=?, stage=?, status_detail=?,
+               total_videos=?, completed_videos=?, last_error=?, updated_at=?,
+               completed_at=CASE WHEN ? THEN ? ELSE completed_at END WHERE id=?""",
+            (json.dumps(checkpoint, ensure_ascii=False, separators=(",", ":")),
+             status, stage, detail, total, len(completed), _clean_text(reason, 2000), _iso(),
+             cancelled or rescan, _iso(), job["id"]),
+        )
+        conn.commit()
+    job["scan_checkpoint"] = checkpoint
+    return cancelled
+
+
+def _completed_ids_in_transaction(conn, job_id):
+    return {
+        str(row["video_id"])
+        for row in conn.execute(
+            "SELECT video_id FROM collect_results WHERE job_id=? AND feishu_sync_status != ?",
+            (job_id, PENDING_COLLECTION_STATUS),
+        )
+    }
+
+
+def _known_sources(job):
+    return _merge_sources(job["scan_checkpoint"].get("sources", []), _pending_video_sources(job["id"]))
+
+
+def _collect_studio_sources(job, session, sources, completed, failures, log_dir):
+    pending = [source for source in sources if source["id"] not in completed and source["id"] not in failures]
+    if not pending:
+        return ""
+    known = len(completed | {row["id"] for row in sources})
+    unfinished = "，视频列表未扫完" if not job["scan_checkpoint"].get("complete") else ""
+    job["session_id"] = int(session["id"])
+    with DetailWorker(session["debug_port"], tiktok_list_scan.IDLE_SECONDS) as worker:
+        for source in pending:
+            video_id = source["id"]
+            last_report = 0.0
+
+            def report(detail):
+                nonlocal last_report
+                now = time.monotonic()
+                if now - last_report >= tiktok_list_scan.HEARTBEAT_SECONDS:
+                    last_report = now
+                    _set_job(
+                        job["id"], "collecting", "collect_video", session_id=session["id"],
+                        current_video_id=video_id, completed_videos=len(completed), failed_videos=len(failures),
+                        status_detail=f"{detail}，已完成 {len(completed)} 条，已知 {known} 条{unfinished}",
+                    )
+
+            report("正在采集")
+            try:
+                payload = worker.collect(job, source, log_dir, report)
+                _save_result(job, payload)
+                completed.add(video_id)
+            except Exception as exc:
+                failures.add(video_id)
+                _record_error(job, video_id, source["url"], "collect_video", exc)
+                if isinstance(exc, DetailFailure) and exc.interrupted:
+                    return f"逐条采集中断，已保留断点：{_clean_text(exc, 400)}"
+            _set_job(
+                job["id"], "collecting", "collect_video", session_id=session["id"],
+                completed_videos=len(completed), failed_videos=len(failures), current_video_id="",
+                status_detail=f"已采集 {len(completed)} 条，已知 {known} 条{unfinished}",
+            )
+    return ""
+
+
 def _execute_browser(job: dict[str, Any], session: dict[str, Any]) -> tuple[int, int, int]:
     if _collect_platform(job.get("platform")) == "instagram":
         return _execute_instagram_browser(job, session)
-    from playwright.sync_api import sync_playwright
 
     log_dir = LOG_ROOT / job["id"]
     log_dir.mkdir(parents=True, exist_ok=True)
-    completed_ids = _completed_video_ids(job["id"])
-    completed = len(completed_ids)
-    failed = 0
-    with sync_playwright() as playwright:
-        browser = playwright.chromium.connect_over_cdp(f"http://127.0.0.1:{session['debug_port']}")
-        context = browser.contexts[0]
-        page = context.pages[0] if context.pages else context.new_page()
-        def page_status(event: dict[str, Any]) -> None:
-            _set_job(
-                job["id"],
-                "preparing",
-                "loading_video_list",
-                session_id=session["id"],
-                status_detail=event.get("message", ""),
-            )
+    completed = _completed_video_ids(job["id"])
+    sources = _known_sources(job)
+    failures = set()
+    if sources:
+        _persist_scan(job, sources, reason=job["scan_checkpoint"].get("reason", ""),
+                      complete=job["scan_checkpoint"].get("complete", False), finished=True)
+    error = _collect_studio_sources(job, session, sources, completed, failures, log_dir)
+    if not error and (not job["scan_checkpoint"].get("complete") or not (sources or completed)):
+        _set_job(job["id"], "preparing", "scan_video_list", session_id=session["id"],
+                 status_detail="正在扫描 TikTok Studio 视频列表")
 
-        target = "https://www.tiktok.com/tiktokstudio/content?lang=en"
-        navigate_with_retries(page, target, label="TikTok 视频列表", on_status=page_status)
-        _skip_onboarding(page)
-        try:
-            list_state = wait_for_page_state(
-                page,
-                label="TikTok 视频列表",
-                ready=lambda: bool(_discover_links_on_page(page)),
-                empty=lambda: bool(_first_visible([
-                    page.get_by_text(re.compile(r"no posts|no videos|haven't posted|暂无(?:作品|视频)|没有(?:作品|视频)", re.I)),
-                ])),
-                allow_ocr_empty=True,
-                on_status=page_status,
-                timeout_seconds=75,
-                reload_attempts=1,
-                retry_action=lambda: navigate_with_retries(
-                    page, target, label="TikTok 视频列表", on_status=page_status
-                ),
-                diagnostic_dir=log_dir,
-                diagnostic_step="video-list",
-            )
-        except BrowserPageBlocked as exc:
-            raise AccountReviewRequired(str(exc)) from exc
-        _assert_account_ready(page)
-        if list_state.state == "empty":
-            raise RuntimeError("TikTok Studio 视频列表已加载，但账号当前没有视频")
-        links = _discover_video_links(
-            page,
-            job["publish_date_start"],
-            job["publish_date_end"],
-            diagnostic_path=log_dir / "video-list-discovery.json",
-            target_video_id=job.get('target_video_id', ''),
-        )
-        known_links = {source["id"] for source in links}
-        for source in _pending_video_sources(job["id"]):
-            if source["id"] not in known_links:
-                links.append(source)
-                known_links.add(source["id"])
-        if not links:
-            page.screenshot(path=str(log_dir / "no-video-links.png"), full_page=True)
-            raise RuntimeError(
-                "TikTok Studio 没有发现发布日期位于 "
-                f"{job['publish_date_start']} 至 {job['publish_date_end']} 的视频"
-            )
-        links = _target_video_links(job, links)
-        total_videos = len({source['id'] for source in links} | completed_ids)
-        _set_job(
-            job["id"],
-            "collecting",
-            "video_list_ready",
-            session_id=session["id"],
-            total_videos=total_videos,
-            completed_videos=completed,
-            failed_videos=0,
-        )
-        for source in links:
-            with proxy_pool.connect() as conn:
-                current = conn.execute("SELECT status FROM collect_jobs WHERE id = ?", (job["id"],)).fetchone()
-            if current and str(current["status"]) == "cancelled":
-                break
-            if source["id"] in completed_ids:
-                continue
-            _set_job(
-                job["id"],
-                "collecting",
-                "collect_video",
-                session_id=session["id"],
-                total_videos=total_videos,
-                completed_videos=completed,
-                failed_videos=failed,
-                current_video_id=source["id"],
-            )
-            job["session_id"] = int(session["id"])
-            collect_page = context.new_page()
-            try:
-                # Keep the Studio content list on the observation page. The
-                # individual analytics page is an isolated temporary tab.
-                payload = _collect_video(collect_page, job, source, log_dir)
-                _save_result(job, payload)
-                completed += 1
-                completed_ids.add(source["id"])
-            except AccountReviewRequired:
-                raise
-            except Exception as exc:
-                failed += 1
-                _record_error(job, source["id"], source["url"], "collect_video", exc)
-            finally:
-                try:
-                    collect_page.close()
-                except Exception:
-                    pass
-            _set_job(
-                job["id"],
-                "collecting",
-                "collect_video",
-                session_id=session["id"],
-                total_videos=total_videos,
-                completed_videos=completed,
-                failed_videos=failed,
-                current_video_id="",
-            )
-    return total_videos, completed, failed
+        def checkpoint(found, rounds, discovered, idle):
+            return _persist_scan(job, _merge_sources(sources, found), rounds=rounds, discovered=discovered, idle=idle)
+
+        result = _scan_job_video_list(job, session, checkpoint)
+        reason = _scan_reason(result)
+        sources = _merge_sources(sources, result["videos"])
+        complete = result["stop_reason"] in {"list_end_reached", "target_video_found"}
+        cancelled = _persist_scan(job, sources, reason=reason, complete=complete, finished=True,
+                                  cancelled=result["stop_reason"] == "cancelled")
+        if cancelled:
+            raise CollectionCancelled()
+        if result["stop_reason"] != "browser_error":
+            error = _collect_studio_sources(job, session, sources, completed, failures, log_dir)
+    reason = job["scan_checkpoint"].get("reason", "")
+    if not sources and not completed:
+        reason = reason or "TikTok Studio 未发现符合目标日期或视频 ID 的候选"
+    job["_execution_error"] = "；".join(part for part in (reason, error) if part)
+    job["_execution_status_detail"] = (
+        f"已完成 {len(completed)} 条，已知 {len(completed | {row['id'] for row in sources})} 条"
+        + (f"；{job['_execution_error']}" if job["_execution_error"] else "")
+    )
+    return len(completed | {row["id"] for row in sources}), len(completed), len(failures)
 
 
 def _update_account(account_id: int, collected_at: str = "", error: str = "") -> None:
@@ -2383,40 +2379,53 @@ def _delay_for_page(job_id: str, job: dict[str, Any], error: Exception | str) ->
 def _run_job(job_id: str) -> None:
     session_id = 0
     reused_observation = False
+    job = None
     try:
         job = _load_job(job_id)
         if not job:
             return
-        if job.get("auto_sync") and _collect_platform(job.get("platform")) == "tiktok":
+        is_tiktok = _collect_platform(job.get("platform")) == "tiktok"
+        if is_tiktok and job.get("auto_sync"):
             job["feishu_target"] = _refresh_feishu_viewer_target(_job_feishu_target(job))
-        requested_session_id = int(job.get("session_id") or 0)
-        session = proxy_pool.claim_observation_session_for_job(job["account_id"], requested_session_id, job_id)
-        if session is not None:
-            reused_observation = True
+            _retry_saved_sync(job)
+        completed_ids = _completed_video_ids(job_id)
+        sources = _known_sources(job) if is_tiktok else []
+        if is_tiktok and completed_ids and job["scan_checkpoint"].get("complete") and not any(
+            source["id"] not in completed_ids for source in sources
+        ):
+            total = completed = len(completed_ids)
+            failed = 0
         else:
-            session = proxy_pool.start_automation_session(
-                job["account_id"], job_id, start_platform=_collect_platform(job.get("platform"))
-            )["session"]
-        session_id = int(session["id"])
-        _set_job(job_id, "preparing", "browser_ready", session_id=session_id, started_at=_iso())
-        total, completed, failed = _execute_browser(job, session)
-        current = _load_job(job_id)
-        if current and current.get("status") == "cancelled":
-            return
+            requested_session_id = int(job.get("session_id") or 0)
+            session = proxy_pool.claim_observation_session_for_job(job["account_id"], requested_session_id, job_id)
+            if session is not None:
+                reused_observation = True
+            else:
+                session = proxy_pool.start_automation_session(
+                    job["account_id"], job_id, start_platform=_collect_platform(job.get("platform"))
+                )["session"]
+            session_id = int(session["id"])
+            _set_job(job_id, "preparing", "browser_ready", session_id=session_id, started_at=_iso())
+            total, completed, failed = _execute_browser(job, session)
         missing = max(0, total - completed)
-        status = "complete" if failed == 0 and missing == 0 else ("partial" if completed else "failed")
-        message = "" if status == "complete" else "；".join(
+        sync_pending = _remaining_sync(job_id) if is_tiktok and job.get("auto_sync") else 0
+        message = "；".join(
             part for part in (
+                job.get("_execution_error"),
                 f"{failed} 个视频采集失败" if failed else "",
                 f"{missing} 个视频待补采" if missing else "",
+                f"{sync_pending} 条已采集记录待同步" if sync_pending else "",
             ) if part
         )
+        incomplete = is_tiktok and not job["scan_checkpoint"].get("complete")
+        status = ("partial" if completed else "failed") if message or incomplete else "complete"
+        stage = "scan_incomplete" if incomplete else ("recovery_pending" if message else "complete")
         _set_job(
             job_id,
             status,
-            "complete" if status == "complete" else "recovery_pending",
+            stage,
             message,
-            session_id=session_id,
+            session_id=session_id or None,
             total_videos=total,
             completed_videos=completed,
             failed_videos=failed,
@@ -2425,16 +2434,24 @@ def _run_job(job_id: str) -> None:
             status_detail=_clean_text(job.get("_execution_status_detail"), 500),
         )
         _update_account(job["account_id"], collected_at=_iso() if completed else "", error=message)
+    except CollectionCancelled:
+        pass
     except Exception as exc:
         message = str(exc)
+        current = _load_job(job_id)
+        if job and current and current["stage"] == "cancel_requested":
+            _persist_scan(job, _known_sources(current), finished=True, cancelled=True)
+            return
         if "槽位已满" in message or "已经处于唤醒状态" in message:
             _set_job(job_id, "delayed", "waiting_slot", message, next_attempt_at=_iso(_utc_now() + timedelta(seconds=30)))
-        elif 'job' in locals() and proxy_pool.is_retryable_proxy_error(message):
+        elif job and proxy_pool.is_retryable_proxy_error(message):
             _delay_for_proxy(job_id, job, message)
-        elif 'job' in locals() and isinstance(exc, (BrowserPageTimeout, BrowserPageLoadError)) and int(job.get("attempt_count") or 0) < 3:
+        elif job and isinstance(exc, (BrowserPageTimeout, BrowserPageLoadError)) and int(job.get("attempt_count") or 0) < 3:
             _delay_for_page(job_id, job, message)
         else:
-            _set_job(job_id, "failed", "failed", message, session_id=session_id or None, completed_at=_iso())
+            completed = len(_completed_video_ids(job_id))
+            _set_job(job_id, "partial" if completed else "failed", "failed", message,
+                     session_id=session_id or None, completed_at=_iso(), completed_videos=completed, current_video_id="")
             job = _load_job(job_id)
             if job:
                 _record_error(job, "", "", "job", message)
@@ -2504,6 +2521,7 @@ def _schedule_daily_jobs() -> None:
 def _claim_due_jobs() -> list[str]:
     with _worker_lock:
         capacity = max(0, proxy_pool.browser_max_slots() - len(_active_jobs))
+        running_jobs = _active_jobs | _active_rescans
     if capacity <= 0:
         return []
     claimed: list[str] = []
@@ -2535,7 +2553,7 @@ def _claim_due_jobs() -> list[str]:
         claimed_accounts: set[int] = set()
         for row in rows:
             account_id = int(row["account_id"])
-            if account_id in claimed_accounts or len(claimed) >= capacity:
+            if account_id in claimed_accounts or len(claimed) >= capacity or str(row["id"]) in running_jobs:
                 continue
             job_id = str(row["id"])
             changed = conn.execute(
@@ -2557,6 +2575,21 @@ def _claim_due_jobs() -> list[str]:
 def _recover_interrupted() -> None:
     proxy_failures: list[tuple[int, str]] = []
     with proxy_pool.connect() as conn:
+        for row in conn.execute("SELECT * FROM collect_jobs WHERE stage='cancel_requested'").fetchall():
+            job = _job_row(row)
+            checkpoint = _json_loads(row["scan_checkpoint_json"], {})
+            reason = "用户取消，视频列表未扫完"
+            _store_pending_sources(conn, job, checkpoint.get("sources", []), reason)
+            conn.execute(
+                """UPDATE collect_jobs SET status='cancelled', stage='scan_cancelled', status_detail=?,
+                   last_error=?, completed_at=?, updated_at=? WHERE id=?""",
+                (reason, reason, _iso(), _iso(), job["id"]),
+            )
+        conn.execute(
+            """UPDATE collect_results SET feishu_sync_status=CASE WHEN feishu_record_id='' THEN 'sync_unknown' ELSE 'failed' END,
+               feishu_sync_error='写入过程中服务中断，请先确认无记录的写入结果'
+               WHERE feishu_sync_status='syncing'"""
+        )
         conn.execute(
             """
             UPDATE collect_jobs
