@@ -3,7 +3,12 @@
 
 import asyncio
 from datetime import datetime, timezone
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from queue import Empty
+from socket import socket
+from tempfile import TemporaryDirectory
+from threading import Thread
+from pathlib import Path
 from types import SimpleNamespace
 from unittest import IsolatedAsyncioTestCase, TestCase, main
 from unittest.mock import Mock, patch
@@ -316,8 +321,69 @@ class JobResumeTests(TestCase):
         self.assertEqual((job["status"], job["completed_videos"]), ("complete", 2))
         self.assertEqual(self.client.create_bitable_record.call_count, 2)
 
+    def test_320_videos_finish_and_all_result_pages_are_reachable(self):
+        rows = [source(i) for i in range(320)]
+        with proxy_pool.connect() as conn:
+            conn.execute("UPDATE collect_jobs SET auto_sync=0 WHERE id=?", (self.job_id,))
+            conn.commit()
+        with patch.object(collect, "_scan_job_video_list", return_value={"stop_reason": "list_end_reached", "videos": rows}):
+            job = self.run_job()
+        self.assertEqual((job["status"], job["completed_videos"]), ("complete", 320))
+        self.assertEqual(self.collected, [row["id"] for row in rows])
+        ordered = []
+        for page in range(1, 5):
+            results = collect.dashboard(self.account, result_job_id=self.job_id, result_page=page)
+            self.assertEqual(results["results_has_more"], page < 4)
+            ordered.extend(row["video_id"] for row in results["results"])
+        self.assertEqual(ordered, self.collected)
+        self.client.create_bitable_record.assert_not_called()
+
 
 class DetailTimeoutTests(TestCase):
+    def test_browser_worker_returns_real_offline_analytics_and_closes_its_tab(self):
+        from playwright.sync_api import sync_playwright
+        from test_tiktok_studio_viewers import AGE, GENDER, OVERVIEW
+
+        class Fixture(BaseHTTPRequestHandler):
+            def do_GET(self):
+                self.send_response(200)
+                self.send_header("Content-Type", "text/html; charset=utf-8")
+                self.end_headers()
+                html = AGE + GENDER if self.path.endswith("/viewers") else OVERVIEW
+                self.wfile.write(html.encode())
+
+            def log_message(self, *_):
+                pass
+
+        with TemporaryDirectory() as directory, ThreadingHTTPServer(("127.0.0.1", 0), Fixture) as server:
+            with socket() as reservation:
+                reservation.bind(("127.0.0.1", 0))
+                debug_port = reservation.getsockname()[1]
+            Thread(target=server.serve_forever, daemon=True).start()
+            try:
+                with sync_playwright() as playwright:
+                    context = playwright.chromium.launch_persistent_context(
+                        directory, headless=True,
+                        args=["--no-sandbox", "--disable-background-networking",
+                              "--proxy-server=http://127.0.0.1:9",
+                              f"--remote-debugging-port={debug_port}"],
+                    )
+                    video = source(1)
+                    video["url"] = f"http://127.0.0.1:{server.server_port}/tiktokstudio/analytics/{video['id']}"
+                    job = {
+                        "id": "fixture", "account_id": 1, "username": "fixture", "proxy_profile_id": 1,
+                        "observed_ip": "", "session_id": 1, "trigger_type": "manual",
+                        "publish_date_start": "2026-12-01", "publish_date_end": "2026-12-20",
+                    }
+                    with DetailWorker(debug_port, 120) as worker:
+                        payload = worker.collect(job, video, Path(directory), lambda _: None)
+                    self.assertEqual(payload["video"]["id"], video["id"])
+                    self.assertEqual(payload["overview"]["play_count"], "278")
+                    self.assertEqual(len(context.pages), 1)
+                    context.close()
+            finally:
+                server.shutdown()
+
     def test_real_progress_resets_per_video_deadline(self):
         clock = Clock()
         worker = DetailWorker(9222, 120, clock=clock)
