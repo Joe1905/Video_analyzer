@@ -617,6 +617,8 @@ def accept_dialog_icons(origin, store, evidence):
                                           is_mobile=mobile, has_touch=mobile)
             context.route("**/*", lambda route: route.continue_() if route.request.url.startswith(origin + "/") else route.abort())
             page = context.new_page()
+            page.route("**/account-authorization/libtv", lambda route: route.fulfill(
+                json={"slots":[{"id":"libtv-cli-1", "label":"账号 01", "state":"unconnected"}]}))
             page.route("**/libtv-production/*/authorize", lambda route: route.fulfill(
                 json={"secure_entry":"/video-production#libtv-accounts", "detail":"隔离授权弹窗验收"}))
             press = lambda locator: locator.tap() if mobile else locator.click()
@@ -624,7 +626,7 @@ def accept_dialog_icons(origin, store, evidence):
             press(page.get_by_role("button", name="测试工作区", exact=True))
             expect(page.locator("#open-upload")).to_be_visible()
             ids = page.locator("dialog:has(button.dialog-close)").evaluate_all("(dialogs) => dialogs.map(dialog => dialog.id)")
-            assert len(ids) == 16 and page.locator("button[data-close]").count() == len(ids) + 2
+            assert len(ids) == 17 and page.locator("button[data-close]").count() == len(ids) + 3
             for key in ids:
                 dialog = page.locator("#" + key)
                 dialog.evaluate("(dialog) => dialog.showModal()")
@@ -671,7 +673,8 @@ def accept_dialog_icons(origin, store, evidence):
             expect(image).not_to_have_attribute("src", f"{auth.API}/assets/{asset}/preview")
 
             press(page.locator("#tab-platforms"))
-            press(page.get_by_role("button", name="登录授权", exact=True).first)
+            press(page.get_by_role("button", name="添加账号", exact=True))
+            press(page.get_by_role("button", name="开始授权", exact=True))
             authorization = page.locator("#libtv-authorization-dialog")
             expect(authorization).to_contain_text("隔离授权弹窗验收")
             if evidence:
@@ -683,7 +686,7 @@ def accept_dialog_icons(origin, store, evidence):
             expect(page.locator("#logout")).to_have_text("退出")
             context.close()
         browser.close()
-    print("PASS 16 SVG close controls at original sizes, desktop keyboard, mobile taps, upload, image and mock authorization")
+    print("PASS 17 SVG close controls at original sizes, desktop keyboard, mobile taps, upload, image and mock authorization")
 
 
 def review_portrait_subtitles(page, press, cover, device, evidence):
