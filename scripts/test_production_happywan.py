@@ -1441,7 +1441,8 @@ def accept_generation_batches(origin, store, alice, bob, evidence, calls):
         assert "确认时的原稿" in api(resource + "/subtitles/" + other_id)["source"]["reason"]
 
     # Exercise production scheduling and provider inputs using an entirely in-process adapter.
-    fake_account = {"id":"fake", "mode":"live", "binding":"isolated-ref", "label":"隔离账号", "platform":"vidu"}
+    fake_account = {"id":"fake", "mode":"live", "binding":"isolated-ref", "label":"隔离账号",
+                    "platform":"vidu", "authorization":"connected"}
     config = {**store.config(), "live":True}
     observed = []
     submissions = []
