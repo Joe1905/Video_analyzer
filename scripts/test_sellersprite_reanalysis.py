@@ -23,14 +23,26 @@ def test_sellersprite_reanalysis():
     model_calls = []
     audit = []
     tool_name = "sellersprite__asin_detail"
-    calls = [{"function": {"name": tool_name, "arguments": '{"asins":["B000000001"],"marketplace":"US"}'}}]
+    prediction_tool = "sellersprite__asin_prediction_sales"
+    calls = [
+        {"function": {"name": tool_name, "arguments": '{"asins":["B000000001"],"marketplace":"US"}'}},
+        {"function": {"name": prediction_tool, "arguments": '{"asin":"B000000001","days":120}'}},
+    ]
     results = [{"tool_name": tool_name, "result": {
         "ok": True, "data_state": "data", "enough_data": True,
         "mcp_data": {"items": [{"asin": "B000000001", "title": "Test product", "price": 19.95}]},
     }}]
+    prediction = {
+        "ok": True, "tool_domain": "sellersprite", "tool_name": "asin_prediction_sales",
+        "data_state": "empty", "enough_data": False, "evidence_observed": True,
+        "mcp_data": {"error": {"code": "NOT_FOUND", "retryable": False}},
+    }
+    results.append({"tool_name": prediction_tool, "result": prediction})
     failed = {
         "id": "failed-answer", "role": "assistant", "status": "error", "content": "DeepSeek 500",
-        "tool_calls": calls, "tool_results": results, "created_at": 2,
+        "tool_calls": calls, "tool_results": [results[0], {
+            "tool_name": prediction_tool, "result": {"ok": True, "enough_data": True, "summary": prediction},
+        }], "created_at": 2,
     }
     question = {"id": "question", "role": "user", "content": "请分析旧问题中的商品", "created_at": 1}
     later = [
@@ -76,6 +88,8 @@ def test_sellersprite_reanalysis():
                 patch.object(web_app, "record_api_call", side_effect=lambda *args, **kw: audit.append(args)),
                 patch.object(web_app, "execute_prefixed_tool", side_effect=AssertionError("unexpected tool call")) as tool,
             ):
+                assert web_app.normalize_stored_chat_tool_results() == 2
+                assert web_app.normalize_stored_chat_tool_results() == 0
                 assert requests.post(endpoint, json={**request, "sessionId": "other"}, timeout=5).status_code == 404
                 assert requests.post(endpoint, json={**request, "provider": "fastmoss"}, timeout=5).status_code == 400
                 assert not model_calls
@@ -95,11 +109,12 @@ def test_sellersprite_reanalysis():
                 page.reload()
                 expect(row).to_contain_text("已有售价")
                 expect(row.get_by_role("button", name="重新分析")).to_have_count(0)
-                expect(row.locator(".tool-card")).to_have_count(1)
+                expect(row.locator(".tool-card")).to_have_count(2)
                 assert len(model_calls) == len(audit) == 1
                 assert "tools" not in model_calls[0] and "tool_choice" not in model_calls[0]
                 sent = json.dumps(model_calls[0], ensure_ascii=False)
                 assert question["content"] in sent and "19.95" in sent
+                assert "120" in sent
                 assert "Later private" not in sent and "Other session private" not in sent
                 assert audit[0][1] == "sellersprite_reanalysis" and audit[0][2]["tool_count"] == 0
                 tool.assert_not_called()
