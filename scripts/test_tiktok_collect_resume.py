@@ -48,6 +48,85 @@ class Clock:
 
 
 class ListScanTests(IsolatedAsyncioTestCase):
+    async def test_discovery_tracks_finished_and_failed_requests_in_real_browser(self):
+        from playwright.async_api import async_playwright
+
+        row = source(1)
+        job = {"publish_date_start": "2026-12-01", "publish_date_end": "2026-12-20"}
+        url = "https://www.tiktok.com/tiktokstudio/content"
+        html = f'<a href="{row["url"]}">{row["published_date"]}</a>'
+        ready = {name: asyncio.Event() for name in ("finish", "fail")}
+        release = {name: asyncio.Event() for name in ready}
+        checkpoints = []
+        loading = []
+        clock = Clock()
+        scan_list = scan.scan
+
+        with TemporaryDirectory() as directory, socket() as reservation:
+            reservation.bind(("127.0.0.1", 0))
+            debug_port = reservation.getsockname()[1]
+            reservation.close()
+
+            async with async_playwright() as playwright:
+                context = await playwright.chromium.launch_persistent_context(
+                    directory, headless=True,
+                    args=["--no-sandbox", "--disable-background-networking", "--proxy-server=http://127.0.0.1:9",
+                          f"--remote-debugging-port={debug_port}"],
+                )
+                page = context.pages[0]
+
+                async def fixture(route):
+                    if route.request.url == url:
+                        await route.fulfill(body=html, content_type="text/html")
+                        return
+                    path = route.request.url.rsplit("/", 1)[-1]
+                    if path in ready:
+                        ready[path].set()
+                        await release[path].wait()
+                    if path == "finish":
+                        await route.fulfill(body="fixture")
+                    else:
+                        await route.abort()
+
+                async def scan_with_requests(probe, match, checkpoint, *, target, pause):
+                    async def probe_with_requests(reset):
+                        step = len(loading)
+                        if step == 1:
+                            await page.evaluate("""() => {
+                                fetch('/fixture/finish').then(response => response.text());
+                                fetch('/fixture/fail').catch(() => {});
+                            }""")
+                            await asyncio.gather(*(event.wait() for event in ready.values()))
+                        elif step in (2, 3):
+                            name, event = ("finish", "requestfinished") if step == 2 else ("fail", "requestfailed")
+                            async with page.expect_event(event, predicate=lambda request: request.url.endswith(f"/{name}")):
+                                release[name].set()
+                            clock.advance(1)
+                        elif step == 4:
+                            clock.advance(scan.IDLE_SECONDS - 2)
+                        result = await probe(reset)
+                        loading.append(result["loading"])
+                        return result
+
+                    return await scan_list(probe_with_requests, match, checkpoint, target=target, pause=0, clock=clock)
+
+                try:
+                    await page.route("**/*", fixture)
+                    await page.goto(url)
+                    with patch.object(scan, "scan", scan_with_requests):
+                        result = await asyncio.wait_for(collect._discover_video_links(
+                            job, debug_port, lambda *args: checkpoints.append(args) and False,
+                        ), timeout=15)
+                finally:
+                    for event in release.values():
+                        event.set()
+                    await context.close()
+
+        self.assertEqual(loading, [False, True, True, False, False])
+        self.assertEqual(checkpoints[0][:3], ([], 0, 0))
+        self.assertEqual(result["stop_reason"], "list_end_reached")
+        self.assertEqual([item["id"] for item in result["videos"]], [row["id"]])
+
     async def test_browser_probe_keeps_virtual_list_order_and_dedupes_alias_links(self):
         from playwright.async_api import async_playwright
 
