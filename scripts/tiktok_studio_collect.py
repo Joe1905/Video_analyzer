@@ -1314,24 +1314,32 @@ async def _discover_video_links(job, debug_port, checkpoint):
             ):
                 requests.add(request)
 
+        def finished(request):
+            requests.discard(request)
+
         page.on("request", started)
-        page.on("requestfinished", requests.discard)
-        page.on("requestfailed", requests.discard)
+        page.on("requestfinished", finished)
+        page.on("requestfailed", finished)
 
         async def probe(reset):
             result = await page.evaluate(tiktok_list_scan.PROBE, {"step": LIST_SCROLL_STEP_PX, "reset": reset})
             result["loading"] = result["loading"] or bool(requests)
             return result
 
-        return await tiktok_list_scan.scan(
-            probe,
-            lambda row: _match_studio_source(
-                row, job["publish_date_start"], job["publish_date_end"], job.get("target_video_id", ""),
-            ),
-            checkpoint,
-            target=job.get("target_video_id", ""),
-            pause=LIST_SCROLL_WAIT_MS / 1000,
-        )
+        try:
+            return await tiktok_list_scan.scan(
+                probe,
+                lambda row: _match_studio_source(
+                    row, job["publish_date_start"], job["publish_date_end"], job.get("target_video_id", ""),
+                ),
+                checkpoint,
+                target=job.get("target_video_id", ""),
+                pause=LIST_SCROLL_WAIT_MS / 1000,
+            )
+        finally:
+            page.remove_listener("request", started)
+            page.remove_listener("requestfinished", finished)
+            page.remove_listener("requestfailed", finished)
 
 
 def _lines(text: str) -> list[str]:
