@@ -4240,7 +4240,20 @@ def normalize_stored_chat_tool_results() -> int:
                         result = tool_result.get("result")
                         if not isinstance(result, dict):
                             continue
-                        normalized = normalize_tool_result(tool_name, result)
+                        # Older startup migration wrapped some normalized responses in summary.
+                        # Restore the response itself so an explicit empty result stays empty.
+                        for candidate in (result, result.get("summary")):
+                            if (
+                                isinstance(candidate, dict)
+                                and candidate.get("tool_domain") == "sellersprite"
+                                and tool_name == f"sellersprite__{candidate.get('tool_name')}"
+                                and candidate.get("data_state") in {"data", "empty", "error"}
+                                and "mcp_data" in candidate
+                            ):
+                                normalized = candidate
+                                break
+                        else:
+                            normalized = normalize_tool_result(tool_name, result)
                         if normalized != result:
                             tool_result["result"] = normalized
                             changed += 1
